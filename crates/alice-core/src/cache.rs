@@ -3,12 +3,17 @@
 //! Used for internal pages and policy artefacts. The network cache belongs to
 //! the platform webview, which has its own on-disk store that Alice clears on
 //! exit. This cache exists so nothing has to be reintroduced from disk.
+//!
+//! Keys are shared through an arena of `Arc<str>`, so promoting an entry to
+//! most-recently-used never allocates.
 
 use std::collections::{HashMap, VecDeque};
+use std::sync::Arc;
 
 struct Slot {
     data: Vec<u8>,
     seq: u64,
+    id: u32,
 }
 
 /// Snapshot of cache health.
@@ -24,8 +29,9 @@ pub struct CacheStats {
 
 /// LRU cache bounded by total payload bytes.
 pub struct LruCache {
-    map: HashMap<String, Slot>,
-    order: VecDeque<(String, u64)>,
+    map: HashMap<Arc<str>, Slot>,
+    keys: Vec<Arc<str>>,
+    order: VecDeque<(u32, u64)>,
     seq: u64,
     budget: usize,
     bytes: usize,
@@ -39,6 +45,7 @@ impl LruCache {
     pub fn new(budget: usize) -> Self {
         LruCache {
             map: HashMap::new(),
+            keys: Vec::new(),
             order: VecDeque::new(),
             seq: 0,
             budget,
@@ -50,17 +57,25 @@ impl LruCache {
     }
 
     /// Look up a key, promoting it to most-recently-used.
+    #[inline]
     pub fn get(&mut self, key: &str) -> Option<&[u8]> {
         self.seq += 1;
         let seq = self.seq;
-        let hit = self.map.get_mut(key).map(|slot| slot.seq = seq);
-        if hit.is_some() {
-            self.hits += 1;
-            self.order.push_back((key.to_owned(), seq));
-            return self.map.get(key).map(|slot| slot.data.as_slice());
+        let hit = self.map.get_mut(key).map(|slot| {
+            slot.seq = seq;
+            slot.id
+        });
+        match hit {
+            Some(id) => {
+                self.hits += 1;
+                self.order.push_back((id, seq));
+                self.map.get(key).map(|slot| slot.data.as_slice())
+            }
+            None => {
+                self.misses += 1;
+                None
+            }
         }
-        self.misses += 1;
-        None
     }
 
     /// Insert or replace. Returns `false` when the value is larger than the
@@ -69,7 +84,9 @@ impl LruCache {
         if data.len() > self.budget {
             return false;
         }
-        if let Some(old) = self.map.remove(key) {
+
+        let replaced = self.map.remove_entry(key);
+        if let Some((_, old)) = &replaced {
             self.bytes -= old.data.len();
         }
         while self.bytes + data.len() > self.budget {
@@ -77,26 +94,41 @@ impl LruCache {
                 break;
             }
         }
+
         self.seq += 1;
         let seq = self.seq;
+        let (key, id) = match replaced {
+            Some((key, slot)) => (key, slot.id),
+            None => {
+                let key: Arc<str> = Arc::from(key);
+                let id = self.keys.len() as u32;
+                self.keys.push(Arc::clone(&key));
+                (key, id)
+            }
+        };
+
         self.bytes += data.len();
         self.map.insert(
-            key.to_owned(),
+            key,
             Slot {
                 data,
                 seq,
+                id,
             },
         );
-        self.order.push_back((key.to_owned(), seq));
+        self.order.push_back((id, seq));
         true
     }
 
     fn evict_one(&mut self) -> bool {
-        while let Some((key, seq)) = self.order.pop_front() {
-            if let Some(slot) = self.map.get(&key) {
+        while let Some((id, seq)) = self.order.pop_front() {
+            let Some(key) = self.keys.get(id as usize).cloned() else {
+                continue;
+            };
+            if let Some(slot) = self.map.get(key.as_ref()) {
                 if slot.seq == seq {
                     let len = slot.data.len();
-                    self.map.remove(&key);
+                    self.map.remove(key.as_ref());
                     self.bytes -= len;
                     self.evictions += 1;
                     return true;
@@ -114,6 +146,7 @@ impl LruCache {
             }
         }
         self.order.clear();
+        self.keys.clear();
         self.bytes = 0;
         self.hits = 0;
         self.misses = 0;
@@ -168,6 +201,17 @@ mod tests {
         assert!(cache.get("missing").is_none());
         let s = cache.stats();
         assert_eq!((s.hits, s.misses), (1, 1));
+    }
+
+    #[test]
+    fn replacing_keeps_accounting_and_arena_small() {
+        let mut cache = LruCache::new(16);
+        for _ in 0..100 {
+            cache.insert("k", vec![9; 4]);
+        }
+        assert_eq!(cache.stats().entries, 1);
+        assert_eq!(cache.stats().bytes, 4);
+        assert_eq!(cache.keys.len(), 1);
     }
 
     #[test]

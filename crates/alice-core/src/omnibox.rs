@@ -13,17 +13,28 @@ pub enum Resolution {
     Search { query: String, url: Url },
 }
 
-/// A search provider. Templates take the percent-encoded query at the end.
+/// A search provider.
+///
+/// The components exist so a search URL can be built without formatting a
+/// string and parsing it again; `template` is the human-readable form.
 #[derive(Clone, Debug)]
 pub struct SearchEngine {
     pub name: &'static str,
     pub template: &'static str,
+    pub scheme: &'static str,
+    pub host: &'static str,
+    pub path: &'static str,
+    pub query_key: &'static str,
 }
 
 /// Default: DuckDuckGo, no suggestions, no redirect wrapper.
 pub const DUCKDUCKGO: SearchEngine = SearchEngine {
     name: "DuckDuckGo",
     template: "https://duckduckgo.com/?q=",
+    scheme: "https",
+    host: "duckduckgo.com",
+    path: "/",
+    query_key: "q",
 };
 
 /// Resolve address-bar text with the default engine.
@@ -66,7 +77,13 @@ pub fn resolve_with(input: &str, engine: &SearchEngine) -> Option<Resolution> {
     }
 
     let encoded = encode_query(text);
-    let url = Url::parse(&format!("{}{}", engine.template, encoded))?;
+    let url = Url {
+        scheme: engine.scheme.to_string(),
+        host: engine.host.to_string(),
+        port: None,
+        path: engine.path.to_string(),
+        query: Some(format!("{}={}", engine.query_key, encoded)),
+    };
     Some(Resolution::Search {
         query: text.to_string(),
         url,
@@ -113,6 +130,7 @@ fn looks_like_host(text: &str) -> bool {
 /// Minimal query encoding: unreserved characters pass through, space becomes
 /// `+`, everything else is percent-encoded as UTF-8.
 pub fn encode_query(input: &str) -> String {
+    const HEX: &[u8; 16] = b"0123456789ABCDEF";
     let mut out = String::with_capacity(input.len() + 8);
     for byte in input.bytes() {
         match byte {
@@ -120,7 +138,11 @@ pub fn encode_query(input: &str) -> String {
                 out.push(byte as char)
             }
             b' ' => out.push('+'),
-            _ => out.push_str(&format!("%{byte:02X}")),
+            _ => {
+                out.push('%');
+                out.push(HEX[(byte >> 4) as usize] as char);
+                out.push(HEX[(byte & 0x0f) as usize] as char);
+            }
         }
     }
     out

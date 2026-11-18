@@ -26,7 +26,7 @@ trust.
 
 ## Status
 
-Engine: complete, tested, benchmarked. 43 tests pass.
+Engine: complete, tested, benchmarked. 50 tests pass, plus 11 in-app checks.
 
 Shell: command-line audit, destination launch and filter statistics work today.
 The embedded native webview backend is **not** wired in this build: it needs
@@ -44,9 +44,10 @@ minute.
 ```bash
 git clone https://github.com/fuvji/alice
 cd alice
-./scripts/build.sh test        # 43 tests
+./scripts/build.sh test        # 50 tests
 ./scripts/build.sh release     # stripped release binary
-./scripts/build.sh bench       # engine micro-benchmarks
+./target/release/alice --self-check
+./scripts/verify.sh            # tests, build, in-app checks, benchmarks, live site
 ```
 
 Inspect a single request without opening anything:
@@ -79,13 +80,15 @@ black-boxed, after warm-up.
 
 | Operation | Path | Time | Throughput |
 | --- | --- | ---: | ---: |
-| Filter decision, blocked host | suffix walk + hash probe | **55 ns** | 18.2 M/s |
-| Filter decision, clean host | three misses, no allocation | **26 ns** | 38.4 M/s |
-| URL parse | scheme, authority, host, query | **261 ns** | 3.8 M/s |
-| Intercept, tracked navigation | upgrade + strip + decide + headers | **357 ns** | 2.8 M/s |
-| Intercept, clean subresource | decide + headers + partition | **202 ns** | 4.9 M/s |
+| Filter decision, blocked host | one gate probe, shallow rule | **28.5 ns** | 35.1 M/s |
+| Filter decision, clean host | one gate probe, no allocation | **15.9 ns** | 62.8 M/s |
+| URL parse | scheme, authority, host, query | **251 ns** | 4.0 M/s |
+| Intercept, rewritten navigation | upgrade + strip + decide + URL copy | **407 ns** | 2.5 M/s |
+| Intercept, clean subresource | borrowed URL, no copy | **50.5 ns** | 19.8 M/s |
+| Cache hit, 2 KiB entry | arena key, no allocation | **42.1 ns** | 23.8 M/s |
 
-The release binary is 307 KB. Publish the host with any number you quote.
+Median of three runs, 1–2 million iterations each. The release binary is 405 KB
+(414,720 B). Publish the host with any number you quote.
 
 ## The request funnel
 
@@ -93,14 +96,19 @@ Every request goes through the same five steps, in this order:
 
 1. **HTTPS upgrade** — before any other component sees the URL.
 2. **Tracking removal** — `utm_*`, `fbclid`, `gclid`, `msclkid`, `mc_eid`,
-   `_hsenc`, `igshid` and 40 more, stripped in place.
-3. **Filter decision** — 273 host rules, matched by walking suffixes against one
-   flat map. No regex, no allocation. `@@||` exceptions win. Documents pass ad
-   rules so a deliberate navigation still lands; telemetry is refused at every
-   resource type.
+   `_hsenc`, `igshid` and 40 more, stripped in a single pass.
+3. **Filter decision** — 273 host rules. A two-label gate answers or rejects the
+   request in one probe; only hosts under a subtree with deeper rules walk the
+   suffix chain. No regex, no allocation. `@@||` exceptions win. Documents pass
+   ad rules so a deliberate navigation still lands; telemetry is refused at
+   every resource type.
 4. **Header shaping** — `DNT: 1`, `Sec-GPC: 1`, referrer withheld cross-site,
-   every `Sec-CH-UA-*` client hint removed.
+   every `Sec-CH-UA-*` client hint removed. Both header lists are static, so a
+   plan is two pointer writes.
 5. **Storage partition** — double-keyed to the top-level site.
+
+The decision borrows the request URL unless a rule actually rewrote it, so a
+clean subresource allocates nothing.
 
 ## Privacy
 
@@ -152,9 +160,13 @@ scripts/                 build and filter-update wrappers
 cargo test -p alice-core
 ```
 
-43 tests: URL edge cases, omnibox resolution, tracker stripping, header policy,
-partition keys, filter exceptions, LRU eviction, cache wipe, and end-to-end
-policy flows over a realistic page load.
+50 tests: URL edge cases, omnibox resolution, tracker stripping, header policy,
+partition keys, filter exceptions, gate correctness, LRU eviction, cache wipe,
+arena reuse, and end-to-end policy flows over a realistic page load.
+
+`alice --self-check` runs 11 more checks inside the shipped binary against the
+shipped filter set, so a broken list or regressed funnel fails before a window
+opens.
 
 ## Roadmap
 

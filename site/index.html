@@ -451,7 +451,7 @@
               <div class="tiles">
                 <div class="tile"><div class="k">Blocked</div><div class="v">273<small>hosts</small></div></div>
                 <div class="tile"><div class="k">Trackers sent</div><div class="v">0<small>bytes</small></div></div>
-                <div class="tile"><div class="k">Decision</div><div class="v">26<small>ns</small></div></div>
+                <div class="tile"><div class="k">Decision</div><div class="v">16<small>ns</small></div></div>
               </div>
               <div class="refused">
                 <div class="k">Refused before the socket</div>
@@ -475,7 +475,7 @@
       <div class="metrics glass reveal">
         <div class="metric"><div class="n">0</div><div class="l">Accounts</div><div class="s">nothing to sign into</div></div>
         <div class="metric"><div class="n">0</div><div class="l">Dependencies</div><div class="s">in the policy engine</div></div>
-        <div class="metric"><div class="n">55<span style="font-size:14px"> ns</span></div><div class="l">Blocked-host decision</div><div class="s">measured on this machine</div></div>
+        <div class="metric"><div class="n">28<span style="font-size:14px"> ns</span></div><div class="l">Blocked-host decision</div><div class="s">measured on this machine</div></div>
         <div class="metric"><div class="n">100%</div><div class="l">Local filtering</div><div class="s">no remote rule service</div></div>
       </div>
     </div>
@@ -488,7 +488,7 @@
           <div class="kicker">Engine</div>
           <h2>Speed you can<br>measure.</h2>
         </div>
-        <p>The engine has no runtime, no IPC hop and no dependency tree. Filtering is one map probe per host suffix — 55 ns for a blocked host, 26 ns for a clean one, on the machine that built this page.</p>
+        <p>The engine has no runtime, no IPC hop and no dependency tree. A clean host is rejected in 16 ns and a blocked one answered in 28 ns, on the machine that built this page.</p>
       </div>
 
       <div class="cards">
@@ -502,8 +502,8 @@
         <article class="card glass reveal">
           <div class="icon"><svg viewBox="0 0 20 20" fill="none" stroke="currentColor" stroke-width="1.3" aria-hidden="true"><path d="M3 10h4l2-5 2 10 2-5h4" stroke-linecap="round" stroke-linejoin="round"/></svg></div>
           <h3>One pass per request</h3>
-          <p>Upgrade, strip, decide and shape headers without re-parsing the host or building a second URL. A tracked navigation is fully processed in 357 ns.</p>
-          <div class="foot">intercept · 357 ns</div>
+          <p>Upgrade, strip, decide and shape headers in one pass. A clean subresource is decided in 51 ns, and it borrows its URL instead of copying one.</p>
+          <div class="foot">clean intercept · 51 ns</div>
         </article>
 
         <article class="card glass reveal">
@@ -573,15 +573,16 @@
             <tr><th>Operation</th><th>Engine path</th><th>Time</th><th>Throughput</th></tr>
           </thead>
           <tbody>
-            <tr><td>Filter decision — blocked host</td><td>suffix walk + hash probe</td><td class="num">55 ns</td><td class="num">18.2 M/s</td></tr>
-            <tr><td>Filter decision — clean host</td><td>three misses, no allocation</td><td class="num">26 ns</td><td class="num">38.4 M/s</td></tr>
-            <tr><td>URL parse</td><td>scheme, authority, host, query</td><td class="num">261 ns</td><td class="num">3.8 M/s</td></tr>
-            <tr><td>Intercept — tracked navigation</td><td>upgrade + strip + decide + headers</td><td class="num">357 ns</td><td class="num">2.8 M/s</td></tr>
-            <tr><td>Intercept — clean subresource</td><td>decide + headers + partition note</td><td class="num">202 ns</td><td class="num">4.9 M/s</td></tr>
+            <tr><td>Filter decision — blocked host</td><td>one gate probe answers shallow rules</td><td class="num">28.5 ns</td><td class="num">35.1 M/s</td></tr>
+            <tr><td>Filter decision — clean host</td><td>one gate probe, no allocation</td><td class="num">15.9 ns</td><td class="num">62.8 M/s</td></tr>
+            <tr><td>URL parse</td><td>scheme, authority, host, query</td><td class="num">251 ns</td><td class="num">4.0 M/s</td></tr>
+            <tr><td>Intercept — rewritten navigation</td><td>upgrade + strip + decide + URL copy</td><td class="num">407 ns</td><td class="num">2.5 M/s</td></tr>
+            <tr><td>Intercept — clean subresource</td><td>borrowed URL, decide, headers, partition</td><td class="num">50.5 ns</td><td class="num">19.8 M/s</td></tr>
+            <tr><td>Cache hit — internal page</td><td>hash probe, arena key, no allocation</td><td class="num">42.1 ns</td><td class="num">23.8 M/s</td></tr>
           </tbody>
         </table>
       </div>
-      <p class="method reveal">Host <span class="dotg"><i></i>Windows · x86_64</span>, Rust 1.99.1, release profile, 2,000,000 iterations per row. Reproduce with <code>cargo run --release -p alice-core --bin alice-bench</code>. Your machine will differ; the method will not.</p>
+      <p class="method reveal">Host <span class="dotg"><i></i>Windows · x86_64</span>, Rust 1.99.1, release profile, 1–2 million iterations per row, median of three runs. Reproduce with <code>cargo run --release -p alice-core --bin alice-bench</code>. Your machine will differ; the method will not.</p>
     </div>
   </section>
 

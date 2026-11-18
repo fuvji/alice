@@ -5,6 +5,11 @@
 //! 2. Tracking-parameter removal.
 //! 3. Ad/tracker/telemetry decision.
 //! 4. Header shaping and referrer policy.
+//!
+//! The result borrows the input URL unless a rule actually rewrote it, so a
+//! clean request allocates nothing.
+
+use std::borrow::Cow;
 
 use crate::cache::LruCache;
 use crate::filter::{BlockReason, FilterEngine, FilterStats, ResourceType, Verdict};
@@ -68,16 +73,71 @@ pub enum Note {
     StoragePartitioned,
 }
 
-/// The result of intercepting one request.
-#[derive(Clone, Debug)]
-pub struct Decision {
-    pub verdict: Verdict,
-    pub url: Url,
-    pub headers: HeaderPlan,
-    pub notes: Vec<Note>,
+/// Inline note list. A request produces at most a handful of notes, so keeping
+/// them in the value avoids a heap allocation on the hot path.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Notes {
+    items: [Option<Note>; 6],
+    len: u8,
 }
 
-impl Decision {
+impl Default for Notes {
+    fn default() -> Self {
+        Notes {
+            items: [None; 6],
+            len: 0,
+        }
+    }
+}
+
+impl Notes {
+    /// Empty note list.
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// Append a note. Extra notes beyond the inline capacity are dropped; the
+    /// verdict and URL still carry the decision.
+    pub fn push(&mut self, note: Note) {
+        let index = self.len as usize;
+        if index < self.items.len() {
+            self.items[index] = Some(note);
+            self.len += 1;
+        }
+    }
+
+    /// True when the note is present.
+    pub fn contains(&self, note: &Note) -> bool {
+        self.iter().any(|candidate| candidate == note)
+    }
+
+    /// Iterate notes in insertion order.
+    pub fn iter(&self) -> impl Iterator<Item = &Note> {
+        self.items[..self.len as usize].iter().flatten()
+    }
+
+    /// Number of notes held.
+    pub fn len(&self) -> usize {
+        self.len as usize
+    }
+
+    /// True when no note was recorded.
+    pub fn is_empty(&self) -> bool {
+        self.len == 0
+    }
+}
+
+/// The result of intercepting one request. `url` is borrowed from the input
+/// unless the request was upgraded or de-tracked.
+#[derive(Clone, Debug)]
+pub struct Decision<'a> {
+    pub verdict: Verdict,
+    pub url: Cow<'a, Url>,
+    pub headers: HeaderPlan,
+    pub notes: Notes,
+}
+
+impl Decision<'_> {
     pub fn is_blocked(&self) -> bool {
         self.verdict.is_blocked()
     }
@@ -139,29 +199,50 @@ impl Session {
         privacy::partition(&self.top_level, frame_host)
     }
 
-    /// Intercept a request. `initiator` is the host of the frame that issued
-    /// it; pass `None` for top-level navigations.
-    pub fn intercept(
+    /// Intercept a borrowed request. `initiator` is the host of the frame that
+    /// issued it; pass `None` for top-level navigations.
+    pub fn intercept<'a>(
         &mut self,
-        url: &Url,
+        url: &'a Url,
         resource: ResourceType,
         initiator: Option<&str>,
-    ) -> Decision {
+    ) -> Decision<'a> {
+        self.run(Cow::Borrowed(url), resource, initiator)
+    }
+
+    /// Intercept a request the caller already owns — the navigation path.
+    /// Rewriting happens in place, with no copy of the original URL.
+    pub fn intercept_owned(
+        &mut self,
+        url: Url,
+        resource: ResourceType,
+        initiator: Option<&str>,
+    ) -> Decision<'static> {
+        self.run(Cow::Owned(url), resource, initiator)
+    }
+
+    fn run<'a>(
+        &mut self,
+        mut target: Cow<'a, Url>,
+        resource: ResourceType,
+        initiator: Option<&str>,
+    ) -> Decision<'a> {
         self.stats.requests += 1;
-        let mut target = url.clone();
-        let mut notes = Vec::new();
+        let mut notes = Notes::new();
 
         if self.settings.https_upgrade && target.scheme == "http" && !target.is_local() {
-            target.set_scheme("https");
-            if target.port == Some(80) {
-                target.port = None;
+            let owned = target.to_mut();
+            owned.set_scheme("https");
+            if owned.port == Some(80) {
+                owned.port = None;
             }
             notes.push(Note::UpgradedToHttps);
             self.stats.upgraded += 1;
         }
 
-        if self.settings.strip_trackers {
-            let removed = privacy::strip_tracking(&mut target);
+        // Only copy the URL when there is something to strip.
+        if self.settings.strip_trackers && privacy::has_tracking(&target) {
+            let removed = privacy::strip_tracking(target.to_mut());
             if removed > 0 {
                 notes.push(Note::TrackersStripped(removed));
                 self.stats.trackers_removed += removed as u64;
@@ -202,12 +283,16 @@ impl Session {
     }
 
     /// Convenience for the shell: intercept raw address-bar text.
-    pub fn intercept_text(&mut self, text: &str, resource: ResourceType) -> Option<Decision> {
+    pub fn intercept_text(
+        &mut self,
+        text: &str,
+        resource: ResourceType,
+    ) -> Option<Decision<'static>> {
         let url = match crate::omnibox::resolve(text)? {
             crate::omnibox::Resolution::Navigate(url) => url,
             crate::omnibox::Resolution::Search { url, .. } => url,
         };
-        Some(self.intercept(&url, resource, None))
+        Some(self.intercept_owned(url, resource, None))
     }
 
     /// Cosmetic stylesheet for injection after a document commits.
@@ -260,6 +345,23 @@ mod tests {
     }
 
     #[test]
+    fn clean_request_borrows_its_url() {
+        let mut s = strict();
+        let url = Url::parse("https://cdn.example.com/app.js").unwrap();
+        let d = s.intercept(&url, ResourceType::Script, Some("example.com"));
+        assert!(matches!(d.url, Cow::Borrowed(_)));
+        assert!(!d.is_blocked());
+    }
+
+    #[test]
+    fn rewritten_request_owns_its_url() {
+        let mut s = strict();
+        let url = Url::parse("http://news.example/?utm_source=x").unwrap();
+        let d = s.intercept(&url, ResourceType::Document, None);
+        assert!(matches!(d.url, Cow::Owned(_)));
+    }
+
+    #[test]
     fn blocks_network_level_ads_and_telemetry() {
         let mut s = strict();
         let page = Url::parse("https://news.example/").unwrap();
@@ -267,10 +369,14 @@ mod tests {
         s.set_top_level("news.example");
 
         let ad = Url::parse("https://securepubads.g.doubleclick.net/tag/js/gpt.js").unwrap();
-        assert!(s.intercept(&ad, ResourceType::Script, Some("news.example")).is_blocked());
+        assert!(s
+            .intercept(&ad, ResourceType::Script, Some("news.example"))
+            .is_blocked());
 
         let telemetry = Url::parse("https://incoming.telemetry.mozilla.org/x").unwrap();
-        assert!(s.intercept(&telemetry, ResourceType::Xhr, Some("news.example")).is_blocked());
+        assert!(s
+            .intercept(&telemetry, ResourceType::Xhr, Some("news.example"))
+            .is_blocked());
     }
 
     #[test]
@@ -299,6 +405,17 @@ mod tests {
             s.storage_partition("ads.tracker.test"),
             "example.com|tracker.test"
         );
+    }
+
+    #[test]
+    fn notes_fill_then_drop_silently() {
+        let mut notes = Notes::new();
+        assert!(notes.is_empty());
+        for _ in 0..10 {
+            notes.push(Note::UpgradedToHttps);
+        }
+        assert_eq!(notes.len(), 6);
+        assert!(notes.contains(&Note::UpgradedToHttps));
     }
 
     #[test]

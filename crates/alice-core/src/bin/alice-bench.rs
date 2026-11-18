@@ -7,7 +7,9 @@
 use std::hint::black_box;
 use std::time::Instant;
 
-use alice_core::{FilterEngine, ResourceType, Session, Settings, Url};
+use alice_core::{
+    header_plan, resolve, FilterEngine, LruCache, ResourceType, Session, Settings, Url,
+};
 
 fn bench<F: FnMut()>(name: &str, iters: u64, mut f: F) -> f64 {
     // Warm the branch predictor and the caches before the timed loop.
@@ -61,6 +63,12 @@ fn main() {
         black_box(filter.decide(black_box("cdn.example.com"), ResourceType::Image));
     });
 
+    bench("header plan (cross-site)", 2_000_000, || {
+        black_box(header_plan(black_box(true)));
+    });
+
+    // Intercept runs before the allocation-heavy omnibox rows so heap churn
+    // from another benchmark cannot flatter or penalise it.
     let mut session = Session::new(Settings::strict());
     let tracked = Url::parse(
         "https://shop.example/item?utm_source=mail&utm_campaign=q4&fbclid=abc&id=42",
@@ -77,6 +85,28 @@ fn main() {
             ResourceType::Script,
             Some("example.com"),
         ));
+    });
+
+    let mut cache = LruCache::new(8 * 1024 * 1024);
+    cache.insert("home", vec![7u8; 2048]);
+    bench("cache get (hit, 2 KiB entry)", 2_000_000, || {
+        black_box(cache.get(black_box("home")).map(|value| value.len()));
+    });
+
+    bench("cache insert (2 KiB, hot)", 200_000, || {
+        black_box(cache.insert(black_box("home"), vec![7u8; 2048]));
+    });
+
+    bench("omnibox resolve: search", 1_000_000, || {
+        black_box(resolve(black_box("fastest private browser")).is_some());
+    });
+
+    bench("omnibox resolve: bare host", 1_000_000, || {
+        black_box(resolve(black_box("helium.computer")).is_some());
+    });
+
+    bench("cosmetic stylesheet build", 200_000, || {
+        black_box(filter.cosmetic_css().len());
     });
 
     println!();

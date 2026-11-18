@@ -30,7 +30,8 @@ impl Url {
         if s.is_empty() || s.len() > 8192 {
             return None;
         }
-        if s.chars().any(|c| c.is_control() || c.is_whitespace()) {
+        // One byte pass rejects controls, spaces and tabs before any scanning.
+        if s.bytes().any(|b| b <= 0x20 || b == 0x7f) {
             return None;
         }
 

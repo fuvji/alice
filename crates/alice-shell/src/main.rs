@@ -19,6 +19,7 @@ usage:
   alice                     open the browser
   alice <url|search>        open a destination
   alice --audit <url>       show exactly what Alice would do with a request
+  alice --self-check        run the engine's in-app acceptance checks
   alice --stats             print filter database counters
   alice --version           print version and codename
   alice --help              this text
@@ -46,6 +47,7 @@ fn main() -> ExitCode {
             println!("target: {}-{}", std::env::consts::OS, std::env::consts::ARCH);
             ExitCode::SUCCESS
         }
+        Some("--self-check") => self_check(),
         Some("--stats") => {
             let session = Session::new(Settings::strict());
             let stats = session.filter_stats();
@@ -83,7 +85,7 @@ fn main() -> ExitCode {
             }
 
             println!("alice {VERSION} ({CODENAME})");
-            println!("destination  {}", decision.url);
+            println!("destination  {}", decision.url.as_ref());
             println!(
                 "policy       allowed · {} hosts in filter set",
                 session.filter_stats().rules
@@ -157,6 +159,89 @@ fn launch(url: &str) -> std::io::Result<()> {
         .map(|_| ())
 }
 
+/// In-app acceptance checks. These run the shipped binary against the shipped
+/// filter set, so a broken rule file or a regressed funnel fails the build
+/// before a window is ever opened.
+fn self_check() -> ExitCode {
+    let mut failures = 0u32;
+    let mut check = |name: &str, ok: bool| {
+        if ok {
+            println!("[ok]   {name}");
+        } else {
+            println!("[FAIL] {name}");
+            failures += 1;
+        }
+    };
+
+    println!("alice {VERSION} ({CODENAME}) self-check");
+    let mut session = Session::new(Settings::strict());
+
+    let filters = session.filter_stats();
+    check(
+        &format!("filter set loaded ({} hosts, {} cosmetic)", filters.rules, filters.cosmetic),
+        filters.rules > 250 && filters.cosmetic > 0,
+    );
+
+    let ad = Url::parse("https://securepubads.g.doubleclick.net/tag/js/gpt.js").unwrap();
+    check(
+        "ad host refused at script time",
+        session.intercept(&ad, ResourceType::Script, Some("news.example")).is_blocked(),
+    );
+
+    let telemetry = Url::parse("https://incoming.telemetry.mozilla.org/x").unwrap();
+    check(
+        "telemetry refused even as a document",
+        session.intercept(&telemetry, ResourceType::Document, None).is_blocked(),
+    );
+
+    let clean = Url::parse("https://cdn.example.com/app.js").unwrap();
+    let clean_decision = session.intercept(&clean, ResourceType::Script, Some("news.test"));
+    check("clean host allowed", !clean_decision.is_blocked());
+    check(
+        "cross-site referrer withheld",
+        clean_decision.notes.contains(&alice_core::Note::ReferrerWithheld),
+    );
+
+    let tracked = Url::parse("http://shop.example/p?utm_source=x&gclid=y&id=9").unwrap();
+    let tracked_decision = session.intercept(&tracked, ResourceType::Document, None);
+    check(
+        "https upgrade applied",
+        tracked_decision.url.scheme == "https" && tracked_decision.url.to_string().ends_with("?id=9"),
+    );
+    check(
+        "two tracking parameters removed",
+        tracked_decision
+            .notes
+            .contains(&alice_core::Note::TrackersStripped(2)),
+    );
+
+    let local = Url::parse("http://localhost:8787/health").unwrap();
+    check(
+        "localhost never upgraded",
+        session.intercept(&local, ResourceType::Document, None).url.scheme == "http",
+    );
+
+    session.set_top_level("news.example.com");
+    check(
+        "storage double-keyed",
+        session.storage_partition("ads.tracker.test") == "example.com|tracker.test",
+    );
+
+    let cache = session.cache();
+    let cached = cache.insert("internal:home", vec![1u8; 512]) && cache.get("internal:home").is_some();
+    check("internal cache stores and returns", cached);
+    session.wipe();
+    check("wipe clears the cache", session.cache().get("internal:home").is_none());
+
+    if failures == 0 {
+        println!("PASS — engine and bundled data behave as specified");
+        ExitCode::SUCCESS
+    } else {
+        println!("FAIL — {failures} check(s) failed");
+        ExitCode::from(1)
+    }
+}
+
 fn audit(target: &str) -> ExitCode {
     let (url, kind) = match resolve(target) {
         Some(Resolution::Navigate(url)) => (url, "navigation"),
@@ -202,7 +287,7 @@ fn audit(target: &str) -> ExitCode {
     ExitCode::SUCCESS
 }
 
-fn report(label: &str, decision: &alice_core::Decision) {
+fn report(label: &str, decision: &alice_core::Decision<'_>) {
     let verdict = if decision.is_blocked() {
         match decision.verdict {
             alice_core::Verdict::Block(reason) => match reason {
@@ -215,8 +300,8 @@ fn report(label: &str, decision: &alice_core::Decision) {
     } else {
         "ALLOW"
     };
-    println!("{label:<44} {verdict:<18} {}", decision.url);
-    for note in &decision.notes {
+    println!("{label:<44} {verdict:<18} {}", decision.url.as_ref());
+    for note in decision.notes.iter() {
         match note {
             alice_core::Note::TrackersStripped(n) => println!("{:44} removed {n} tracking parameters", ""),
             alice_core::Note::UpgradedToHttps => println!("{:44} upgraded to https", ""),

@@ -1,0 +1,47 @@
+#!/usr/bin/env bash
+# Full local scan: build, test, in-app checks, benchmarks, live-site probe.
+# Exit status is non-zero if any stage fails.
+set -euo pipefail
+
+ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
+cd "$ROOT"
+
+SYSROOT="$(rustc --print sysroot)"
+SELF_CONTAINED="$SYSROOT/lib/rustlib/x86_64-pc-windows-gnu/bin/self-contained"
+if [ -d "$SELF_CONTAINED" ]; then
+  export PATH="$SELF_CONTAINED:$PATH"
+fi
+
+echo "== tests =="
+cargo test --workspace
+
+echo
+echo "== release build =="
+cargo build --release --workspace
+
+echo
+echo "== in-app self-check =="
+./target/release/alice --self-check
+
+echo
+echo "== filter database =="
+./target/release/alice --stats
+
+echo
+echo "== policy audit sample =="
+./target/release/alice --audit "http://shop.example/checkout?utm_source=mail&fbclid=x&id=7"
+
+echo
+echo "== engine benchmarks =="
+cargo run --release -p alice-core --bin alice-bench
+
+echo
+echo "== live site =="
+if command -v curl >/dev/null 2>&1; then
+  code="$(curl -s -o /dev/null -w '%{http_code}' --max-time 20 https://alice-nb1tvs.freebuff.site/)"
+  echo "https://alice-nb1tvs.freebuff.site -> $code"
+  [ "$code" = "200" ] || { echo "site probe failed"; exit 1; }
+fi
+
+echo
+echo "scan complete"

@@ -112,6 +112,10 @@ impl BuildHasher for FastBuild {
 /// The filter database and its live counters.
 pub struct FilterEngine {
     rules: HashMap<String, Category, FastBuild>,
+    /// Last two labels of every rule. A host whose two-label suffix is absent
+    /// cannot match any rule, so most clean requests stop after one probe. A
+    /// key with no deeper rules answers the request by itself.
+    gate: HashMap<String, Gate, FastBuild>,
     exceptions: HashSet<String, FastBuild>,
     cosmetic: Vec<Box<str>>,
     unsupported: usize,
@@ -130,6 +134,7 @@ impl FilterEngine {
     pub fn empty() -> Self {
         FilterEngine {
             rules: HashMap::with_hasher(FastBuild),
+            gate: HashMap::with_hasher(FastBuild),
             exceptions: HashSet::with_hasher(FastBuild),
             cosmetic: Vec::new(),
             unsupported: 0,
@@ -191,6 +196,14 @@ impl FilterEngine {
             let body = line.strip_prefix("||").unwrap_or(line);
             match clean_host(body) {
                 Some(host) => {
+                    if let Some(key) = two_label(&host) {
+                        let entry = self.gate.entry(key.to_owned()).or_default();
+                        if host == key {
+                            entry.category = Some(category);
+                        } else {
+                            entry.deeper = true;
+                        }
+                    }
                     self.rules.entry(host).or_insert(category);
                 }
                 None => self.unsupported += 1,
@@ -199,6 +212,7 @@ impl FilterEngine {
     }
 
     /// Category for a host, or `None` when it is not listed.
+    #[inline]
     pub fn category_of(&self, host: &str) -> Option<Category> {
         if host.is_empty() {
             return None;
@@ -206,6 +220,16 @@ impl FilterEngine {
         if !self.exceptions.is_empty() && walk(host, |c| self.exceptions.contains(c)) {
             return None;
         }
+
+        // One probe rejects clean hosts, and answers hosts whose two-label key
+        // is the only rule underneath it.
+        let key = two_label(host)?;
+        match self.gate.get(key) {
+            Some(gate) if !gate.deeper => return gate.category,
+            Some(_) => {}
+            None => return None,
+        }
+
         let mut candidate = host;
         loop {
             if let Some(&category) = self.rules.get(candidate) {
@@ -264,6 +288,24 @@ impl FilterEngine {
             blocked: self.blocked.get(),
             allowed: self.allowed.get(),
         }
+    }
+}
+
+/// What lives under a two-label key.
+#[derive(Clone, Copy, Default)]
+struct Gate {
+    category: Option<Category>,
+    deeper: bool,
+}
+
+/// Last two labels of a host, which is the shortest suffix every rule key can
+/// share with a matching host. `None` for single-label hosts.
+#[inline]
+fn two_label(host: &str) -> Option<&str> {
+    let last = host.rfind('.')?;
+    match host[..last].rfind('.') {
+        Some(prev) => Some(&host[prev + 1..]),
+        None => Some(host),
     }
 }
 
@@ -366,6 +408,25 @@ mod tests {
         assert_eq!(e.decide("ads.example", ResourceType::Document), Verdict::Allow);
         assert!(e.decide("ads.example", ResourceType::Script).is_blocked());
         assert!(e.decide("metrics.vendor.test", ResourceType::Document).is_blocked());
+    }
+
+    #[test]
+    fn gate_keeps_deep_rules_matching() {
+        let e = FilterEngine::from_text("||a.b.c.test^\n");
+        assert_eq!(e.category_of("x.a.b.c.test"), Some(Category::Ads));
+        assert_eq!(e.category_of("b.c.test"), None);
+        assert_eq!(e.category_of("cdn.example.com"), None);
+    }
+
+    #[test]
+    fn gate_answers_shallow_rules_directly() {
+        let e = FilterEngine::from_text("||ads.test^\n||deep.ads.test^\n||only.test^\n");
+        // `ads.test` has a deeper rule, so the walk must still run.
+        assert_eq!(e.category_of("x.ads.test"), Some(Category::Ads));
+        assert_eq!(e.category_of("deep.ads.test"), Some(Category::Ads));
+        // `only.test` is the whole subtree.
+        assert_eq!(e.category_of("a.b.only.test"), Some(Category::Ads));
+        assert_eq!(e.category_of("unlisted.test"), None);
     }
 
     #[test]

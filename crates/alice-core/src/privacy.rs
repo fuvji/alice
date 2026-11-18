@@ -56,11 +56,48 @@ const TRACKING_PARAMS: &[&str] = &[
     "trkcampaign",
 ];
 
+/// Headers Alice always asserts.
+pub const HEADER_SET: &[(&str, &str)] = &[("dnt", "1"), ("sec-gpc", "1")];
+
+/// Headers stripped from every request.
+pub const HEADER_REMOVE: &[&str] = &[
+    "x-client-data",
+    "sec-ch-ua",
+    "sec-ch-ua-mobile",
+    "sec-ch-ua-platform",
+    "sec-ch-ua-arch",
+    "sec-ch-ua-model",
+    "sec-ch-ua-bitness",
+    "sec-ch-ua-full-version",
+    "sec-ch-ua-full-version-list",
+    "sec-ch-ua-platform-version",
+    "sec-ch-ua-wow64",
+];
+
+/// Cross-site requests additionally lose the referrer.
+pub const HEADER_REMOVE_CROSS_SITE: &[&str] = &[
+    "x-client-data",
+    "sec-ch-ua",
+    "sec-ch-ua-mobile",
+    "sec-ch-ua-platform",
+    "sec-ch-ua-arch",
+    "sec-ch-ua-model",
+    "sec-ch-ua-bitness",
+    "sec-ch-ua-full-version",
+    "sec-ch-ua-full-version-list",
+    "sec-ch-ua-platform-version",
+    "sec-ch-ua-wow64",
+    "referer",
+];
+
 /// Headers the shell must not send, and the ones it always sends.
-#[derive(Clone, Debug, Default, PartialEq, Eq)]
+///
+/// Both lists are static, so building a plan is two pointer writes and no
+/// allocation. That matters: the plan is built for every request.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct HeaderPlan {
-    pub set: Vec<(&'static str, &'static str)>,
-    pub remove: Vec<&'static str>,
+    pub set: &'static [(&'static str, &'static str)],
+    pub remove: &'static [&'static str],
 }
 
 /// Build the header plan for a request.
@@ -68,37 +105,46 @@ pub struct HeaderPlan {
 /// Cross-site requests lose the referrer and every user-agent client hint that
 /// would narrow the fingerprint. `DNT` and `Sec-GPC` are always asserted: they
 /// are a request, not a promise, and Alice enforces the policy itself anyway.
+#[inline]
 pub fn header_plan(cross_site: bool) -> HeaderPlan {
-    let mut plan = HeaderPlan {
-        set: vec![("dnt", "1"), ("sec-gpc", "1")],
-        remove: vec![
-            "x-client-data",
-            "sec-ch-ua",
-            "sec-ch-ua-mobile",
-            "sec-ch-ua-platform",
-            "sec-ch-ua-arch",
-            "sec-ch-ua-model",
-            "sec-ch-ua-bitness",
-            "sec-ch-ua-full-version",
-            "sec-ch-ua-full-version-list",
-            "sec-ch-ua-platform-version",
-            "sec-ch-ua-wow64",
-        ],
-    };
-    if cross_site {
-        plan.remove.push("referer");
+    HeaderPlan {
+        set: HEADER_SET,
+        remove: if cross_site {
+            HEADER_REMOVE_CROSS_SITE
+        } else {
+            HEADER_REMOVE
+        },
     }
-    plan
+}
+
+/// True when the query contains at least one tracking parameter.
+///
+/// The session calls this before touching the URL so a clean request never
+/// pays for a copy.
+pub fn has_tracking(url: &Url) -> bool {
+    let Some(query) = url.query.as_deref() else {
+        return false;
+    };
+    query.split('&').any(|pair| {
+        let name = pair.split('=').next().unwrap_or(pair);
+        !name.is_empty() && is_tracking_param(name)
+    })
 }
 
 /// Remove tracking parameters in place and report how many were dropped.
 pub fn strip_tracking(url: &mut Url) -> usize {
+    if !has_tracking(url) {
+        return 0;
+    }
     let Some(query) = url.query.take() else {
         return 0;
     };
 
-    let mut kept: Vec<&str> = Vec::new();
+    // Single pass, single allocation. The previous shape built a Vec of kept
+    // pairs and joined it, which cost two allocations per tracked URL.
+    let mut kept = String::with_capacity(query.len());
     let mut removed = 0usize;
+    let mut first = true;
     for pair in query.split('&') {
         if pair.is_empty() {
             continue;
@@ -106,16 +152,16 @@ pub fn strip_tracking(url: &mut Url) -> usize {
         let name = pair.split('=').next().unwrap_or(pair);
         if is_tracking_param(name) {
             removed += 1;
-        } else {
-            kept.push(pair);
+            continue;
         }
+        if !first {
+            kept.push('&');
+        }
+        kept.push_str(pair);
+        first = false;
     }
 
-    if removed > 0 && !kept.is_empty() {
-        url.query = Some(kept.join("&"));
-    } else if removed == 0 {
-        url.query = Some(query);
-    }
+    url.query = if kept.is_empty() { None } else { Some(kept) };
     removed
 }
 
@@ -199,6 +245,15 @@ mod tests {
             url.to_string(),
             "https://shop.test/p?id=7&q=red"
         );
+    }
+
+    #[test]
+    fn detects_tracking_before_copying() {
+        let dirty = Url::parse("https://a.test/?utm_source=x&id=1").unwrap();
+        let clean = Url::parse("https://a.test/?id=1&sort=new").unwrap();
+        assert!(has_tracking(&dirty));
+        assert!(!has_tracking(&clean));
+        assert!(!has_tracking(&Url::parse("https://a.test/").unwrap()));
     }
 
     #[test]
