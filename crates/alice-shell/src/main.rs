@@ -158,7 +158,70 @@ fn fresh_profile() -> std::io::Result<std::path::PathBuf> {
     Ok(profile)
 }
 
-/// Best-effort cleanup of profiles left by earlier runs.
+/// True when a browser still holds this profile's `lockfile`.
+///
+/// Edge opens the profile lock for the lifetime of the window. Requesting the
+/// file with no sharing fails while that window is open, so pruning can never
+/// remove a profile that is in use — even one older than the age cutoff.
+#[cfg(target_os = "windows")]
+fn profile_in_use(profile: &std::path::Path) -> bool {
+    use std::os::windows::ffi::OsStrExt;
+    use std::ptr;
+
+    unsafe extern "system" {
+        fn CreateFileW(
+            name: *const u16,
+            access: u32,
+            share: u32,
+            security: *mut std::ffi::c_void,
+            creation: u32,
+            flags: u32,
+            template: *mut std::ffi::c_void,
+        ) -> *mut std::ffi::c_void;
+        fn CloseHandle(handle: *mut std::ffi::c_void) -> i32;
+        fn GetLastError() -> u32;
+    }
+
+    const GENERIC_READ: u32 = 0x8000_0000;
+    const OPEN_EXISTING: u32 = 3;
+    const FILE_ATTRIBUTE_NORMAL: u32 = 0x80;
+    const INVALID_HANDLE_VALUE: *mut std::ffi::c_void = -1isize as *mut std::ffi::c_void;
+    const ERROR_FILE_NOT_FOUND: u32 = 2;
+
+    let lockfile = profile.join("lockfile");
+    let wide: Vec<u16> = lockfile
+        .as_os_str()
+        .encode_wide()
+        .chain(std::iter::once(0))
+        .collect();
+
+    // SAFETY: `wide` is a NUL-terminated UTF-16 path that outlives the call.
+    let handle = unsafe {
+        CreateFileW(
+            wide.as_ptr(),
+            GENERIC_READ,
+            0,
+            ptr::null_mut(),
+            OPEN_EXISTING,
+            FILE_ATTRIBUTE_NORMAL,
+            ptr::null_mut(),
+        )
+    };
+    if handle == INVALID_HANDLE_VALUE {
+        // SAFETY: the call just failed, so there is no handle to close.
+        let error = unsafe { GetLastError() };
+        // Any failure other than "no lockfile" is treated as in use.
+        return error != ERROR_FILE_NOT_FOUND;
+    }
+    // SAFETY: `handle` is valid and owned by this function.
+    unsafe {
+        CloseHandle(handle);
+    }
+    false
+}
+
+/// Cleanup of profiles left by earlier runs. A profile must be older than a
+/// week *and* free of an active browser lock before it is removed.
 #[cfg(target_os = "windows")]
 fn prune_profiles(base: &std::path::Path) {
     let Ok(entries) = std::fs::read_dir(base) else {
@@ -168,7 +231,7 @@ fn prune_profiles(base: &std::path::Path) {
         if !entry
             .file_name()
             .to_string_lossy()
-            .starts_with("alice-profile")
+            .starts_with("alice-profile-")
         {
             continue;
         }
@@ -177,10 +240,11 @@ fn prune_profiles(base: &std::path::Path) {
         };
         let stale = modified
             .elapsed()
-            .map(|age| age.as_secs() > 24 * 60 * 60)
+            .map(|age| age.as_secs() > 7 * 24 * 60 * 60)
             .unwrap_or(false);
-        if stale {
-            let _ = std::fs::remove_dir_all(entry.path());
+        let path = entry.path();
+        if stale && !profile_in_use(&path) {
+            let _ = std::fs::remove_dir_all(path);
         }
     }
 }
@@ -196,6 +260,22 @@ mod tests {
         assert!(first.file_name().unwrap().to_string_lossy().starts_with("alice-profile-"));
         let _ = std::fs::remove_dir_all(&first);
         let _ = std::fs::remove_dir_all(&second);
+    }
+
+    #[test]
+    fn an_open_lockfile_blocks_pruning() {
+        let profile = super::fresh_profile().expect("profile");
+        let lockfile = profile.join("lockfile");
+        std::fs::write(&lockfile, b"").expect("lockfile");
+        let held = std::fs::OpenOptions::new()
+            .read(true)
+            .write(true)
+            .open(&lockfile)
+            .expect("hold lockfile");
+        assert!(super::profile_in_use(&profile));
+        drop(held);
+        assert!(!super::profile_in_use(&profile));
+        let _ = std::fs::remove_dir_all(&profile);
     }
 }
 

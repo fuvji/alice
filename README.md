@@ -26,7 +26,7 @@ trust.
 
 ## Status
 
-Engine: complete, tested, benchmarked. 61 tests pass, plus 11 in-app checks.
+Engine: complete, tested, benchmarked. 60 tests pass, plus 11 in-app checks.
 
 Shell: command-line audit, destination launch and filter statistics work today.
 The embedded native webview backend is **not** wired in this build: it needs
@@ -44,7 +44,7 @@ minute.
 ```bash
 git clone https://github.com/fuvji/alice
 cd alice
-./scripts/build.sh test        # 61 tests
+./scripts/build.sh test        # 60 tests
 ./scripts/build.sh release     # stripped release binary
 ./target/release/alice --self-check
 ./scripts/verify.sh            # tests, build, in-app checks, benchmarks, live site
@@ -58,7 +58,9 @@ Run the browser with the shortcut in this folder:
   `scripts/make-shortcut.ps1`.
 
 The launcher builds the release binary if it is missing, then applies policy and
-opens the destination in the platform webview with a disposable profile.
+opens the destination in the platform webview with a fresh disposable profile.
+Old profiles are pruned only after a week and only when no browser holds the
+profile's lockfile, so pruning cannot remove a window that is still open.
 
 Inspect a single request without opening anything:
 
@@ -99,7 +101,7 @@ black-boxed, after warm-up.
 
 Each row runs 200,000–2,000,000 iterations after a 10% warm-up; three runs at
 high process priority, median published (`scripts/bench.ps1`). The release
-binary is 416 KB (425,984 B). Publish the host with any number you quote.
+binary is 417 KB (427,520 B). Publish the host with any number you quote.
 
 ## The request funnel
 
@@ -171,12 +173,12 @@ scripts/                 build and filter-update wrappers
 cargo test -p alice-core
 ```
 
-61 tests: URL edge cases, omnibox resolution, tracker stripping, header policy,
+60 tests: URL edge cases, omnibox resolution, tracker stripping, header policy,
 partition keys, filter exceptions, gate/category agreement under duplicate
 rules, LRU eviction, cache wipe, arena slot recycling, shared URL components,
 one owned target buffer for path and query, in-place query filtering,
-a fresh profile directory per launch, and end-to-end policy flows over a
-realistic page load.
+a fresh profile directory per launch, lock-safe profile pruning, and end-to-end
+policy flows over a realistic page load.
 
 `alice --self-check` runs 11 more checks inside the shipped binary against the
 shipped filter set, so a broken list or regressed funnel fails before a window
