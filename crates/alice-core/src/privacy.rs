@@ -3,7 +3,7 @@
 //! These are pure functions so they can be unit-tested and benchmarked without
 //! a browser. The shell applies them to every request it emits.
 
-use crate::url::{Text, Url};
+use crate::url::Url;
 
 /// Query parameters that only exist to identify a person or a click.
 const TRACKING_PARAMS: &[&str] = &[
@@ -122,7 +122,7 @@ pub fn header_plan(cross_site: bool) -> HeaderPlan {
 /// The session calls this before touching the URL so a clean request never
 /// pays for a copy.
 pub fn has_tracking(url: &Url) -> bool {
-    let Some(query) = url.query.as_deref() else {
+    let Some(query) = url.query() else {
         return false;
     };
     query.split('&').any(|pair| {
@@ -136,36 +136,37 @@ pub fn strip_tracking(url: &mut Url) -> usize {
     if !has_tracking(url) {
         return 0;
     }
-    let Some(query) = url.query.take() else {
-        return 0;
+    // Single pass, then one rebuild of the combined target buffer.
+    let (kept, removed) = {
+        let Some(query) = url.query() else {
+            return 0;
+        };
+        let mut kept = String::with_capacity(query.len());
+        let mut removed = 0usize;
+        let mut first = true;
+        for pair in query.split('&') {
+            if pair.is_empty() {
+                continue;
+            }
+            let name = pair.split('=').next().unwrap_or(pair);
+            if is_tracking_param(name) {
+                removed += 1;
+                continue;
+            }
+            if !first {
+                kept.push('&');
+            }
+            kept.push_str(pair);
+            first = false;
+        }
+        (kept, removed)
     };
 
-    // Single pass, single allocation. The previous shape built a Vec of kept
-    // pairs and joined it, which cost two allocations per tracked URL.
-    let mut kept = String::with_capacity(query.len());
-    let mut removed = 0usize;
-    let mut first = true;
-    for pair in query.split('&') {
-        if pair.is_empty() {
-            continue;
-        }
-        let name = pair.split('=').next().unwrap_or(pair);
-        if is_tracking_param(name) {
-            removed += 1;
-            continue;
-        }
-        if !first {
-            kept.push('&');
-        }
-        kept.push_str(pair);
-        first = false;
-    }
-
-    url.query = if kept.is_empty() {
-        None
+    if kept.is_empty() {
+        url.set_query(None);
     } else {
-        Some(Text::from(kept))
-    };
+        url.set_query(Some(&kept));
+    }
     removed
 }
 
@@ -244,7 +245,8 @@ mod tests {
         )
         .unwrap();
         assert_eq!(strip_tracking(&mut url), 4);
-        assert_eq!(url.query.as_deref(), Some("id=7&q=red"));
+        assert_eq!(url.query(), Some("id=7&q=red"));
+        assert_eq!(url.request_target(), "/p?id=7&q=red");
         assert_eq!(
             url.to_string(),
             "https://shop.test/p?id=7&q=red"
@@ -264,14 +266,15 @@ mod tests {
     fn leaves_clean_query_untouched() {
         let mut url = Url::parse("https://a.test/?page=2&sort=new").unwrap();
         assert_eq!(strip_tracking(&mut url), 0);
-        assert_eq!(url.query.as_deref(), Some("page=2&sort=new"));
+        assert_eq!(url.query(), Some("page=2&sort=new"));
     }
 
     #[test]
     fn removes_all_params_when_all_track() {
         let mut url = Url::parse("https://a.test/?utm_source=x&fbclid=y").unwrap();
         assert_eq!(strip_tracking(&mut url), 2);
-        assert_eq!(url.query, None);
+        assert_eq!(url.query(), None);
+        assert_eq!(url.request_target(), "/");
         assert_eq!(url.to_string(), "https://a.test/");
     }
 

@@ -12,6 +12,9 @@ use alice_core::{
     ResourceType, Session, Settings, Url, CODENAME, VERSION,
 };
 
+/// Opened when the app is started without a destination.
+const HOME: &str = "https://alice-nb1tvs.freebuff.site";
+
 const USAGE: &str = "\
 alice — the quiet browser
 
@@ -30,13 +33,7 @@ telemetry; see docs/PRIVACY.md.";
 fn main() -> ExitCode {
     let args: Vec<String> = std::env::args().skip(1).collect();
     match args.first().map(String::as_str) {
-        None => {
-            println!("alice {VERSION} ({CODENAME})");
-            println!("Give me a destination to open, or inspect policy first:");
-            println!("  alice https://example.com");
-            println!("  alice --audit https://example.com");
-            ExitCode::SUCCESS
-        }
+        None => open(HOME),
         Some("--help" | "-h") => {
             println!("{USAGE}");
             ExitCode::SUCCESS
@@ -68,38 +65,41 @@ fn main() -> ExitCode {
             eprintln!("alice: unknown option {flag}\n\n{USAGE}");
             ExitCode::from(2)
         }
-        Some(target) => {
-            let destination = match resolve(target) {
-                Some(Resolution::Navigate(url)) => url,
-                Some(Resolution::Search { url, .. }) => url,
-                None => {
-                    eprintln!("alice: nothing to open");
-                    return ExitCode::from(2);
-                }
-            };
-            let mut session = Session::new(Settings::strict());
-            let decision = session.intercept(&destination, ResourceType::Document, None);
-            if decision.is_blocked() {
-                eprintln!("alice: refused {}", decision.url);
-                return ExitCode::from(3);
-            }
+        Some(target) => open(target),
+    }
+}
 
-            println!("alice {VERSION} ({CODENAME})");
-            println!("destination  {}", decision.url.as_ref());
-            println!(
-                "policy       allowed · {} hosts in filter set",
-                session.filter_stats().rules
-            );
-            match launch(&decision.url.to_string()) {
-                Ok(()) => {
-                    println!("window       system webview · disposable profile");
-                    ExitCode::SUCCESS
-                }
-                Err(err) => {
-                    eprintln!("alice: could not open a window: {err}");
-                    ExitCode::from(4)
-                }
-            }
+/// Resolve, apply policy, then hand the destination to the platform webview.
+fn open(target: &str) -> ExitCode {
+    let destination = match resolve(target) {
+        Some(Resolution::Navigate(url)) => url,
+        Some(Resolution::Search { url, .. }) => url,
+        None => {
+            eprintln!("alice: nothing to open");
+            return ExitCode::from(2);
+        }
+    };
+    let mut session = Session::new(Settings::strict());
+    let decision = session.intercept(&destination, ResourceType::Document, None);
+    if decision.is_blocked() {
+        eprintln!("alice: refused {}", decision.url);
+        return ExitCode::from(3);
+    }
+
+    println!("alice {VERSION} ({CODENAME})");
+    println!("destination  {}", decision.url.as_ref());
+    println!(
+        "policy       allowed · {} hosts in filter set",
+        session.filter_stats().rules
+    );
+    match launch(&decision.url.to_string()) {
+        Ok(()) => {
+            println!("window       system webview · disposable profile");
+            ExitCode::SUCCESS
+        }
+        Err(err) => {
+            eprintln!("alice: could not open a window: {err}");
+            ExitCode::from(4)
         }
     }
 }

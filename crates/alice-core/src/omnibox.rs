@@ -77,14 +77,20 @@ pub fn resolve_with(input: &str, engine: &SearchEngine) -> Option<Resolution> {
     }
 
     let encoded = encode_query(text);
-    // Provider components are `'static`, so only the encoded query allocates.
-    let url = Url {
-        scheme: Text::literal(engine.scheme),
-        host: Text::literal(engine.host),
-        port: None,
-        path: Text::literal(engine.path),
-        query: Some(Text::from(format!("{}={}", engine.query_key, encoded))),
-    };
+    // Build the combined target directly: one buffer, no format-then-parse.
+    let mut target =
+        String::with_capacity(engine.path.len() + engine.query_key.len() + encoded.len() + 2);
+    target.push_str(engine.path);
+    target.push('?');
+    target.push_str(engine.query_key);
+    target.push('=');
+    target.push_str(&encoded);
+    let url = Url::from_target(
+        Text::literal(engine.scheme),
+        Text::literal(engine.host),
+        None,
+        target,
+    );
     Some(Resolution::Search {
         query: text.to_string(),
         url,

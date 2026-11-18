@@ -26,7 +26,7 @@ trust.
 
 ## Status
 
-Engine: complete, tested, benchmarked. 54 tests pass, plus 11 in-app checks.
+Engine: complete, tested, benchmarked. 57 tests pass, plus 11 in-app checks.
 
 Shell: command-line audit, destination launch and filter statistics work today.
 The embedded native webview backend is **not** wired in this build: it needs
@@ -44,7 +44,7 @@ minute.
 ```bash
 git clone https://github.com/fuvji/alice
 cd alice
-./scripts/build.sh test        # 54 tests
+./scripts/build.sh test        # 57 tests
 ./scripts/build.sh release     # stripped release binary
 ./target/release/alice --self-check
 ./scripts/verify.sh            # tests, build, in-app checks, benchmarks, live site
@@ -90,14 +90,16 @@ black-boxed, after warm-up.
 
 | Operation | Path | Time | Throughput |
 | --- | --- | ---: | ---: |
-| Filter decision, blocked host | one gate probe, shallow rule | **28.7 ns** | 34.8 M/s |
-| Filter decision, clean host | one gate probe, no allocation | **16.2 ns** | 61.7 M/s |
-| URL parse | interned scheme and root path | **245 ns** | 4.1 M/s |
-| Intercept, rewritten navigation | shared clone + upgrade + strip + decide | **186 ns** | 5.4 M/s |
-| Intercept, clean subresource | borrowed URL, no copy | **52.5 ns** | 19.0 M/s |
-| Cache hit, 2 KiB entry | recycled arena key, no allocation | **42.8 ns** | 23.4 M/s |
+| Filter decision, blocked host | one gate probe, shallow rule | **28.9 ns** | 34.6 M/s |
+| Filter decision, clean host | one gate probe, no allocation | **16.1 ns** | 62.2 M/s |
+| URL parse | path and query in one shared target buffer | **238 ns** | 4.2 M/s |
+| Intercept, rewritten navigation | shared clone, rebuild target, upgrade, strip, decide | **225 ns** | 4.4 M/s |
+| Intercept, clean subresource | borrowed URL, no copy | **51.7 ns** | 19.3 M/s |
+| Cache hit, 2 KiB entry | recycled arena key, no allocation | **42.3 ns** | 23.7 M/s |
 
-The release binary is 407 KB (416,768 B). Publish the host with any number you quote.
+Each row runs 200,000–2,000,000 iterations after a 10% warm-up; three runs at
+high process priority, median published (`scripts/bench.ps1`). The release
+binary is 409 KB (418,304 B). Publish the host with any number you quote.
 
 ## The request funnel
 
@@ -169,10 +171,11 @@ scripts/                 build and filter-update wrappers
 cargo test -p alice-core
 ```
 
-54 tests: URL edge cases, omnibox resolution, tracker stripping, header policy,
+57 tests: URL edge cases, omnibox resolution, tracker stripping, header policy,
 partition keys, filter exceptions, gate/category agreement under duplicate
 rules, LRU eviction, cache wipe, arena slot recycling, shared URL components,
-and end-to-end policy flows over a realistic page load.
+one target buffer for path and query, and end-to-end policy flows over a
+realistic page load.
 
 `alice --self-check` runs 11 more checks inside the shipped binary against the
 shipped filter set, so a broken list or regressed funnel fails before a window

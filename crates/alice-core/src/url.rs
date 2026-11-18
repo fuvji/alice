@@ -7,7 +7,9 @@
 //!
 //! Components use [`Text`], which is free to clone for the handful of literals
 //! a URL usually contains (`https`, `/`) and an atomic increment otherwise.
-//! Rewriting a URL therefore copies almost nothing.
+//! The path and query live in one buffer: a URL parses into two allocations
+//! (host and target) instead of three, `request_target` returns a slice, and a
+//! clone shares every buffer.
 
 use std::fmt;
 use std::hash::{Hash, Hasher};
@@ -113,7 +115,7 @@ impl From<String> for Text {
 
 /// A parsed URL. Hosts are lowercased and fragments are dropped — Alice never
 /// sends a fragment to a server and never keeps one in the block cache key.
-#[derive(Clone, PartialEq, Eq, Debug)]
+#[derive(Clone, Debug)]
 pub struct Url {
     /// Lowercase scheme, e.g. `https`.
     pub scheme: Text,
@@ -121,13 +123,52 @@ pub struct Url {
     pub host: Text,
     /// Explicit port, if the input had one.
     pub port: Option<u16>,
-    /// Always begins with `/`, or holds the opaque payload for `about:`/`alice:`.
-    pub path: Text,
-    /// Query string without the leading `?`.
-    pub query: Option<Text>,
+    /// `path` optionally followed by `?` and the query, in one buffer.
+    target: Text,
+    /// Length of the path prefix inside `target`.
+    path_len: u32,
+    /// Whether `target` currently carries a query.
+    has_query: bool,
 }
 
 impl Url {
+    /// Build from an already-formed request target (`path` or `path?query`).
+    ///
+    /// One allocation, no re-scan of the components.
+    pub fn from_target(scheme: Text, host: Text, port: Option<u16>, target: String) -> Self {
+        let path_len = target.find('?').unwrap_or(target.len());
+        let has_query = path_len < target.len();
+        Url {
+            scheme,
+            host,
+            port,
+            target: Text::from(target),
+            path_len: path_len as u32,
+            has_query,
+        }
+    }
+
+    /// Build from components.
+    pub fn new(
+        scheme: Text,
+        host: Text,
+        port: Option<u16>,
+        path: &str,
+        query: Option<&str>,
+    ) -> Self {
+        let path = if path.is_empty() { "/" } else { path };
+        let mut target =
+            String::with_capacity(path.len() + query.map_or(0, |value| value.len() + 1));
+        target.push_str(path);
+        if let Some(query) = query {
+            if !query.is_empty() {
+                target.push('?');
+                target.push_str(query);
+            }
+        }
+        Self::from_target(scheme, host, port, target)
+    }
+
     /// Parse `input`. Returns `None` for anything that is not a usable URL.
     pub fn parse(input: &str) -> Option<Self> {
         let s = input.trim();
@@ -154,12 +195,14 @@ impl Url {
                 if !is_scheme(scheme) {
                     return None;
                 }
+                let payload = &s[i + 1..];
                 return Some(Url {
                     scheme: scheme_text(scheme),
                     host: Text::literal(""),
                     port: None,
-                    path: Text::from(&s[i + 1..]),
-                    query: None,
+                    target: Text::from(payload),
+                    path_len: payload.len() as u32,
+                    has_query: false,
                 });
             }
         };
@@ -196,18 +239,70 @@ impl Url {
             Some((p, q)) => (p, if q.is_empty() { None } else { Some(q) }),
             None => (tail, None),
         };
+        let path = if path.is_empty() { "/" } else { path };
+
+        let (target, has_query) = match query {
+            Some(query) => {
+                let mut buffer = String::with_capacity(path.len() + 1 + query.len());
+                buffer.push_str(path);
+                buffer.push('?');
+                buffer.push_str(query);
+                (Text::from(buffer), true)
+            }
+            None if path == "/" => (Text::literal("/"), false),
+            None => (Text::from(path), false),
+        };
 
         Some(Url {
             scheme: scheme_text(scheme),
             host: lower_text(host),
             port,
-            path: if path.is_empty() || path == "/" {
-                Text::literal("/")
-            } else {
-                Text::from(path)
-            },
-            query: query.map(Text::from),
+            target,
+            path_len: path.len() as u32,
+            has_query,
         })
+    }
+
+    /// Path portion, always starting with `/` for hierarchical URLs.
+    #[inline]
+    pub fn path(&self) -> &str {
+        &self.target[..self.path_len as usize]
+    }
+
+    /// Query without the leading `?`.
+    #[inline]
+    pub fn query(&self) -> Option<&str> {
+        if self.has_query {
+            Some(&self.target[self.path_len as usize + 1..])
+        } else {
+            None
+        }
+    }
+
+    /// Path plus query, the part a server actually receives. No allocation.
+    #[inline]
+    pub fn request_target(&self) -> &str {
+        if self.has_query {
+            &self.target
+        } else {
+            &self.target[..self.path_len as usize]
+        }
+    }
+
+    /// Replace the query in place. Passing `None` drops it without copying the
+    /// path: the target buffer keeps its prefix and the dead suffix is ignored.
+    pub fn set_query(&mut self, query: Option<&str>) {
+        match query {
+            Some(query) if !query.is_empty() => {
+                let mut buffer = String::with_capacity(self.path_len as usize + query.len() + 2);
+                buffer.push_str(self.path());
+                buffer.push('?');
+                buffer.push_str(query);
+                self.target = Text::from(buffer);
+                self.has_query = true;
+            }
+            _ => self.has_query = false,
+        }
     }
 
     /// Scheme/host/port triple, e.g. `https://example.com:8443`.
@@ -250,19 +345,22 @@ impl Url {
             || (h.starts_with("172.") && private_172(h))
     }
 
-    /// Path plus query, the part a server actually receives.
-    pub fn request_target(&self) -> String {
-        match &self.query {
-            Some(q) => format!("{}?{}", self.path, q),
-            None => self.path.to_string(),
-        }
-    }
-
     /// Rewrite the scheme in place (used by the HTTPS upgrade).
     pub fn set_scheme(&mut self, scheme: &str) {
         self.scheme = scheme_text(scheme);
     }
 }
+
+impl PartialEq for Url {
+    fn eq(&self, other: &Self) -> bool {
+        self.scheme == other.scheme
+            && self.host == other.host
+            && self.port == other.port
+            && self.request_target() == other.request_target()
+    }
+}
+
+impl Eq for Url {}
 
 /// Known schemes are interned as literals, so the common case allocates nothing.
 fn scheme_text(raw: &str) -> Text {
@@ -343,14 +441,14 @@ fn is_scheme(s: &str) -> bool {
 impl fmt::Display for Url {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         if self.host.is_empty() {
-            return write!(f, "{}:{}", self.scheme, self.path);
+            return write!(f, "{}:{}", self.scheme, self.path());
         }
         write!(f, "{}://{}", self.scheme, self.host)?;
         if let Some(p) = self.port {
             write!(f, ":{p}")?;
         }
-        f.write_str(&self.path)?;
-        if let Some(q) = &self.query {
+        f.write_str(self.path())?;
+        if let Some(q) = self.query() {
             write!(f, "?{q}")?;
         }
         Ok(())
@@ -367,8 +465,8 @@ mod tests {
         assert_eq!(u.scheme, "https");
         assert_eq!(u.host, "example.com");
         assert_eq!(u.port, Some(8443));
-        assert_eq!(u.path, "/a/b");
-        assert_eq!(u.query.as_deref(), Some("x=1&y=2"));
+        assert_eq!(u.path(), "/a/b");
+        assert_eq!(u.query(), Some("x=1&y=2"));
         assert_eq!(u.request_target(), "/a/b?x=1&y=2");
         assert_eq!(u.to_string(), "https://example.com:8443/a/b?x=1&y=2");
     }
@@ -377,8 +475,8 @@ mod tests {
     fn drops_userinfo_and_fragment_only_query() {
         let u = Url::parse("http://user:pw@site.test/p#x?y").unwrap();
         assert_eq!(u.host, "site.test");
-        assert_eq!(u.query, None);
-        assert_eq!(u.path, "/p");
+        assert_eq!(u.query(), None);
+        assert_eq!(u.path(), "/p");
     }
 
     #[test]
@@ -396,6 +494,7 @@ mod tests {
         assert_eq!(u.to_string(), "about:blank");
         let home = Url::parse("alice:home").unwrap();
         assert!(home.host.is_empty());
+        assert_eq!(home.path(), "home");
     }
 
     #[test]
@@ -415,23 +514,56 @@ mod tests {
     }
 
     #[test]
+    fn path_and_query_share_one_buffer() {
+        let u = Url::parse("https://example.com/a/b?x=1").unwrap();
+        assert_eq!(u.path(), "/a/b");
+        assert_eq!(u.query(), Some("x=1"));
+        assert_eq!(u.request_target(), "/a/b?x=1");
+        // The target, the path slice and the query slice all point into the
+        // same allocation.
+        let base = u.target.as_str().as_ptr();
+        assert_eq!(u.request_target().as_ptr(), base);
+        assert_eq!(u.path().as_ptr(), base);
+        assert_eq!(u.query().unwrap().as_ptr(), base.wrapping_add(5));
+    }
+
+    #[test]
+    fn dropping_the_query_keeps_the_path_prefix() {
+        let mut u = Url::parse("https://example.com/a/b?utm_source=x&id=1").unwrap();
+        u.set_query(None);
+        assert_eq!(u.path(), "/a/b");
+        assert_eq!(u.query(), None);
+        assert_eq!(u.request_target(), "/a/b");
+        assert_eq!(u.to_string(), "https://example.com/a/b");
+        // Same visible URL compares equal even though the buffer still holds
+        // the dead suffix.
+        assert_eq!(u, Url::parse("https://example.com/a/b").unwrap());
+    }
+
+    #[test]
+    fn set_query_replaces_in_place() {
+        let mut u = Url::parse("https://example.com/a").unwrap();
+        u.set_query(Some("id=2"));
+        assert_eq!(u.request_target(), "/a?id=2");
+        u.set_query(Some("id=3&page=2"));
+        assert_eq!(u.request_target(), "/a?id=3&page=2");
+        assert_eq!(u.path(), "/a");
+    }
+
+    #[test]
     fn clone_shares_backing_strings() {
         let u = Url::parse("https://example.com/a/b?x=1").unwrap();
         let v = u.clone();
         assert_eq!(u, v);
         assert_eq!(u.host.as_str().as_ptr(), v.host.as_str().as_ptr());
-        assert_eq!(u.path.as_str().as_ptr(), v.path.as_str().as_ptr());
-        assert_eq!(
-            u.query.as_deref().unwrap().as_ptr(),
-            v.query.as_deref().unwrap().as_ptr()
-        );
+        assert_eq!(u.request_target().as_ptr(), v.request_target().as_ptr());
     }
 
     #[test]
     fn root_path_and_scheme_are_static() {
         let u = Url::parse("https://example.com/").unwrap();
-        assert_eq!(u.path, "/");
+        assert_eq!(u.path(), "/");
         // Literal storage must not allocate a buffer of its own.
-        assert!(matches!(u.path.0, TextRepr::Static("/")));
+        assert!(matches!(u.target.0, TextRepr::Static("/")));
     }
 }

@@ -573,16 +573,16 @@
             <tr><th>Operation</th><th>Engine path</th><th>Time</th><th>Throughput</th></tr>
           </thead>
           <tbody>
-            <tr><td>Filter decision — blocked host</td><td>one gate probe answers shallow rules</td><td class="num">28.7 ns</td><td class="num">34.8 M/s</td></tr>
-            <tr><td>Filter decision — clean host</td><td>one gate probe, no allocation</td><td class="num">16.2 ns</td><td class="num">61.7 M/s</td></tr>
-            <tr><td>URL parse</td><td>interned scheme and root path, shared components</td><td class="num">245 ns</td><td class="num">4.1 M/s</td></tr>
-            <tr><td>Intercept — rewritten navigation</td><td>shared URL clone + upgrade + strip + decide</td><td class="num">186 ns</td><td class="num">5.4 M/s</td></tr>
-            <tr><td>Intercept — clean subresource</td><td>borrowed URL, decide, headers, partition</td><td class="num">52.5 ns</td><td class="num">19.0 M/s</td></tr>
-            <tr><td>Cache hit — internal page</td><td>hash probe, recycled arena key, no allocation</td><td class="num">42.8 ns</td><td class="num">23.4 M/s</td></tr>
+            <tr><td>Filter decision — blocked host</td><td>one gate probe answers shallow rules</td><td class="num">28.9 ns</td><td class="num">34.6 M/s</td></tr>
+            <tr><td>Filter decision — clean host</td><td>one gate probe, no allocation</td><td class="num">16.1 ns</td><td class="num">62.2 M/s</td></tr>
+            <tr><td>URL parse</td><td>path and query in one shared target buffer</td><td class="num">238 ns</td><td class="num">4.2 M/s</td></tr>
+            <tr><td>Intercept — rewritten navigation</td><td>shared clone, rebuild target, upgrade, strip, decide</td><td class="num">225 ns</td><td class="num">4.4 M/s</td></tr>
+            <tr><td>Intercept — clean subresource</td><td>borrowed URL, decide, headers, partition</td><td class="num">51.7 ns</td><td class="num">19.3 M/s</td></tr>
+            <tr><td>Cache hit — internal page</td><td>hash probe, recycled arena key, no allocation</td><td class="num">42.3 ns</td><td class="num">23.7 M/s</td></tr>
           </tbody>
         </table>
       </div>
-      <p class="method reveal">Host <span class="dotg"><i></i>Windows · x86_64</span>, Rust 1.99.1, release profile, 1–2 million iterations per row, median of three runs. Reproduce with <code>cargo run --release -p alice-core --bin alice-bench</code>. Your machine will differ; the method will not.</p>
+      <p class="method reveal">Host <span class="dotg"><i></i>Windows · x86_64</span>, Rust 1.99.1, release profile. Each row runs 200,000–2,000,000 iterations after a 10% warm-up; three runs at high process priority, median published. Reproduce with <code>cargo run --release -p alice-core --bin alice-bench</code>. Your machine will differ; the method will not.</p>
     </div>
   </section>
 
