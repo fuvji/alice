@@ -196,15 +196,22 @@ impl FilterEngine {
             let body = line.strip_prefix("||").unwrap_or(line);
             match clean_host(body) {
                 Some(host) => {
-                    if let Some(key) = two_label(&host) {
-                        let entry = self.gate.entry(key.to_owned()).or_default();
-                        if host == key {
-                            entry.category = Some(category);
+                    let key = two_label(&host).map(str::to_owned);
+                    let is_root = key.as_deref() == Some(host.as_str());
+
+                    // The first category for a host wins in the rule map. The
+                    // gate must publish that same category, not the category of
+                    // a later duplicate rule under another section tag.
+                    let stored = *self.rules.entry(host).or_insert(category);
+
+                    if let Some(key) = key {
+                        let entry = self.gate.entry(key).or_default();
+                        if is_root {
+                            entry.category = Some(stored);
                         } else {
                             entry.deeper = true;
                         }
                     }
-                    self.rules.entry(host).or_insert(category);
                 }
                 None => self.unsupported += 1,
             }
@@ -416,6 +423,18 @@ mod tests {
         assert_eq!(e.category_of("x.a.b.c.test"), Some(Category::Ads));
         assert_eq!(e.category_of("b.c.test"), None);
         assert_eq!(e.category_of("cdn.example.com"), None);
+    }
+
+    #[test]
+    fn gate_category_matches_rule_map_for_duplicates() {
+        let e = FilterEngine::from_text(
+            "! [ads]\n||example.test^\n! [trackers]\n||example.test^\n||deep.example.test^\n",
+        );
+        // First rule wins in the map, and the gate must agree for the root and
+        // for every host that resolves through that root.
+        assert_eq!(e.category_of("example.test"), Some(Category::Ads));
+        assert_eq!(e.category_of("other.example.test"), Some(Category::Ads));
+        assert_eq!(e.category_of("deep.example.test"), Some(Category::Trackers));
     }
 
     #[test]

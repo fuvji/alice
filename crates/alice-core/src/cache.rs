@@ -30,7 +30,10 @@ pub struct CacheStats {
 /// LRU cache bounded by total payload bytes.
 pub struct LruCache {
     map: HashMap<Arc<str>, Slot>,
-    keys: Vec<Arc<str>>,
+    /// Slot per key id. Evicted ids are cleared and recycled, so the arena
+    /// never grows beyond the number of live entries plus concurrent churn.
+    keys: Vec<Option<Arc<str>>>,
+    free: Vec<u32>,
     order: VecDeque<(u32, u64)>,
     seq: u64,
     budget: usize,
@@ -46,6 +49,7 @@ impl LruCache {
         LruCache {
             map: HashMap::new(),
             keys: Vec::new(),
+            free: Vec::new(),
             order: VecDeque::new(),
             seq: 0,
             budget,
@@ -101,8 +105,17 @@ impl LruCache {
             Some((key, slot)) => (key, slot.id),
             None => {
                 let key: Arc<str> = Arc::from(key);
-                let id = self.keys.len() as u32;
-                self.keys.push(Arc::clone(&key));
+                let id = match self.free.pop() {
+                    Some(id) => {
+                        self.keys[id as usize] = Some(Arc::clone(&key));
+                        id
+                    }
+                    None => {
+                        let id = self.keys.len() as u32;
+                        self.keys.push(Some(Arc::clone(&key)));
+                        id
+                    }
+                };
                 (key, id)
             }
         };
@@ -122,7 +135,7 @@ impl LruCache {
 
     fn evict_one(&mut self) -> bool {
         while let Some((id, seq)) = self.order.pop_front() {
-            let Some(key) = self.keys.get(id as usize).cloned() else {
+            let Some(key) = self.keys.get(id as usize).and_then(|slot| slot.clone()) else {
                 continue;
             };
             if let Some(slot) = self.map.get(key.as_ref()) {
@@ -130,6 +143,8 @@ impl LruCache {
                     let len = slot.data.len();
                     self.map.remove(key.as_ref());
                     self.bytes -= len;
+                    self.keys[id as usize] = None;
+                    self.free.push(id);
                     self.evictions += 1;
                     return true;
                 }
@@ -147,6 +162,7 @@ impl LruCache {
         }
         self.order.clear();
         self.keys.clear();
+        self.free.clear();
         self.bytes = 0;
         self.hits = 0;
         self.misses = 0;
@@ -212,6 +228,24 @@ mod tests {
         assert_eq!(cache.stats().entries, 1);
         assert_eq!(cache.stats().bytes, 4);
         assert_eq!(cache.keys.len(), 1);
+    }
+
+    #[test]
+    fn eviction_recycles_arena_slots() {
+        let mut cache = LruCache::new(8);
+        for i in 0..200 {
+            cache.insert(&format!("key{i}"), vec![0u8; 4]);
+        }
+
+        let live = cache.keys.iter().filter(|slot| slot.is_some()).count();
+        assert_eq!(live, cache.stats().entries);
+        assert!(
+            cache.keys.len() <= 4,
+            "arena grew to {} slots",
+            cache.keys.len()
+        );
+        assert_eq!(cache.free.len(), cache.keys.len() - live);
+        assert!(cache.get("key0").is_none());
     }
 
     #[test]
