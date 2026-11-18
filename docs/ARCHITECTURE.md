@@ -73,6 +73,13 @@ A new tab loads a local, inline **New Tab** page with a search box through
 bar shows a placeholder until focused, then restores the active tab's URL or
 the placeholder on tab switches.
 
+The window owns one `Session`, shared by every tab. Bookmarks (☆/Ctrl+D),
+history (`Ctrl+H`), the native ⋮ menu, protection toggles and zoom are app
+state; bookmarks, history and settings are written to
+`%LOCALAPPDATA%\Alice` and reloaded on the next launch. Internal
+`alice:bookmarks`, `alice:history` and `alice:settings` pages use the same
+controller and are rendered with `NavigateToString`.
+
 ## The filter engine
 
 Rules are host-anchored, derived from EasyList syntax:
@@ -93,6 +100,23 @@ of `example.com` would break sites, which is worse than missing an ad.
 Document requests are allowed through ad and tracker rules so a deliberate
 navigation still lands. Telemetry hosts are refused at every resource type.
 
+## Request interception in the native app
+
+Each controller installs a `WebResourceRequested` filter for `*` before its
+first navigation, so the start page and every later page pass through
+`alice-core`. The callback checks whether the request URI matches the tab's
+pending document; non-document requests go to `Session::intercept` as
+`ResourceType::Other` and are answered with a synthetic 403 when refused. This
+is what makes a blocked image or script fail before WebView2 can fetch it.
+
+Top-level navigation takes a separate path because WebView2 cannot rewrite a
+request in place. `NavigationStarting` runs the same engine funnel; if the
+engine upgrades the scheme or removes tracking parameters, the app cancels the
+navigation and starts a new one at the rewritten URL. A blocked document is
+replaced with a local Alice policy page. A controller-owned session setting
+changes immediately when a menu toggle flips; the next request sees the new
+policy.
+
 ## Zero footprint
 
 - No telemetry code path exists in the binary, not even a disabled one.
@@ -101,6 +125,8 @@ navigation still lands. Telemetry hosts are refused at every resource type.
 - The native app keeps a local WebView2 profile at
   `%LOCALAPPDATA%\Alice\WebView2`; delete that folder to reset it. Nothing in
   that profile is uploaded by Alice.
+- Bookmarks and history are plain local files (`bookmarks.tsv`, `history.tsv`),
+  written only on this machine; history can be cleared from the menu.
 - The cache overwrites bytes before dropping them.
 - The shell ships no analytics, no crash reporter and no update pinger.
 
@@ -121,15 +147,15 @@ engine. That means:
 
 - The HTML/CSS/JS engine is the installed WebView2 Runtime. It is updated by
   Microsoft, not by Alice.
-- The current native shell applies the engine decision to address-bar and
-  top-level page navigations. Header shaping and subresource interception are
-  not yet wired to WebView2; this build does not claim network-level blocking
-  for every image, script or frame.
+- The native shell installs `WebResourceRequested` for every controller and
+  applies the engine to subresources as well as top-level documents. Header
+  shaping and the storage partition are still not wired into WebView2.
 - Tabs are horizontal only. There is no vertical tab strip, split view, tab
   grouping or hibernation; inactive controllers remain live.
-- There is no bookmark manager, history page, password manager, sync, private
-  mode, find-in-page, zoom control or download manager, and WebView2 cannot
-  load arbitrary Chromium extensions.
+- There is no password manager, sync, private mode, find-in-page or download
+  manager, and WebView2 cannot load arbitrary Chromium extensions.
+- Zoom and the three protection toggles are available; there is no full
+  settings surface for every WebView2 policy.
 - Alice does not perform TLS interception and never will.
 - A browser is not a sandbox boundary by itself. Alice relies on the OS
   webview's process isolation.

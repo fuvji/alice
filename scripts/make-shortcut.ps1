@@ -3,7 +3,7 @@ $ErrorActionPreference = "Stop"
 
 $root = Split-Path -Parent $PSScriptRoot
 $target = Join-Path $root "Alice Browser.cmd"
-$icon = Join-Path $root "target\release\alice-app.exe"
+$icon = Join-Path $root "runtime\alice.ico"
 
 if (-not (Test-Path $target)) {
     throw "launcher not found: $target"

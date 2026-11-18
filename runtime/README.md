@@ -1,4 +1,11 @@
-# WebView2Loader.dll
+# WebView2Loader.dll and Alice icon
+
+`alice.ico` is the app/window/shortcut icon: a dark disc with the aurora ring
+and a white lowercase **a**, stored as a multi-size 32-bit DIB icon (16–256 px).
+It is compiled into the app and written to `%LOCALAPPDATA%\Alice\alice.ico`
+at startup so the window class, title bar and taskbar can load it without a
+sidecar file next to the executable. `scripts/make-shortcut.ps1` points the
+Windows shortcut at the same file.
 
 This loader is compiled into `Alice.exe` and written to
 `%LOCALAPPDATA%\Alice\WebView2Loader-1.0.4314.35.dll` at startup.

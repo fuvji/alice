@@ -1,0 +1,21 @@
+<!doctype html>
+<html lang="en">
+<meta charset="utf-8">
+<title>Alice traffic test</title>
+<body style="background:#17171a;color:#f2f2f4;font:16px 'Segoe UI',system-ui;padding:40px">
+<h1>Alice traffic test</h1>
+<p>This page requests one ad, one tracker and one telemetry endpoint, then clicks a
+link carrying an HTTPS upgrade candidate and tracking parameters.</p>
+
+<img src="https://securepubads.g.doubleclick.net/tag/js/gpt.js" width="1" height="1" alt="">
+<script src="https://www.google-analytics.com/analytics.js"></script>
+<img src="https://incoming.telemetry.mozilla.org/telemetry/ping" width="1" height="1" alt="">
+
+<p><a id="story" href="http://example.com/?utm_source=alice&amp;fbclid=x&amp;id=7">Open the tracked story</a></p>
+<script>
+  setTimeout(function () {
+    document.getElementById('story').click();
+  }, 400);
+</script>
+</body>
+</html>

@@ -22,12 +22,8 @@ pub type CreateEnvironment = unsafe extern "system" fn(
 ) -> Hr;
 
 pub type EnvCallback = unsafe extern "system" fn(app: *mut c_void, hr: Hr, env: *mut c_void);
-pub type ControllerCallback = unsafe extern "system" fn(
-    app: *mut c_void,
-    tag: usize,
-    hr: Hr,
-    controller: *mut c_void,
-);
+pub type ControllerCallback =
+    unsafe extern "system" fn(app: *mut c_void, tag: usize, hr: Hr, controller: *mut c_void);
 pub type EventCallback = unsafe extern "system" fn(
     app: *mut c_void,
     tag: usize,
@@ -42,6 +38,7 @@ pub const EVENT_NAVIGATION_COMPLETED: u32 = 3;
 pub const EVENT_TITLE_CHANGED: u32 = 4;
 pub const EVENT_NEW_WINDOW: u32 = 5;
 pub const EVENT_ACCELERATOR_KEY: u32 = 6;
+pub const EVENT_WEB_RESOURCE: u32 = 7;
 
 #[repr(C)]
 pub struct EnvHandlerVtbl {
@@ -99,12 +96,20 @@ pub struct EventHandler {
 
 #[repr(C)]
 pub struct EnvVtbl {
-    pub query_interface: unsafe extern "system" fn(*mut c_void, *const c_void, *mut *mut c_void) -> Hr,
+    pub query_interface:
+        unsafe extern "system" fn(*mut c_void, *const c_void, *mut *mut c_void) -> Hr,
     pub add_ref: unsafe extern "system" fn(*mut c_void) -> u32,
     pub release: unsafe extern "system" fn(*mut c_void) -> u32,
     pub create_controller:
         unsafe extern "system" fn(*mut c_void, HWND, *mut ControllerHandler) -> Hr,
-    pub _unused_1: *const c_void,
+    pub create_web_resource_response: unsafe extern "system" fn(
+        *mut c_void,
+        *mut c_void,
+        i32,
+        *const u16,
+        *const u16,
+        *mut *mut c_void,
+    ) -> Hr,
     pub _unused_2: *const c_void,
     pub _unused_3: *const c_void,
     pub _unused_4: *const c_void,
@@ -112,15 +117,16 @@ pub struct EnvVtbl {
 
 #[repr(C)]
 pub struct ControllerVtbl {
-    pub query_interface: unsafe extern "system" fn(*mut c_void, *const c_void, *mut *mut c_void) -> Hr,
+    pub query_interface:
+        unsafe extern "system" fn(*mut c_void, *const c_void, *mut *mut c_void) -> Hr,
     pub add_ref: unsafe extern "system" fn(*mut c_void) -> u32,
     pub release: unsafe extern "system" fn(*mut c_void) -> u32,
     pub _get_visible: *const c_void,
     pub put_visible: unsafe extern "system" fn(*mut c_void, i32) -> Hr,
     pub _get_bounds: *const c_void,
     pub put_bounds: unsafe extern "system" fn(*mut c_void, RECT) -> Hr,
-    pub _unused_1: *const c_void,
-    pub _unused_2: *const c_void,
+    pub get_zoom_factor: unsafe extern "system" fn(*mut c_void, *mut f64) -> Hr,
+    pub put_zoom_factor: unsafe extern "system" fn(*mut c_void, f64) -> Hr,
     pub _unused_3: *const c_void,
     pub _unused_4: *const c_void,
     pub _unused_5: *const c_void,
@@ -143,7 +149,8 @@ pub struct ControllerVtbl {
 
 #[repr(C)]
 pub struct SettingsVtbl {
-    pub query_interface: unsafe extern "system" fn(*mut c_void, *const c_void, *mut *mut c_void) -> Hr,
+    pub query_interface:
+        unsafe extern "system" fn(*mut c_void, *const c_void, *mut *mut c_void) -> Hr,
     pub add_ref: unsafe extern "system" fn(*mut c_void) -> u32,
     pub release: unsafe extern "system" fn(*mut c_void) -> u32,
     pub _unused_1: *const c_void,
@@ -171,7 +178,8 @@ pub struct SettingsVtbl {
 
 #[repr(C)]
 pub struct CoreVtbl {
-    pub query_interface: unsafe extern "system" fn(*mut c_void, *const c_void, *mut *mut c_void) -> Hr,
+    pub query_interface:
+        unsafe extern "system" fn(*mut c_void, *const c_void, *mut *mut c_void) -> Hr,
     pub add_ref: unsafe extern "system" fn(*mut c_void) -> u32,
     pub release: unsafe extern "system" fn(*mut c_void) -> u32,
     pub get_settings: unsafe extern "system" fn(*mut c_void, *mut *mut c_void) -> Hr,
@@ -231,9 +239,11 @@ pub struct CoreVtbl {
     pub _add_contains_full_screen_element_changed: *const c_void,
     pub _remove_contains_full_screen_element_changed: *const c_void,
     pub _get_contains_full_screen_element: *const c_void,
-    pub _add_web_resource_requested: *const c_void,
+    pub add_web_resource_requested:
+        unsafe extern "system" fn(*mut c_void, *mut EventHandler, *mut Token) -> Hr,
     pub _remove_web_resource_requested: *const c_void,
-    pub _add_web_resource_requested_filter: *const c_void,
+    pub add_web_resource_requested_filter:
+        unsafe extern "system" fn(*mut c_void, *const u16, i32) -> Hr,
     pub _remove_web_resource_requested_filter: *const c_void,
     pub _add_window_close_requested: *const c_void,
     pub _remove_window_close_requested: *const c_void,
@@ -261,6 +271,28 @@ pub struct NewWindowArgsVtbl {
     pub _unused_1: *const c_void,
     pub _unused_2: *const c_void,
     pub put_handled: unsafe extern "system" fn(*mut c_void, i32) -> Hr,
+}
+
+#[repr(C)]
+pub struct WebResourceArgsVtbl {
+    pub query_interface: *const c_void,
+    pub add_ref: *const c_void,
+    pub release: *const c_void,
+    pub get_request: unsafe extern "system" fn(*mut c_void, *mut *mut c_void) -> Hr,
+    pub get_response: *const c_void,
+    pub put_response: unsafe extern "system" fn(*mut c_void, *mut c_void) -> Hr,
+    pub get_deferral: *const c_void,
+}
+
+#[repr(C)]
+pub struct WebResourceRequestVtbl {
+    pub query_interface: *const c_void,
+    pub add_ref: *const c_void,
+    pub release: *const c_void,
+    pub get_uri: unsafe extern "system" fn(*mut c_void, *mut *mut u16) -> Hr,
+    pub _get_method: *const c_void,
+    pub _get_headers: *const c_void,
+    pub _get_content: *const c_void,
 }
 
 #[repr(C)]
@@ -325,11 +357,7 @@ unsafe extern "system" fn env_release(this: *mut EnvHandler) -> u32 {
     }
 }
 
-unsafe extern "system" fn env_invoke(
-    this: *mut EnvHandler,
-    hr: Hr,
-    env: *mut c_void,
-) -> Hr {
+unsafe extern "system" fn env_invoke(this: *mut EnvHandler, hr: Hr, env: *mut c_void) -> Hr {
     unsafe {
         ((*this).callback)((*this).app, hr, env);
     }
@@ -481,13 +509,23 @@ pub unsafe fn controller_put_bounds(controller: *mut c_void, bounds: RECT) -> Hr
     unsafe { (vtbl::<ControllerVtbl>(controller).put_bounds)(controller, bounds) }
 }
 
+pub unsafe fn controller_zoom(controller: *mut c_void) -> f64 {
+    let mut zoom = 1.0f64;
+    unsafe {
+        (vtbl::<ControllerVtbl>(controller).get_zoom_factor)(controller, &mut zoom);
+    }
+    zoom
+}
+
+pub unsafe fn controller_put_zoom(controller: *mut c_void, zoom: f64) -> Hr {
+    unsafe { (vtbl::<ControllerVtbl>(controller).put_zoom_factor)(controller, zoom) }
+}
+
 pub unsafe fn controller_add_accelerator(controller: *mut c_void, handler: *mut EventHandler) {
     let mut token: Token = 0;
     unsafe {
         (vtbl::<ControllerVtbl>(controller).add_accelerator_key_pressed)(
-            controller,
-            handler,
-            &mut token,
+            controller, handler, &mut token,
         );
     }
 }
@@ -529,6 +567,18 @@ pub unsafe fn settings_harden(settings: *mut c_void) {
         (vt.put_devtools)(settings, 0);
         (vt.put_context_menus)(settings, 1);
     }
+}
+
+pub unsafe fn core_add_web_resource_filter(core: *mut c_void, pattern: &str, context: i32) -> Hr {
+    let pattern = crate::win32::wide(pattern);
+    unsafe {
+        (vtbl::<CoreVtbl>(core).add_web_resource_requested_filter)(core, pattern.as_ptr(), context)
+    }
+}
+
+pub unsafe fn core_add_web_resource_requested(core: *mut c_void, handler: *mut EventHandler) -> Hr {
+    let mut token: Token = 0;
+    unsafe { (vtbl::<CoreVtbl>(core).add_web_resource_requested)(core, handler, &mut token) }
 }
 
 pub unsafe fn core_navigate(core: *mut c_void, url: &str) -> Hr {
@@ -605,6 +655,41 @@ pub unsafe fn add_event(
             _ => {}
         }
     }
+}
+
+pub unsafe fn web_resource_uri(args: *mut c_void) -> String {
+    let mut request = std::ptr::null_mut();
+    unsafe {
+        (vtbl::<WebResourceArgsVtbl>(args).get_request)(args, &mut request);
+        if request.is_null() {
+            return String::new();
+        }
+        let mut uri = std::ptr::null_mut();
+        (vtbl::<WebResourceRequestVtbl>(request).get_uri)(request, &mut uri);
+        crate::win32::take_com_string(uri)
+    }
+}
+
+pub unsafe fn web_resource_block(args: *mut c_void, env: *mut c_void) -> Hr {
+    let reason = crate::win32::wide("Blocked");
+    let headers = crate::win32::wide("Content-Type: text/plain\r\n");
+    let mut response = std::ptr::null_mut();
+    let hr = unsafe {
+        (vtbl::<EnvVtbl>(env).create_web_resource_response)(
+            env,
+            std::ptr::null_mut(),
+            403,
+            reason.as_ptr(),
+            headers.as_ptr(),
+            &mut response,
+        )
+    };
+    if hr < 0 || response.is_null() {
+        return hr;
+    }
+    let put = unsafe { (vtbl::<WebResourceArgsVtbl>(args).put_response)(args, response) };
+    unsafe { com_release(response) };
+    put
 }
 
 pub unsafe fn nav_starting_uri(args: *mut c_void) -> String {

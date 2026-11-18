@@ -9,13 +9,15 @@ use std::fs;
 use std::io::Write as _;
 use std::path::PathBuf;
 use std::ptr;
+use std::time::{SystemTime, UNIX_EPOCH};
 
-use alice_core::{resolve, ResourceType, Resolution, Session, Settings, Url};
+use alice_core::{resolve, BlockReason, Resolution, ResourceType, Session, Settings, Url, Verdict};
 
 use crate::webview2;
 use crate::win32::*;
 
 const LOADER: &[u8] = include_bytes!("../../../runtime/WebView2Loader.dll");
+const ICON: &[u8] = include_bytes!("../../../runtime/alice.ico");
 
 const TABS: i32 = 36;
 const TOOLBAR: i32 = 48;
@@ -40,6 +42,22 @@ const ACCENT: u32 = rgb(0x6f, 0x7c, 0xff);
 const WM_APP_NEW_TAB: u32 = 0x8001;
 const WM_APP_CLOSE_TAB: u32 = 0x8002;
 const WM_APP_CYCLE_TAB: u32 = 0x8003;
+const WM_APP_BOOKMARKS: u32 = 0x8004;
+const WM_APP_HISTORY: u32 = 0x8005;
+
+const MENU_NEW_TAB: usize = 101;
+const MENU_BOOKMARK: usize = 102;
+const MENU_BOOKMARKS: usize = 103;
+const MENU_HISTORY: usize = 104;
+const MENU_ZOOM_IN: usize = 105;
+const MENU_ZOOM_OUT: usize = 106;
+const MENU_ZOOM_RESET: usize = 107;
+const MENU_TOGGLE_ADS: usize = 108;
+const MENU_TOGGLE_HTTPS: usize = 109;
+const MENU_TOGGLE_TRACKERS: usize = 110;
+const MENU_SETTINGS: usize = 111;
+const MENU_CLEAR_HISTORY: usize = 112;
+const MENU_ABOUT: usize = 113;
 
 const fn rgb(r: u8, g: u8, b: u8) -> u32 {
     ((b as u32) << 16) | ((g as u32) << 8) | (r as u32)
@@ -51,6 +69,20 @@ struct Tab {
     core: *mut c_void,
     title: String,
     url: String,
+    pending_document: String,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct Bookmark {
+    title: String,
+    url: String,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct HistoryEntry {
+    title: String,
+    url: String,
+    visited: u64,
 }
 
 struct App {
@@ -59,6 +91,8 @@ struct App {
     back: HWND,
     forward: HWND,
     reload: HWND,
+    star: HWND,
+    menu: HWND,
     font_ui: HFONT,
     font_glyph: HFONT,
     brush_bg: HBRUSH,
@@ -71,6 +105,10 @@ struct App {
     active: usize,
     next_tab: usize,
     env: *mut c_void,
+    session: Session,
+    settings: Settings,
+    bookmarks: Vec<Bookmark>,
+    history: Vec<HistoryEntry>,
     dpi: u32,
     initial: String,
 }
@@ -125,6 +163,9 @@ pub fn run() {
         let instance = GetModuleHandleW(ptr::null());
         let class_name = wide("AliceNativeWindow");
         let brush_bg = CreateSolidBrush(BG);
+        let icon_path = ensure_icon();
+        let icon_big = load_icon(icon_path.as_deref(), 32);
+        let icon_small = load_icon(icon_path.as_deref(), 16);
 
         let class = WNDCLASSW {
             style: CS_HREDRAW | CS_VREDRAW,
@@ -132,7 +173,7 @@ pub fn run() {
             cb_cls_extra: 0,
             cb_wnd_extra: 0,
             h_instance: instance,
-            h_icon: ptr::null_mut(),
+            h_icon: icon_big,
             h_cursor: LoadCursorW(ptr::null_mut(), IDC_ARROW),
             hbr_background: brush_bg,
             lpsz_menu_name: ptr::null(),
@@ -163,6 +204,12 @@ pub fn run() {
             return;
         }
         dark_frame(hwnd);
+        if !icon_big.is_null() {
+            SendMessageW(hwnd, WM_SETICON, ICON_BIG, icon_big as isize);
+        }
+        if !icon_small.is_null() {
+            SendMessageW(hwnd, WM_SETICON, ICON_SMALL, icon_small as isize);
+        }
 
         let mut dpi = GetDpiForWindow(hwnd);
         if dpi == 0 {
@@ -171,12 +218,18 @@ pub fn run() {
 
         let face_ui = wide("Segoe UI");
         let face_glyph = wide("Segoe UI Symbol");
+        let settings = load_settings();
+        let session = Session::new(settings);
+        let bookmarks = load_bookmarks();
+        let history = load_history();
         let mut app = Box::new(App {
             hwnd,
             edit: ptr::null_mut(),
             back: ptr::null_mut(),
             forward: ptr::null_mut(),
             reload: ptr::null_mut(),
+            star: ptr::null_mut(),
+            menu: ptr::null_mut(),
             font_ui: CreateFontW(
                 -(15 * dpi as i32 / 96),
                 0,
@@ -219,6 +272,10 @@ pub fn run() {
             active: usize::MAX,
             next_tab: 1,
             env: ptr::null_mut(),
+            session,
+            settings,
+            bookmarks,
+            history,
             dpi,
             initial,
         });
@@ -242,8 +299,12 @@ pub fn run() {
 }
 
 fn initial_url(target: &str) -> String {
-    if target.trim().is_empty() {
+    let target = target.trim();
+    if target.is_empty() {
         return String::new();
+    }
+    if target.starts_with("file:///") {
+        return target.to_string();
     }
     match resolve(target) {
         Some(Resolution::Navigate(url)) => url.to_string(),
@@ -280,8 +341,494 @@ fn log(line: &str) {
 }
 
 fn app_dir() -> PathBuf {
+    if let Some(dir) = std::env::var_os("ALICE_DATA_DIR") {
+        return PathBuf::from(dir);
+    }
     let local = std::env::var_os("LOCALAPPDATA").unwrap_or_default();
     PathBuf::from(local).join("Alice")
+}
+
+fn settings_path() -> PathBuf {
+    app_dir().join("settings.conf")
+}
+
+fn bookmarks_path() -> PathBuf {
+    app_dir().join("bookmarks.tsv")
+}
+
+fn history_path() -> PathBuf {
+    app_dir().join("history.tsv")
+}
+
+fn load_settings() -> Settings {
+    let mut settings = Settings::strict();
+    let Ok(text) = fs::read_to_string(settings_path()) else {
+        return settings;
+    };
+    for line in text.lines() {
+        let Some((key, value)) = line.split_once('=') else {
+            continue;
+        };
+        let on = matches!(value.trim(), "1" | "true" | "yes" | "on");
+        match key.trim() {
+            "block_ads" => settings.block_ads = on,
+            "strip_trackers" => settings.strip_trackers = on,
+            "https_upgrade" => settings.https_upgrade = on,
+            "strict_referrer" => settings.strict_referrer = on,
+            _ => {}
+        }
+    }
+    settings
+}
+
+fn save_settings(settings: Settings) {
+    let _ = fs::create_dir_all(app_dir());
+    let _ = fs::write(
+        settings_path(),
+        format!(
+            "block_ads={}\nstrip_trackers={}\nhttps_upgrade={}\nstrict_referrer={}\n",
+            settings.block_ads as u8,
+            settings.strip_trackers as u8,
+            settings.https_upgrade as u8,
+            settings.strict_referrer as u8,
+        ),
+    );
+}
+
+fn clean_field(text: &str) -> String {
+    text.replace('\t', " ")
+        .replace('\r', " ")
+        .replace('\n', " ")
+        .trim()
+        .to_string()
+}
+
+fn load_bookmarks() -> Vec<Bookmark> {
+    let Ok(text) = fs::read_to_string(bookmarks_path()) else {
+        return Vec::new();
+    };
+    text.lines()
+        .filter_map(|line| {
+            let (url, title) = line.split_once('\t')?;
+            if url.is_empty() {
+                return None;
+            }
+            Some(Bookmark {
+                url: url.to_string(),
+                title: if title.is_empty() {
+                    url.to_string()
+                } else {
+                    title.to_string()
+                },
+            })
+        })
+        .take(500)
+        .collect()
+}
+
+fn save_bookmarks(bookmarks: &[Bookmark]) {
+    let _ = fs::create_dir_all(app_dir());
+    let mut output = String::new();
+    for bookmark in bookmarks {
+        output.push_str(&clean_field(&bookmark.url));
+        output.push('\t');
+        output.push_str(&clean_field(&bookmark.title));
+        output.push('\n');
+    }
+    let _ = fs::write(bookmarks_path(), output);
+}
+
+fn load_history() -> Vec<HistoryEntry> {
+    let Ok(text) = fs::read_to_string(history_path()) else {
+        return Vec::new();
+    };
+    text.lines()
+        .filter_map(|line| {
+            let mut fields = line.splitn(3, '\t');
+            let url = fields.next()?;
+            let title = fields.next().unwrap_or(url);
+            let visited = fields
+                .next()
+                .and_then(|value| value.parse().ok())
+                .unwrap_or(0);
+            if url.is_empty() {
+                return None;
+            }
+            Some(HistoryEntry {
+                url: url.to_string(),
+                title: if title.is_empty() {
+                    url.to_string()
+                } else {
+                    title.to_string()
+                },
+                visited,
+            })
+        })
+        .take(500)
+        .collect()
+}
+
+fn save_history(history: &[HistoryEntry]) {
+    let _ = fs::create_dir_all(app_dir());
+    let mut output = String::new();
+    for entry in history.iter().take(500) {
+        output.push_str(&clean_field(&entry.url));
+        output.push('\t');
+        output.push_str(&clean_field(&entry.title));
+        output.push('\t');
+        output.push_str(&entry.visited.to_string());
+        output.push('\n');
+    }
+    let _ = fs::write(history_path(), output);
+}
+
+fn active_page(app: &App) -> Option<(String, String)> {
+    let index = active_index(app)?;
+    let tab = &app.tabs[index];
+    let url = Url::parse(&tab.url)?;
+    if url.scheme != "http" && url.scheme != "https" {
+        return None;
+    }
+    Some((tab.url.clone(), tab.title.clone()))
+}
+
+fn page_is_bookmarked(app: &App) -> bool {
+    let Some((url, _)) = active_page(app) else {
+        return false;
+    };
+    app.bookmarks.iter().any(|bookmark| bookmark.url == url)
+}
+
+unsafe fn update_star(app: &App) {
+    if app.star.is_null() {
+        return;
+    }
+    let glyph = if page_is_bookmarked(app) {
+        "★"
+    } else {
+        "☆"
+    };
+    let text = wide(glyph);
+    unsafe {
+        SetWindowTextW(app.star, text.as_ptr());
+        InvalidateRect(app.star, ptr::null(), 1);
+    }
+}
+
+unsafe fn toggle_bookmark(app: &mut App) {
+    let Some((url, title)) = active_page(app) else {
+        return;
+    };
+    if let Some(position) = app
+        .bookmarks
+        .iter()
+        .position(|bookmark| bookmark.url == url)
+    {
+        app.bookmarks.remove(position);
+        log(&format!("bookmark removed · {url}"));
+    } else {
+        app.bookmarks.insert(
+            0,
+            Bookmark {
+                title: if title.is_empty() { url.clone() } else { title },
+                url: url.clone(),
+            },
+        );
+        log(&format!("bookmark added · {url}"));
+    }
+    save_bookmarks(&app.bookmarks);
+    update_star(app);
+}
+
+fn record_history(app: &mut App, index: usize) {
+    let tab = &app.tabs[index];
+    let Some(url) = Url::parse(&tab.url) else {
+        return;
+    };
+    if url.scheme != "http" && url.scheme != "https" {
+        return;
+    }
+    let title = if tab.title.is_empty() || tab.title == "New Tab" {
+        tab.url.clone()
+    } else {
+        tab.title.clone()
+    };
+    if let Some(first) = app.history.first_mut() {
+        if first.url == tab.url {
+            first.title = title;
+            save_history(&app.history);
+            return;
+        }
+    }
+    let visited = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|duration| duration.as_secs())
+        .unwrap_or(0);
+    app.history.insert(
+        0,
+        HistoryEntry {
+            title,
+            url: tab.url.clone(),
+            visited,
+        },
+    );
+    app.history.truncate(500);
+    save_history(&app.history);
+}
+
+fn internal_title(page: &str) -> &'static str {
+    match page {
+        "alice:bookmarks" => "Bookmarks",
+        "alice:history" => "History",
+        "alice:settings" => "Settings",
+        _ => "Alice",
+    }
+}
+
+fn page_shell(title: &str, body: &str) -> String {
+    format!(
+        "<!doctype html><meta charset=\"utf-8\"><title>{title}</title>\
+         <style>html,body{{margin:0;background:#17171a;color:#f2f2f4;font-family:'Segoe UI',system-ui}}\
+         main{{max-width:760px;margin:0 auto;padding:64px 28px 80px}}h1{{font-size:30px;font-weight:300;letter-spacing:.02em;margin:0 0 8px}}\
+         .sub{{color:#a9abb4;font-size:14px;margin-bottom:32px}}a{{color:#9aa4ff;text-decoration:none}}a:hover{{text-decoration:underline}}\
+         ul{{list-style:none;padding:0;margin:0}}li{{border-bottom:1px solid #2a2c31;padding:14px 0}}li a{{font-size:15px}}li .u{{display:block;color:#6d7079;font-size:12px;margin-top:5px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}}\
+         .empty{{color:#a9abb4;padding:24px 0}}h2{{font-size:13px;text-transform:uppercase;letter-spacing:.08em;color:#a9abb4;margin:30px 0 8px}}\
+         .on{{color:#8ee6a8}} .off{{color:#ff9d9d}} code{{color:#c8ccff}}</style>\
+         <main><h1>{title}</h1><div class=\"sub\">alice · {}</div>{body}</main>",
+        escape_html(&format!("{} / {}", alice_core::CODENAME, alice_core::VERSION)),
+    )
+}
+
+fn internal_page_html(app: &App, page: &str) -> String {
+    match page {
+        "alice:bookmarks" => {
+            let mut list = String::new();
+            for bookmark in &app.bookmarks {
+                list.push_str(&format!(
+                    "<li><a href=\"{}\">{}</a><span class=\"u\">{}</span></li>",
+                    escape_html(&bookmark.url),
+                    escape_html(&bookmark.title),
+                    escape_html(&bookmark.url),
+                ));
+            }
+            let body = if list.is_empty() {
+                "<div class=\"empty\">No bookmarks yet. Open a page and press the ☆ in the toolbar.</div>".to_string()
+            } else {
+                format!("<ul>{list}</ul>")
+            };
+            page_shell("Bookmarks", &body)
+        }
+        "alice:history" => {
+            let mut list = String::new();
+            for entry in &app.history {
+                list.push_str(&format!(
+                    "<li><a href=\"{}\">{}</a><span class=\"u\">{}</span></li>",
+                    escape_html(&entry.url),
+                    escape_html(&entry.title),
+                    escape_html(&entry.url),
+                ));
+            }
+            let body = if list.is_empty() {
+                "<div class=\"empty\">No history yet. Pages you visit are listed here, newest first.</div>".to_string()
+            } else {
+                format!("<ul>{list}</ul>")
+            };
+            page_shell("History", &body)
+        }
+        "alice:settings" => {
+            let on_off = |enabled: bool| {
+                if enabled {
+                    "<span class=\"on\">on</span>"
+                } else {
+                    "<span class=\"off\">off</span>"
+                }
+            };
+            let stats = app.session.filter_stats();
+            let body = format!(
+                "<h2>Protection</h2><ul>\
+                 <li>Block ads &amp; trackers {}</li>\
+                 <li>Upgrade links to HTTPS {}</li>\
+                 <li>Remove tracking parameters {}</li>\
+                 <li>Withhold cross-site referrers {}</li></ul>\
+                 <h2>Data</h2><ul><li>{} bookmarks</li><li>{} history entries</li><li>{} filter rules loaded</li></ul>\
+                 <h2>Where</h2><p class=\"sub\">Settings, bookmarks and history are local to this Windows account under <code>%LOCALAPPDATA%\\Alice</code>. Use the ⋮ menu to change the protection switches.</p>",
+                on_off(app.settings.block_ads),
+                on_off(app.settings.https_upgrade),
+                on_off(app.settings.strip_trackers),
+                on_off(app.settings.strict_referrer),
+                app.bookmarks.len(),
+                app.history.len(),
+                stats.rules,
+            );
+            page_shell("Settings", &body)
+        }
+        _ => page_shell("Alice", "<div class=\"empty\">Unknown internal page.</div>"),
+    }
+}
+
+unsafe fn open_internal(app: &mut App, page: &str) {
+    let id = new_tab(app, page.to_string(), true);
+    if id == 0 {
+        log(&format!("could not open internal page {page}"));
+    }
+}
+
+fn save_settings_action(app: &mut App) {
+    save_settings(app.settings);
+    app.session = Session::new(app.settings);
+    if let Some(index) = active_index(app) {
+        if let Some(url) = Url::parse(&app.tabs[index].url) {
+            app.session.set_top_level(&url.host.to_string());
+        }
+    }
+}
+
+unsafe fn show_app_menu(app: &mut App) {
+    let menu = unsafe { CreatePopupMenu() };
+    if menu.is_null() {
+        return;
+    }
+    let add = |id: usize, label: &str| {
+        let text = wide(label);
+        unsafe {
+            AppendMenuW(menu, MF_STRING, id, text.as_ptr());
+        }
+    };
+    add(MENU_NEW_TAB, "New tab");
+    unsafe { AppendMenuW(menu, MF_SEPARATOR, 0, ptr::null()) };
+    add(
+        MENU_BOOKMARK,
+        if page_is_bookmarked(app) {
+            "Remove bookmark"
+        } else {
+            "Bookmark this page"
+        },
+    );
+    add(MENU_BOOKMARKS, "Bookmarks");
+    add(MENU_HISTORY, "History");
+    unsafe { AppendMenuW(menu, MF_SEPARATOR, 0, ptr::null()) };
+    add(MENU_ZOOM_IN, "Zoom in");
+    add(MENU_ZOOM_OUT, "Zoom out");
+    add(MENU_ZOOM_RESET, "Reset zoom");
+    unsafe { AppendMenuW(menu, MF_SEPARATOR, 0, ptr::null()) };
+    add(MENU_TOGGLE_ADS, "Block ads & trackers");
+    add(MENU_TOGGLE_HTTPS, "Upgrade links to HTTPS");
+    add(MENU_TOGGLE_TRACKERS, "Remove tracking parameters");
+    unsafe { AppendMenuW(menu, MF_SEPARATOR, 0, ptr::null()) };
+    add(MENU_SETTINGS, "Settings");
+    add(MENU_CLEAR_HISTORY, "Clear history");
+    add(MENU_ABOUT, "About Alice");
+    unsafe {
+        if app.settings.block_ads {
+            CheckMenuItem(menu, MENU_TOGGLE_ADS as u32, MF_CHECKED);
+        }
+        if app.settings.https_upgrade {
+            CheckMenuItem(menu, MENU_TOGGLE_HTTPS as u32, MF_CHECKED);
+        }
+        if app.settings.strip_trackers {
+            CheckMenuItem(menu, MENU_TOGGLE_TRACKERS as u32, MF_CHECKED);
+        }
+        let mut anchor: RECT = std::mem::zeroed();
+        if !app.menu.is_null() {
+            GetWindowRect(app.menu, &mut anchor);
+        } else {
+            let mut point = POINT { x: 0, y: 0 };
+            GetCursorPos(&mut point);
+            anchor = RECT {
+                left: point.x,
+                top: point.y,
+                right: point.x,
+                bottom: point.y,
+            };
+        }
+        SetForegroundWindow(app.hwnd);
+        let command = TrackPopupMenu(
+            menu,
+            TPM_RETURNCMD | TPM_RIGHTBUTTON | TPM_RIGHTALIGN,
+            anchor.right,
+            anchor.bottom,
+            0,
+            app.hwnd,
+            ptr::null(),
+        );
+        DestroyMenu(menu);
+        PostMessageW(app.hwnd, WM_NULL, 0, 0);
+        if command > 0 {
+            handle_menu_command(app, command as usize);
+        }
+    }
+}
+
+unsafe fn handle_menu_command(app: &mut App, command: usize) {
+    match command {
+        MENU_NEW_TAB => {
+            new_tab(app, String::new(), true);
+        }
+        MENU_BOOKMARK => toggle_bookmark(app),
+        MENU_BOOKMARKS => open_internal(app, "alice:bookmarks"),
+        MENU_HISTORY => open_internal(app, "alice:history"),
+        MENU_ZOOM_IN => zoom_active(app, 0.1),
+        MENU_ZOOM_OUT => zoom_active(app, -0.1),
+        MENU_ZOOM_RESET => zoom_active(app, 0.0),
+        MENU_TOGGLE_ADS => {
+            app.settings.block_ads = !app.settings.block_ads;
+            save_settings_action(app);
+        }
+        MENU_TOGGLE_HTTPS => {
+            app.settings.https_upgrade = !app.settings.https_upgrade;
+            save_settings_action(app);
+        }
+        MENU_TOGGLE_TRACKERS => {
+            app.settings.strip_trackers = !app.settings.strip_trackers;
+            save_settings_action(app);
+        }
+        MENU_SETTINGS => open_internal(app, "alice:settings"),
+        MENU_CLEAR_HISTORY => {
+            app.history.clear();
+            save_history(&app.history);
+            log("history cleared");
+        }
+        MENU_ABOUT => show_about(app),
+        _ => {}
+    }
+}
+
+unsafe fn zoom_active(app: &App, delta: f64) {
+    let controller = active_index(app)
+        .map(|index| app.tabs[index].controller)
+        .unwrap_or(ptr::null_mut());
+    if controller.is_null() {
+        return;
+    }
+    let current = unsafe { webview2::controller_zoom(controller) };
+    let target = if delta == 0.0 {
+        1.0
+    } else {
+        (current + delta).clamp(0.5, 3.0)
+    };
+    unsafe { webview2::controller_put_zoom(controller, target) };
+}
+
+unsafe fn show_about(app: &App) {
+    let stats = app.session.stats();
+    let filter = app.session.filter_stats();
+    let text = format!(
+        "Alice {} ({})\n\nA native browser built on alice-core and WebView2.\n\n{} filter rules · {} requests · {} blocked · {} trackers removed · {} upgraded\n\nBookmarks: {} · History: {}",
+        alice_core::VERSION,
+        alice_core::CODENAME,
+        filter.rules,
+        stats.requests,
+        stats.blocked,
+        stats.trackers_removed,
+        stats.upgraded,
+        app.bookmarks.len(),
+        app.history.len(),
+    );
+    let text = wide(&text);
+    let title = wide("About Alice");
+    unsafe {
+        MessageBoxW(app.hwnd, text.as_ptr(), title.as_ptr(), MB_OK);
+    }
 }
 
 fn fatal(message: &str) {
@@ -327,6 +874,8 @@ unsafe fn build_chrome(app: &mut App) {
     app.back = make_button(1, "←");
     app.forward = make_button(2, "→");
     app.reload = make_button(3, "⟳");
+    app.star = make_button(5, "☆");
+    app.menu = make_button(4, "⋮");
     app.edit = CreateWindowExW(
         0,
         edit_class.as_ptr(),
@@ -371,9 +920,17 @@ unsafe fn layout(app: &mut App) {
         }
     }
     x += scaled(app, 4);
+    let right_controls = 2 * button + 2 * gap;
     if !app.edit.is_null() {
-        let width = (client.right - x - pad).max(scaled(app, 120));
+        let width = (client.right - x - pad - right_controls).max(scaled(app, 120));
         MoveWindow(app.edit, x, top, width, field, 1);
+        x += width + gap;
+    }
+    for id in [app.star, app.menu] {
+        if !id.is_null() {
+            MoveWindow(id, x, top, button, field, 1);
+            x += button + gap;
+        }
     }
 
     if let Some(index) = active_index(app) {
@@ -595,7 +1152,7 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, w: WPARAM, l: LPARAM) ->
                     return 0;
                 }
                 let id = (w & 0xffff) as usize;
-                let notification = ((l >> 16) & 0xffff) as u16;
+                let notification = ((w >> 16) & 0xffff) as u16;
                 if notification == BN_CLICKED {
                     let app = app();
                     match id {
@@ -611,12 +1168,10 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, w: WPARAM, l: LPARAM) ->
                                 webview2::core_go_forward(core);
                             }
                         }
-                        3 => {
-                            let core = active_core(app);
-                            if !core.is_null() {
-                                webview2::core_reload(core);
-                            }
-                        }
+                        3 => reload_active(app),
+                        4 => show_app_menu(app),
+                        5 => toggle_bookmark(app),
+                        101..=113 => handle_menu_command(app, id),
                         _ => {}
                     }
                 }
@@ -662,6 +1217,18 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, w: WPARAM, l: LPARAM) ->
                 if !APP.is_null() {
                     let app = app();
                     cycle_tab(app, w as isize as i32);
+                }
+                0
+            }
+            WM_APP_BOOKMARKS => {
+                if !APP.is_null() {
+                    open_internal(app(), "alice:bookmarks");
+                }
+                0
+            }
+            WM_APP_HISTORY => {
+                if !APP.is_null() {
+                    open_internal(app(), "alice:history");
                 }
                 0
             }
@@ -730,20 +1297,21 @@ unsafe fn new_tab(app: &mut App, url: String, activate: bool) -> usize {
         core: ptr::null_mut(),
         title: "New Tab".to_string(),
         url,
+        pending_document: String::new(),
     });
     log(&format!("tab {id} opened"));
     let index = app.tabs.len() - 1;
     if activate || active_index(app).is_none() {
         app.active = index;
     }
-    let handler = webview2::controller_handler(
-        app as *mut App as *mut c_void,
-        id,
-        controller_created,
-    );
+    let handler =
+        webview2::controller_handler(app as *mut App as *mut c_void, id, controller_created);
     let hr = webview2::env_create_controller(app.env, app.hwnd, handler);
     if hr < 0 {
-        log(&format!("tab {id} could not be created (0x{:08X})", hr as u32));
+        log(&format!(
+            "tab {id} could not be created (0x{:08X})",
+            hr as u32
+        ));
         if app.tabs.len() > 1 {
             app.tabs.remove(index);
         }
@@ -773,6 +1341,7 @@ unsafe fn activate_tab(app: &mut App, id: usize) {
     }
     let url = app.tabs[index].url.clone();
     show_address(app, &url);
+    update_star(app);
     update_window_title(app);
     layout(app);
     InvalidateRect(app.hwnd, ptr::null(), 1);
@@ -846,14 +1415,25 @@ unsafe fn show_address(app: &App, url: &str) {
     }
 }
 
-unsafe fn reload_active(app: &App) {
+unsafe fn reload_active(app: &mut App) {
     let core = active_core(app);
-    if !core.is_null() {
-        if let Some(index) = active_index(app) {
-            log(&format!("reload tab {}", app.tabs[index].id));
-        }
-        unsafe { webview2::core_reload(core) };
+    if core.is_null() {
+        return;
     }
+    let Some(index) = active_index(app) else {
+        return;
+    };
+    log(&format!("reload tab {}", app.tabs[index].id));
+    let url = app.tabs[index].url.clone();
+    if url.starts_with("alice:") {
+        let html = internal_page_html(app, &url);
+        app.tabs[index].title = internal_title(&url).to_string();
+        app.tabs[index].pending_document.clear();
+        unsafe { webview2::core_navigate_to_string(core, &html) };
+        unsafe { update_window_title(app) };
+        return;
+    }
+    unsafe { webview2::core_reload(core) };
 }
 
 unsafe fn close_active(app: &mut App, deferred: bool) {
@@ -880,8 +1460,40 @@ unsafe fn handle_shortcut(app: &mut App, key: i32, page_focus: bool) -> bool {
     let alt = unsafe { GetKeyState(VK_MENU) } < 0;
     let shift = unsafe { GetKeyState(VK_SHIFT) } < 0;
 
-    if ctrl && (key == VK_L || key == 0x44) {
+    if ctrl && key == VK_L {
         focus_address(app);
+        return true;
+    }
+    if ctrl && key == 0x44 {
+        toggle_bookmark(app);
+        return true;
+    }
+    if ctrl && key == 0x48 {
+        if page_focus {
+            unsafe { PostMessageW(app.hwnd, WM_APP_HISTORY, 0, 0) };
+        } else {
+            open_internal(app, "alice:history");
+        }
+        return true;
+    }
+    if ctrl && shift && key == 0x4F {
+        if page_focus {
+            unsafe { PostMessageW(app.hwnd, WM_APP_BOOKMARKS, 0, 0) };
+        } else {
+            open_internal(app, "alice:bookmarks");
+        }
+        return true;
+    }
+    if ctrl && (key == 0xBB || key == 0x6B) {
+        zoom_active(app, 0.1);
+        return true;
+    }
+    if ctrl && (key == 0xBD || key == 0x6D) {
+        zoom_active(app, -0.1);
+        return true;
+    }
+    if ctrl && (key == 0x30 || key == 0x60) {
+        zoom_active(app, 0.0);
         return true;
     }
     if key == VK_F5 || (ctrl && key == VK_R) {
@@ -940,14 +1552,31 @@ unsafe fn draw_item(item: *const DRAWITEMSTRUCT) {
         1 => "←",
         2 => "→",
         3 => "⟳",
+        4 => "⋮",
+        5 => {
+            if page_is_bookmarked(app) {
+                "★"
+            } else {
+                "☆"
+            }
+        }
         _ => return,
     };
     let pressed = item.item_state & ODS_SELECTED != 0;
-    let brush = if pressed { app.brush_hot } else { app.brush_button };
+    let brush = if pressed {
+        app.brush_hot
+    } else {
+        app.brush_button
+    };
+    let color = if item.ctl_id == 5 && page_is_bookmarked(app) {
+        ACCENT
+    } else {
+        TEXT
+    };
     unsafe {
         FillRect(item.hdc, &item.rc_item, brush);
         SetBkMode(item.hdc, 1);
-        SetTextColor(item.hdc, TEXT);
+        SetTextColor(item.hdc, color);
         let old = SelectObject(item.hdc, app.font_glyph as *mut c_void);
         let text = wide(glyph);
         let mut rect = item.rc_item;
@@ -962,12 +1591,7 @@ unsafe fn draw_item(item: *const DRAWITEMSTRUCT) {
     }
 }
 
-unsafe extern "system" fn edit_proc(
-    hwnd: HWND,
-    msg: u32,
-    w: WPARAM,
-    l: LPARAM,
-) -> LRESULT {
+unsafe extern "system" fn edit_proc(hwnd: HWND, msg: u32, w: WPARAM, l: LPARAM) -> LRESULT {
     unsafe {
         if msg == WM_KEYDOWN {
             let key = w as i32;
@@ -1019,19 +1643,21 @@ unsafe fn navigate_url(app: &mut App, url: &Url) {
     let Some(index) = active_index(app) else {
         return;
     };
-    let mut session = Session::new(Settings::strict());
-    let decision = session.intercept(url, ResourceType::Document, None);
+    let decision = app.session.intercept(url, ResourceType::Document, None);
     if decision.is_blocked() {
         let original = url.to_string();
         app.tabs[index].url = original.clone();
+        app.tabs[index].pending_document.clear();
         show_address(app, &original);
         show_blocked(app, index, &url.host);
         return;
     }
     let destination = decision.url.to_string();
-    session.set_top_level(&decision.url.host);
+    app.session.set_top_level(&decision.url.host);
     app.tabs[index].url = destination.clone();
+    app.tabs[index].pending_document = destination.clone();
     show_address(app, &destination);
+    unsafe { update_star(app) };
     let core = app.tabs[index].core;
     if core.is_null() {
         return;
@@ -1152,6 +1778,33 @@ fn find_runtime() -> Option<PathBuf> {
     candidates.pop()
 }
 
+fn ensure_icon() -> Option<PathBuf> {
+    let dir = app_dir();
+    fs::create_dir_all(&dir).ok()?;
+    let path = dir.join("alice.ico");
+    if !path.exists() || fs::metadata(&path).map(|m| m.len()).ok() != Some(ICON.len() as u64) {
+        fs::write(&path, ICON).ok()?;
+    }
+    Some(path)
+}
+
+unsafe fn load_icon(path: Option<&std::path::Path>, size: i32) -> HICON {
+    let Some(path) = path else {
+        return ptr::null_mut();
+    };
+    let path = wide(&path.to_string_lossy());
+    unsafe {
+        LoadImageW(
+            ptr::null_mut(),
+            path.as_ptr(),
+            IMAGE_ICON,
+            size,
+            size,
+            LR_LOADFROMFILE,
+        ) as HICON
+    }
+}
+
 fn ensure_loader() -> Option<PathBuf> {
     let dir = app_dir();
     fs::create_dir_all(&dir).ok()?;
@@ -1173,7 +1826,10 @@ unsafe fn start_engine(app: &mut App) {
         fatal("Alice could not load the WebView2 loader.");
         return;
     }
-    let symbol = GetProcAddress(module, b"CreateCoreWebView2EnvironmentWithOptions\0".as_ptr());
+    let symbol = GetProcAddress(
+        module,
+        b"CreateCoreWebView2EnvironmentWithOptions\0".as_ptr(),
+    );
     if symbol.is_null() {
         fatal("The WebView2 loader is missing its environment entry point.");
         return;
@@ -1193,9 +1849,7 @@ unsafe fn start_engine(app: &mut App) {
         );
         return;
     }
-    let runtime_wide = runtime
-        .as_ref()
-        .map(|path| wide(&path.to_string_lossy()));
+    let runtime_wide = runtime.as_ref().map(|path| wide(&path.to_string_lossy()));
     let runtime_ptr = runtime_wide
         .as_ref()
         .map_or(ptr::null(), |path| path.as_ptr());
@@ -1240,10 +1894,7 @@ unsafe extern "system" fn controller_created(
     controller: *mut c_void,
 ) {
     if hr < 0 || controller.is_null() {
-        log(&format!(
-            "controller {tag} failed (0x{:08X})",
-            hr as u32
-        ));
+        log(&format!("controller {tag} failed (0x{:08X})", hr as u32));
         return;
     }
     unsafe {
@@ -1283,6 +1934,14 @@ unsafe extern "system" fn controller_created(
             webview2::event_handler(app_ptr, tag, webview2::EVENT_ACCELERATOR_KEY, on_event);
         webview2::controller_add_accelerator(controller, accelerator);
 
+        // Every request, not just the document, passes through the engine.
+        // The filter must be installed before the first navigation so the
+        // initial page load is covered too.
+        webview2::core_add_web_resource_filter(core, "*", 0);
+        let web_resource =
+            webview2::event_handler(app_ptr, tag, webview2::EVENT_WEB_RESOURCE, on_event);
+        webview2::core_add_web_resource_requested(core, web_resource);
+
         let is_active = active_id(app) == Some(tag);
         webview2::controller_put_visible(controller, is_active);
         if is_active {
@@ -1290,17 +1949,30 @@ unsafe extern "system" fn controller_created(
         }
 
         let url = app.tabs[index].url.clone();
-        if url.is_empty() {
+        if url.starts_with("alice:") {
+            let html = internal_page_html(app, &url);
+            app.tabs[index].title = internal_title(&url).to_string();
+            app.tabs[index].pending_document.clear();
+            webview2::core_navigate_to_string(core, &html);
+            if is_active {
+                show_address(app, &url);
+                update_star(app);
+                update_window_title(app);
+            }
+        } else if url.is_empty() {
             let html = new_tab_html();
             webview2::core_navigate_to_string(core, &html);
             if is_active {
                 show_address(app, "");
+                update_star(app);
                 update_window_title(app);
             }
         } else {
+            app.tabs[index].pending_document = url.clone();
             webview2::core_navigate(core, &url);
             if is_active {
                 show_address(app, &url);
+                update_star(app);
                 update_window_title(app);
             }
         }
@@ -1328,11 +2000,49 @@ unsafe extern "system" fn on_event(
         match kind {
             webview2::EVENT_NAVIGATION_STARTING => {
                 let uri = webview2::nav_starting_uri(args);
-                if should_block(&uri) {
-                    let host = host_of(&uri);
-                    webview2::nav_starting_cancel(args, true);
-                    show_blocked(app, index, &host);
+                match top_level_policy(&mut app.session, &uri) {
+                    NavPolicy::Allow => {
+                        app.tabs[index].pending_document = uri;
+                    }
+                    NavPolicy::Rewrite(destination) => {
+                        app.tabs[index].url = destination.clone();
+                        app.tabs[index].pending_document = destination.clone();
+                        if is_active {
+                            show_address(app, &destination);
+                        }
+                        webview2::nav_starting_cancel(args, true);
+                        let core = app.tabs[index].core;
+                        if !core.is_null() {
+                            webview2::core_navigate(core, &destination);
+                        }
+                        log(&format!("rewrote navigation · {uri} → {destination}"));
+                    }
+                    NavPolicy::Block { host, reason } => {
+                        app.tabs[index].pending_document.clear();
+                        webview2::nav_starting_cancel(args, true);
+                        show_blocked(app, index, &host);
+                        log(&format!("blocked document · {host} · {reason:?}"));
+                    }
                 }
+            }
+            webview2::EVENT_WEB_RESOURCE => {
+                let uri = webview2::web_resource_uri(args);
+                if uri.is_empty() || app.tabs[index].pending_document == uri {
+                    return;
+                }
+                let Some(url) = Url::parse(&uri) else {
+                    return;
+                };
+                let top = host_of(&app.tabs[index].url);
+                if let Some(reason) = subresource_block(&mut app.session, &url, &top) {
+                    webview2::web_resource_block(args, app.env);
+                    log(&format!("blocked subresource · {} · {reason:?}", url.host));
+                }
+            }
+            webview2::EVENT_NAVIGATION_COMPLETED => {
+                app.tabs[index].pending_document.clear();
+                record_history(app, index);
+                update_star(app);
             }
             webview2::EVENT_SOURCE_CHANGED => {
                 let source = webview2::core_source(sender);
@@ -1340,6 +2050,7 @@ unsafe extern "system" fn on_event(
                     app.tabs[index].url = source.clone();
                     if is_active {
                         show_address(app, &source);
+                        update_star(app);
                     }
                     InvalidateRect(app.hwnd, ptr::null(), 1);
                 }
@@ -1352,6 +2063,7 @@ unsafe extern "system" fn on_event(
                     title
                 };
                 if is_active {
+                    update_star(app);
                     update_window_title(app);
                 }
                 InvalidateRect(app.hwnd, ptr::null(), 1);
@@ -1377,20 +2089,93 @@ unsafe extern "system" fn on_event(
     }
 }
 
-fn should_block(uri: &str) -> bool {
+enum NavPolicy {
+    Allow,
+    Rewrite(String),
+    Block { host: String, reason: BlockReason },
+}
+
+fn top_level_policy(session: &mut Session, uri: &str) -> NavPolicy {
     let Some(url) = Url::parse(uri) else {
-        return false;
+        return NavPolicy::Allow;
     };
-    let mut session = Session::new(Settings::strict());
-    session
-        .intercept(&url, ResourceType::Document, None)
-        .is_blocked()
+    if url.scheme != "http" && url.scheme != "https" {
+        return NavPolicy::Allow;
+    }
+    let decision = session.intercept(&url, ResourceType::Document, None);
+    if let Verdict::Block(reason) = decision.verdict {
+        return NavPolicy::Block {
+            host: url.host.to_string(),
+            reason,
+        };
+    }
+    session.set_top_level(&decision.url.host);
+    let destination = decision.url.to_string();
+    if destination == uri {
+        NavPolicy::Allow
+    } else {
+        NavPolicy::Rewrite(destination)
+    }
+}
+
+fn subresource_block(session: &mut Session, url: &Url, top_level: &str) -> Option<BlockReason> {
+    session.set_top_level(top_level);
+    let decision = session.intercept(url, ResourceType::Other, Some(top_level));
+    match decision.verdict {
+        Verdict::Block(reason) => Some(reason),
+        Verdict::Allow => None,
+    }
 }
 
 fn host_of(uri: &str) -> String {
     Url::parse(uri)
         .map(|url| url.host.to_string())
         .unwrap_or_else(|| uri.to_string())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn native_policy_blocks_ad_tracker_and_telemetry_subresources() {
+        let mut session = Session::new(Settings::strict());
+        for uri in [
+            "https://securepubads.g.doubleclick.net/tag/js/gpt.js",
+            "https://www.google-analytics.com/collect?v=1",
+            "https://incoming.telemetry.mozilla.org/x",
+        ] {
+            let url = Url::parse(uri).unwrap();
+            let reason = subresource_block(&mut session, &url, "news.example");
+            assert!(reason.is_some(), "expected native policy to block {uri}");
+        }
+        let clean = Url::parse("https://cdn.example.net/app.js").unwrap();
+        assert!(subresource_block(&mut session, &clean, "news.example").is_none());
+    }
+
+    #[test]
+    fn native_policy_rewrites_clicked_links_before_webview2_sees_them() {
+        let mut session = Session::new(Settings::strict());
+        let policy = top_level_policy(
+            &mut session,
+            "http://news.example/story?utm_source=mail&fbclid=x&id=7",
+        );
+        match policy {
+            NavPolicy::Rewrite(destination) => {
+                assert_eq!(destination, "https://news.example/story?id=7");
+            }
+            _ => panic!("clicked link was not rewritten"),
+        }
+    }
+
+    #[test]
+    fn native_policy_leaves_clean_links_alone() {
+        let mut session = Session::new(Settings::strict());
+        assert!(matches!(
+            top_level_policy(&mut session, "https://news.example/story?id=7"),
+            NavPolicy::Allow
+        ));
+    }
 }
 
 unsafe fn shutdown() {

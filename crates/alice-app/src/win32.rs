@@ -107,6 +107,7 @@ pub const WM_KILLFOCUS: u32 = 0x0008;
 pub const WM_PAINT: u32 = 0x000F;
 pub const WM_CLOSE: u32 = 0x0010;
 pub const WM_GETMINMAXINFO: u32 = 0x0024;
+pub const WM_NULL: u32 = 0x0000;
 pub const WM_DRAWITEM: u32 = 0x002B;
 pub const WM_COMMAND: u32 = 0x0111;
 pub const WM_KEYDOWN: u32 = 0x0100;
@@ -114,9 +115,17 @@ pub const WM_CHAR: u32 = 0x0102;
 pub const WM_LBUTTONDOWN: u32 = 0x0201;
 pub const WM_MBUTTONDOWN: u32 = 0x0207;
 pub const WM_SETFONT: u32 = 0x0030;
+pub const WM_SETICON: u32 = 0x0080;
 pub const WM_CTLCOLOREDIT: u32 = 0x0133;
 pub const EM_SETSEL: u32 = 0x00B1;
 pub const BN_CLICKED: u16 = 0;
+pub const MF_STRING: u32 = 0x0000;
+pub const MF_SEPARATOR: u32 = 0x0800;
+pub const MF_CHECKED: u32 = 0x0008;
+pub const MF_UNCHECKED: u32 = 0x0000;
+pub const TPM_RETURNCMD: u32 = 0x0100;
+pub const TPM_RIGHTBUTTON: u32 = 0x0002;
+pub const TPM_RIGHTALIGN: u32 = 0x0008;
 pub const GWLP_WNDPROC: i32 = -4;
 
 pub const ODS_SELECTED: u32 = 0x0001;
@@ -150,6 +159,10 @@ pub const FW_NORMAL: i32 = 400;
 pub const FW_SEMIBOLD: i32 = 600;
 
 pub const IDC_ARROW: *const u16 = 32512 as *const u16;
+pub const IMAGE_ICON: u32 = 1;
+pub const LR_LOADFROMFILE: u32 = 0x0010;
+pub const ICON_SMALL: usize = 0;
+pub const ICON_BIG: usize = 1;
 pub const S_OK: HRESULT = 0;
 
 pub const MB_OK: u32 = 0x0000;
@@ -189,14 +202,16 @@ unsafe extern "system" {
     pub fn PostQuitMessage(code: i32);
     pub fn DestroyWindow(hwnd: HWND) -> i32;
     pub fn LoadCursorW(instance: HINSTANCE, name: *const u16) -> HCURSOR;
+    pub fn LoadImageW(
+        instance: HINSTANCE,
+        name: *const u16,
+        kind: u32,
+        cx: i32,
+        cy: i32,
+        flags: u32,
+    ) -> *mut c_void;
     pub fn SetWindowLongPtrW(hwnd: HWND, index: i32, value: isize) -> isize;
-    pub fn CallWindowProcW(
-        proc_: WNDPROC,
-        hwnd: HWND,
-        msg: u32,
-        w: WPARAM,
-        l: LPARAM,
-    ) -> LRESULT;
+    pub fn CallWindowProcW(proc_: WNDPROC, hwnd: HWND, msg: u32, w: WPARAM, l: LPARAM) -> LRESULT;
     pub fn SetWindowTextW(hwnd: HWND, text: *const u16) -> i32;
     pub fn GetWindowTextW(hwnd: HWND, buffer: *mut u16, max: i32) -> i32;
     pub fn GetWindowTextLengthW(hwnd: HWND) -> i32;
@@ -219,6 +234,22 @@ unsafe extern "system" {
     pub fn PostMessageW(hwnd: HWND, msg: u32, w: WPARAM, l: LPARAM) -> i32;
     pub fn GetDpiForWindow(hwnd: HWND) -> u32;
     pub fn SetProcessDpiAwarenessContext(context: isize) -> i32;
+    pub fn GetCursorPos(point: *mut POINT) -> i32;
+    pub fn GetWindowRect(hwnd: HWND, rect: *mut RECT) -> i32;
+    pub fn SetForegroundWindow(hwnd: HWND) -> i32;
+    pub fn CreatePopupMenu() -> HMENU;
+    pub fn DestroyMenu(menu: HMENU) -> i32;
+    pub fn AppendMenuW(menu: HMENU, flags: u32, id: usize, text: *const u16) -> i32;
+    pub fn CheckMenuItem(menu: HMENU, id: u32, flags: u32) -> u32;
+    pub fn TrackPopupMenu(
+        menu: HMENU,
+        flags: u32,
+        x: i32,
+        y: i32,
+        reserved: i32,
+        hwnd: HWND,
+        rect: *const RECT,
+    ) -> i32;
 }
 
 #[link(name = "gdi32")]
