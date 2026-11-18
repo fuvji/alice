@@ -12,9 +12,6 @@ use alice_core::{
     ResourceType, Session, Settings, Url, CODENAME, VERSION,
 };
 
-/// Opened when the app is started without a destination.
-const HOME: &str = "https://alice-nb1tvs.freebuff.site";
-
 const USAGE: &str = "\
 alice — the quiet browser
 
@@ -33,7 +30,7 @@ telemetry; see docs/PRIVACY.md.";
 fn main() -> ExitCode {
     let args: Vec<String> = std::env::args().skip(1).collect();
     match args.first().map(String::as_str) {
-        None => open(HOME),
+        None => open(alice_core::site_origin()),
         Some("--help" | "-h") => {
             println!("{USAGE}");
             ExitCode::SUCCESS
@@ -106,22 +103,33 @@ fn open(target: &str) -> ExitCode {
 
 /// Hand the destination to the platform webview in a disposable profile.
 ///
-/// On Windows this prefers an Edge app-mode window, which is the same WebView2
-/// runtime alice would embed. Every launch gets a brand-new profile directory;
-/// profiles older than a day are pruned at startup. A native embedded backend
-/// can replace this function without touching the engine or the command line.
+/// On Windows this opens a Chromium app-mode window (Helium, Edge or Chrome)
+/// with a brand-new profile directory. Pruning runs before the directory is
+/// created, so a launch never competes with its own profile. A native embedded
+/// backend can replace this function without touching the engine or the CLI.
 #[cfg(target_os = "windows")]
 fn launch(url: &str) -> std::io::Result<()> {
+    use std::path::PathBuf;
     use std::process::Command;
 
     let profile = fresh_profile()?;
 
-    let candidates = [
-        r"C:\Program Files (x86)\Microsoft\Edge\Application\msedge.exe",
-        r"C:\Program Files\Microsoft\Edge\Application\msedge.exe",
-    ];
+    let mut candidates: Vec<PathBuf> = Vec::new();
+    if let Some(local) = std::env::var_os("LOCALAPPDATA") {
+        let local = PathBuf::from(local);
+        candidates.push(local.join(r"imput\Helium\Application\chrome.exe"));
+        candidates.push(local.join(r"Google\Chrome\Application\chrome.exe"));
+        candidates.push(local.join(r"Chromium\Application\chrome.exe"));
+    }
+    candidates.extend([
+        PathBuf::from(r"C:\Program Files (x86)\Microsoft\Edge\Application\msedge.exe"),
+        PathBuf::from(r"C:\Program Files\Microsoft\Edge\Application\msedge.exe"),
+        PathBuf::from(r"C:\Program Files\Google\Chrome\Application\chrome.exe"),
+        PathBuf::from(r"C:\Program Files (x86)\Google\Chrome\Application\chrome.exe"),
+    ]);
+
     for path in candidates {
-        if std::path::Path::new(path).exists() {
+        if path.exists() {
             Command::new(path)
                 .arg(format!("--app={url}"))
                 .arg(format!("--user-data-dir={}", profile.display()))
@@ -164,7 +172,7 @@ fn fresh_profile() -> std::io::Result<std::path::PathBuf> {
 /// file with no sharing fails while that window is open, so pruning can never
 /// remove a profile that is in use — even one older than the age cutoff.
 #[cfg(target_os = "windows")]
-fn profile_in_use(profile: &std::path::Path) -> bool {
+fn lockfile_held(profile: &std::path::Path) -> bool {
     use std::os::windows::ffi::OsStrExt;
     use std::ptr;
 
@@ -220,6 +228,59 @@ fn profile_in_use(profile: &std::path::Path) -> bool {
     false
 }
 
+/// True when a profile is in use, by lockfile or by a live process that names
+/// it on its command line. Unknown failures count as "in use".
+#[cfg(target_os = "windows")]
+fn profile_in_use(profile: &std::path::Path) -> bool {
+    let debug = std::env::var_os("ALICE_PRUNE_DEBUG").is_some();
+    let locked = lockfile_held(profile);
+    // The process check is the fallback when no lockfile is held. In debug
+    // builds it always runs so a live window can be seen by both checks.
+    let referenced = if locked && !debug {
+        false
+    } else {
+        process_references(profile)
+    };
+    if debug {
+        eprintln!(
+            "alice: profile {} locked={locked} referenced={referenced}",
+            profile.display()
+        );
+    }
+    locked || referenced
+}
+
+/// True when a running Edge process names this profile on its command line.
+#[cfg(target_os = "windows")]
+fn process_references(profile: &std::path::Path) -> bool {
+    const SCRIPT: &str = "[Console]::OutputEncoding=[Text.Encoding]::UTF8; \
+        Get-CimInstance -ClassName Win32_Process | \
+        Where-Object { $_.Name -eq 'msedge.exe' -or $_.Name -eq 'chrome.exe' } | \
+        Select-Object -ExpandProperty CommandLine";
+
+    let Ok(output) = std::process::Command::new("powershell")
+        .args(["-NoProfile", "-NonInteractive", "-Command", SCRIPT])
+        .output()
+    else {
+        // Cannot prove the profile is idle, so never prune it.
+        return true;
+    };
+    if !output.status.success() {
+        return true;
+    }
+    let processes = String::from_utf8_lossy(&output.stdout);
+    command_line_mentions(&processes, profile)
+}
+
+#[cfg(target_os = "windows")]
+fn command_line_mentions(processes: &str, profile: &std::path::Path) -> bool {
+    let needle = profile.to_string_lossy().replace('/', "\\").to_ascii_lowercase();
+    processes
+        .replace('/', "\\")
+        .to_ascii_lowercase()
+        .contains(&needle)
+}
+
 /// Cleanup of profiles left by earlier runs. A profile must be older than a
 /// week *and* free of an active browser lock before it is removed.
 #[cfg(target_os = "windows")]
@@ -272,10 +333,23 @@ mod tests {
             .write(true)
             .open(&lockfile)
             .expect("hold lockfile");
-        assert!(super::profile_in_use(&profile));
+        assert!(super::lockfile_held(&profile));
         drop(held);
-        assert!(!super::profile_in_use(&profile));
+        assert!(!super::lockfile_held(&profile));
         let _ = std::fs::remove_dir_all(&profile);
+    }
+
+    #[test]
+    fn command_lines_match_profile_paths() {
+        let profile = std::path::Path::new(
+            r"C:\Users\x\AppData\Local\Temp\alice-profile-7-123",
+        );
+        let command = r#"msedge.exe --app=https://example.com --user-data-dir=C:\Users\X\AppData\Local\Temp\alice-profile-7-123 --no-first-run"#;
+        assert!(super::command_line_mentions(command, profile));
+        assert!(!super::command_line_mentions(
+            r"msedge.exe --user-data-dir=C:\Temp\alice-profile-8-999",
+            profile
+        ));
     }
 }
 

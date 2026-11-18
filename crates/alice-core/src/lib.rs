@@ -31,8 +31,29 @@ pub use privacy::{header_plan, is_third_party, site_key, strip_tracking, HeaderP
 pub use session::{Decision, Note, Notes, Session, SessionStats, Settings};
 pub use url::{Text, Url};
 
+
 /// Engine version, taken from the crate manifest.
 pub const VERSION: &str = env!("CARGO_PKG_VERSION");
 
 /// Release codename. Shown in the chrome and in `alice --version`.
 pub const CODENAME: &str = "Aurora";
+
+/// The one public origin the app and launcher use.
+///
+/// Edit `origin.txt` at the repository root and rebuild; nothing else in the
+/// code hardcodes a host. The deployed site derives its own displayed host
+/// from the browser, so it follows a custom domain automatically.
+pub fn site_origin() -> &'static str {
+    include_str!("../../../origin.txt").trim()
+}
+
+#[cfg(test)]
+mod tests {
+    #[test]
+    fn site_origin_is_a_bare_https_origin() {
+        let origin = super::site_origin();
+        assert!(origin.starts_with("https://"));
+        assert!(!origin.ends_with('/'));
+        assert!(!origin.chars().any(char::is_whitespace));
+    }
+}

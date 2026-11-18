@@ -3,7 +3,7 @@
 **The quiet browser.** A Rust policy engine and shell that upgrades, strips and
 filters every request before it leaves the machine.
 
-Live site: **https://alice-nb1tvs.freebuff.site**
+Live site: **the origin in [`origin.txt`](origin.txt)** — the platform URL today, `https://alice.computer` once it is registered and attached.
 Engine: `alice-core 1.0.0` · codename **Aurora** · Windows · macOS · Linux
 
 ---
@@ -26,7 +26,7 @@ trust.
 
 ## Status
 
-Engine: complete, tested, benchmarked. 60 tests pass, plus 11 in-app checks.
+Engine: complete, tested, benchmarked. 62 tests pass, plus 11 in-app checks.
 
 Shell: command-line audit, destination launch and filter statistics work today.
 The embedded native webview backend is **not** wired in this build: it needs
@@ -44,7 +44,7 @@ minute.
 ```bash
 git clone https://github.com/fuvji/alice
 cd alice
-./scripts/build.sh test        # 60 tests
+./scripts/build.sh test        # 62 tests
 ./scripts/build.sh release     # stripped release binary
 ./target/release/alice --self-check
 ./scripts/verify.sh            # tests, build, in-app checks, benchmarks, live site
@@ -58,9 +58,11 @@ Run the browser with the shortcut in this folder:
   `scripts/make-shortcut.ps1`.
 
 The launcher builds the release binary if it is missing, then applies policy and
-opens the destination in the platform webview with a fresh disposable profile.
-Old profiles are pruned only after a week and only when no browser holds the
-profile's lockfile, so pruning cannot remove a window that is still open.
+opens the destination in a Chromium app-mode window (Helium, Edge or Chrome)
+with a fresh disposable profile.
+Old profiles are pruned only after a week, only when no browser holds the
+profile's lockfile, and only when no Edge process names the profile on its
+command line, so pruning cannot remove a window that is still open.
 
 Inspect a single request without opening anything:
 
@@ -101,7 +103,7 @@ black-boxed, after warm-up.
 
 Each row runs 200,000–2,000,000 iterations after a 10% warm-up; three runs at
 high process priority, median published (`scripts/bench.ps1`). The release
-binary is 417 KB (427,520 B). Publish the host with any number you quote.
+binary is 429 KB (439,296 B). Publish the host with any number you quote.
 
 ## The request funnel
 
@@ -173,12 +175,13 @@ scripts/                 build and filter-update wrappers
 cargo test -p alice-core
 ```
 
-60 tests: URL edge cases, omnibox resolution, tracker stripping, header policy,
+62 tests: URL edge cases, omnibox resolution, tracker stripping, header policy,
 partition keys, filter exceptions, gate/category agreement under duplicate
 rules, LRU eviction, cache wipe, arena slot recycling, shared URL components,
-one owned target buffer for path and query, in-place query filtering,
-a fresh profile directory per launch, lock-safe profile pruning, and end-to-end
-policy flows over a realistic page load.
+one owned target buffer for path and query, in-place query filtering, a fresh
+profile directory per launch, lock-safe profile pruning, command-line profile
+matching, a single site origin, and end-to-end policy flows over a realistic
+page load.
 
 `alice --self-check` runs 11 more checks inside the shipped binary against the
 shipped filter set, so a broken list or regressed funnel fails before a window
@@ -208,4 +211,4 @@ opens.
 Proprietary, all rights reserved. Documentation in this repository is readable
 for evaluation. See [LICENSE](LICENSE) and [NOTICE](NOTICE).
 
-Website: https://alice-nb1tvs.freebuff.site
+Website: the origin in `origin.txt` (one edit switches the app home, launcher and site display).

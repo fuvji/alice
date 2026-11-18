@@ -714,7 +714,7 @@
       <div class="legal">
         <span>© <span id="year">2026</span> alice · proprietary</span>
         <span style="margin-left:0">No cookies, no analytics, zero third-party requests on this page.</span>
-        <a class="site-url" id="site-url" href="https://alice-nb1tvs.freebuff.site">alice-nb1tvs.freebuff.site</a>
+        <a class="site-url" id="site-url" href="/">alice</a>
       </div>
     </div>
   </footer>
@@ -723,6 +723,12 @@
 
 <script>
 (function(){
+  var siteUrl = document.getElementById('site-url');
+  if (siteUrl) {
+    siteUrl.href = location.origin + '/';
+    siteUrl.textContent = location.host;
+  }
+
   var reduce = window.matchMedia('(prefers-reduced-motion: reduce)').matches;
 
   // Reveal on scroll.

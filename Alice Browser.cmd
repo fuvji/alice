@@ -17,8 +17,5 @@ if not exist "target\release\alice.exe" (
   )
 )
 
-set "TARGET=%~1"
-if "%TARGET%"=="" set "TARGET=https://alice-nb1tvs.freebuff.site"
-
-"target\release\alice.exe" "%TARGET%"
+"target\release\alice.exe" %*
 if errorlevel 1 pause
