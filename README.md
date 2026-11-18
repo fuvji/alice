@@ -103,7 +103,7 @@ black-boxed, after warm-up.
 
 Each row runs 200,000–2,000,000 iterations after a 10% warm-up; three runs at
 high process priority, median published (`scripts/bench.ps1`). The release
-binary is 429 KB (439,296 B). Publish the host with any number you quote.
+binary is 430 KB (440,832 B). Publish the host with any number you quote.
 
 ## The request funnel
 

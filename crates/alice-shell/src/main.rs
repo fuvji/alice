@@ -254,9 +254,10 @@ fn profile_in_use(profile: &std::path::Path) -> bool {
 #[cfg(target_os = "windows")]
 fn process_references(profile: &std::path::Path) -> bool {
     const SCRIPT: &str = "[Console]::OutputEncoding=[Text.Encoding]::UTF8; \
-        Get-CimInstance -ClassName Win32_Process | \
-        Where-Object { $_.Name -eq 'msedge.exe' -or $_.Name -eq 'chrome.exe' } | \
-        Select-Object -ExpandProperty CommandLine";
+        $p=@(Get-CimInstance -ClassName Win32_Process | \
+        Where-Object { $_.Name -eq 'msedge.exe' -or $_.Name -eq 'chrome.exe' }); \
+        \"ALICE_COUNT=$($p.Count)\"; \
+        $p | Select-Object -ExpandProperty CommandLine";
 
     let Ok(output) = std::process::Command::new("powershell")
         .args(["-NoProfile", "-NonInteractive", "-Command", SCRIPT])
@@ -269,6 +270,10 @@ fn process_references(profile: &std::path::Path) -> bool {
         return true;
     }
     let processes = String::from_utf8_lossy(&output.stdout);
+    if !processes.contains("ALICE_COUNT=") {
+        // No trustworthy snapshot; treat the profile as in use.
+        return true;
+    }
     command_line_mentions(&processes, profile)
 }
 
