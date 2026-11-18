@@ -1,0 +1,11 @@
+[package]
+name = "alice-core"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+authors.workspace = true
+repository.workspace = true
+description = "Alice browser engine: request policy, ad/tracker filtering, privacy, cache."
+
+[dependencies]
+# Intentionally empty. The engine links against nothing but the Rust standard library.

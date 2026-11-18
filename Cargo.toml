@@ -1,0 +1,28 @@
+[workspace]
+resolver = "2"
+members = ["crates/alice-core", "crates/alice-shell"]
+
+[workspace.package]
+version = "1.0.0"
+edition = "2021"
+license = "LicenseRef-Proprietary"
+authors = ["alice contributors"]
+repository = "https://github.com/fuvji/alice"
+
+[workspace.dependencies]
+alice-core = { path = "crates/alice-core" }
+
+# The whole point: no runtime, no JIT, no background daemons.
+# Fat LTO + one codegen unit + symbol stripping keeps the shipped binary small.
+[profile.release]
+opt-level = 3
+lto = "fat"
+codegen-units = 1
+panic = "abort"
+strip = true
+incremental = false
+overflow-checks = false
+debug = false
+
+[profile.bench]
+inherits = "release"

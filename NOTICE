@@ -1,0 +1,23 @@
+Alice Browser
+Copyright (c) 2026 fuvji. All rights reserved.
+
+Third-party components
+----------------------
+
+Alice bundles no third-party runtime, rendering engine, JavaScript framework or
+analytics SDK. The policy engine (`alice-core`) has an empty dependency tree and
+links only the Rust standard library.
+
+The bundled filter data in `crates/alice-core/assets/blocklist.txt` was compiled
+for Alice from publicly available host-list data. It is a curated set, not a
+mirror of any single upstream list.
+
+The website in `site/` uses no external fonts, scripts, stylesheets, images or
+analytics. Its only network requests are for its own document.
+
+Trademarks
+----------
+
+Helium, Tor, Chromium, Firefox, Windows, macOS and Linux are trademarks of their
+respective owners. They are named in documentation for comparison only. Alice is
+not affiliated with or endorsed by any of them.

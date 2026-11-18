@@ -1,0 +1,16 @@
+[package]
+name = "alice"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+authors.workspace = true
+repository.workspace = true
+description = "Alice browser shell: window host, audit CLI, internal pages."
+default-run = "alice"
+
+[[bin]]
+name = "alice"
+path = "src/main.rs"
+
+[dependencies]
+alice-core.workspace = true

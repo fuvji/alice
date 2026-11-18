@@ -1,0 +1,312 @@
+//! A browsing session: the single funnel every request passes through.
+//!
+//! Order of operations matters and is deliberate:
+//! 1. HTTPS upgrade, before anything can observe the plaintext URL.
+//! 2. Tracking-parameter removal.
+//! 3. Ad/tracker/telemetry decision.
+//! 4. Header shaping and referrer policy.
+
+use crate::cache::LruCache;
+use crate::filter::{BlockReason, FilterEngine, FilterStats, ResourceType, Verdict};
+use crate::privacy::{self, HeaderPlan};
+use crate::url::Url;
+
+/// User-facing switches. `Settings::strict()` is the shipping default.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Settings {
+    pub block_ads: bool,
+    pub strip_trackers: bool,
+    pub https_upgrade: bool,
+    pub strict_referrer: bool,
+    pub ephemeral: bool,
+    pub cosmetic_css: bool,
+    pub cache_bytes: usize,
+}
+
+impl Default for Settings {
+    fn default() -> Self {
+        Self::strict()
+    }
+}
+
+impl Settings {
+    /// Everything on.
+    pub fn strict() -> Self {
+        Settings {
+            block_ads: true,
+            strip_trackers: true,
+            https_upgrade: true,
+            strict_referrer: true,
+            ephemeral: true,
+            cosmetic_css: true,
+            cache_bytes: 8 * 1024 * 1024,
+        }
+    }
+
+    /// Everything off — exists for A/B measurement and bug triage, not for
+    /// shipping.
+    pub fn off() -> Self {
+        Settings {
+            block_ads: false,
+            strip_trackers: false,
+            https_upgrade: false,
+            strict_referrer: false,
+            ephemeral: false,
+            cosmetic_css: false,
+            cache_bytes: 1024 * 1024,
+        }
+    }
+}
+
+/// A policy event worth surfacing in the UI.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Note {
+    UpgradedToHttps,
+    TrackersStripped(usize),
+    Blocked(BlockReason),
+    ReferrerWithheld,
+    StoragePartitioned,
+}
+
+/// The result of intercepting one request.
+#[derive(Clone, Debug)]
+pub struct Decision {
+    pub verdict: Verdict,
+    pub url: Url,
+    pub headers: HeaderPlan,
+    pub notes: Vec<Note>,
+}
+
+impl Decision {
+    pub fn is_blocked(&self) -> bool {
+        self.verdict.is_blocked()
+    }
+
+    pub fn is_upgraded(&self) -> bool {
+        self.notes.contains(&Note::UpgradedToHttps)
+    }
+}
+
+/// Session counters.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct SessionStats {
+    pub requests: u64,
+    pub blocked: u64,
+    pub trackers_removed: u64,
+    pub upgraded: u64,
+}
+
+/// One window, one profile, no account.
+pub struct Session {
+    filter: FilterEngine,
+    settings: Settings,
+    stats: SessionStats,
+    cache: LruCache,
+    top_level: String,
+}
+
+impl Session {
+    /// New session with the bundled filter set.
+    pub fn new(settings: Settings) -> Self {
+        Session {
+            filter: FilterEngine::bundled(),
+            settings,
+            stats: SessionStats::default(),
+            cache: LruCache::new(settings.cache_bytes),
+            top_level: String::new(),
+        }
+    }
+
+    /// New session with an explicit filter engine (tests, list updates).
+    pub fn with_filter(settings: Settings, filter: FilterEngine) -> Self {
+        Session {
+            filter,
+            settings,
+            stats: SessionStats::default(),
+            cache: LruCache::new(settings.cache_bytes),
+            top_level: String::new(),
+        }
+    }
+
+    /// Record the site of the active top-level document.
+    pub fn set_top_level(&mut self, host: &str) {
+        self.top_level.clear();
+        self.top_level.push_str(host);
+    }
+
+    /// Storage partition for a frame, double-keyed to the top-level site.
+    pub fn storage_partition(&self, frame_host: &str) -> String {
+        privacy::partition(&self.top_level, frame_host)
+    }
+
+    /// Intercept a request. `initiator` is the host of the frame that issued
+    /// it; pass `None` for top-level navigations.
+    pub fn intercept(
+        &mut self,
+        url: &Url,
+        resource: ResourceType,
+        initiator: Option<&str>,
+    ) -> Decision {
+        self.stats.requests += 1;
+        let mut target = url.clone();
+        let mut notes = Vec::new();
+
+        if self.settings.https_upgrade && target.scheme == "http" && !target.is_local() {
+            target.set_scheme("https");
+            if target.port == Some(80) {
+                target.port = None;
+            }
+            notes.push(Note::UpgradedToHttps);
+            self.stats.upgraded += 1;
+        }
+
+        if self.settings.strip_trackers {
+            let removed = privacy::strip_tracking(&mut target);
+            if removed > 0 {
+                notes.push(Note::TrackersStripped(removed));
+                self.stats.trackers_removed += removed as u64;
+            }
+        }
+
+        let verdict = if self.settings.block_ads {
+            self.filter.decide(&target.host, resource)
+        } else {
+            Verdict::Allow
+        };
+
+        let cross_site = initiator
+            .map(|from| privacy::is_third_party(&target.host, from))
+            .unwrap_or(false);
+        let headers = privacy::header_plan(cross_site);
+
+        if self.settings.strict_referrer && cross_site {
+            notes.push(Note::ReferrerWithheld);
+        }
+
+        if verdict.is_blocked() {
+            self.stats.blocked += 1;
+            notes.push(Note::Blocked(match verdict {
+                Verdict::Block(reason) => reason,
+                Verdict::Allow => unreachable!(),
+            }));
+        } else if !self.top_level.is_empty() {
+            notes.push(Note::StoragePartitioned);
+        }
+
+        Decision {
+            verdict,
+            url: target,
+            headers,
+            notes,
+        }
+    }
+
+    /// Convenience for the shell: intercept raw address-bar text.
+    pub fn intercept_text(&mut self, text: &str, resource: ResourceType) -> Option<Decision> {
+        let url = match crate::omnibox::resolve(text)? {
+            crate::omnibox::Resolution::Navigate(url) => url,
+            crate::omnibox::Resolution::Search { url, .. } => url,
+        };
+        Some(self.intercept(&url, resource, None))
+    }
+
+    /// Cosmetic stylesheet for injection after a document commits.
+    pub fn cosmetic_css(&self) -> String {
+        if self.settings.cosmetic_css {
+            self.filter.cosmetic_css()
+        } else {
+            String::new()
+        }
+    }
+
+    /// Filter database counters.
+    pub fn filter_stats(&self) -> FilterStats {
+        self.filter.stats()
+    }
+
+    /// Session counters.
+    pub fn stats(&self) -> SessionStats {
+        self.stats
+    }
+
+    /// Cache handle for internal pages.
+    pub fn cache(&mut self) -> &mut LruCache {
+        &mut self.cache
+    }
+
+    /// Forget everything this session held.
+    pub fn wipe(&mut self) {
+        self.cache.wipe();
+        self.top_level.clear();
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn strict() -> Session {
+        Session::new(Settings::strict())
+    }
+
+    #[test]
+    fn upgrades_and_detracks_in_one_pass() {
+        let mut s = strict();
+        let url = Url::parse("http://news.example/story?utm_source=x&id=9").unwrap();
+        let d = s.intercept(&url, ResourceType::Document, None);
+        assert_eq!(d.url.to_string(), "https://news.example/story?id=9");
+        assert!(d.is_upgraded());
+        assert_eq!(s.stats().trackers_removed, 1);
+    }
+
+    #[test]
+    fn blocks_network_level_ads_and_telemetry() {
+        let mut s = strict();
+        let page = Url::parse("https://news.example/").unwrap();
+        let _ = s.intercept(&page, ResourceType::Document, None);
+        s.set_top_level("news.example");
+
+        let ad = Url::parse("https://securepubads.g.doubleclick.net/tag/js/gpt.js").unwrap();
+        assert!(s.intercept(&ad, ResourceType::Script, Some("news.example")).is_blocked());
+
+        let telemetry = Url::parse("https://incoming.telemetry.mozilla.org/x").unwrap();
+        assert!(s.intercept(&telemetry, ResourceType::Xhr, Some("news.example")).is_blocked());
+    }
+
+    #[test]
+    fn third_party_referrer_withheld() {
+        let mut s = strict();
+        let url = Url::parse("https://cdn.other.test/app.js").unwrap();
+        let d = s.intercept(&url, ResourceType::Script, Some("news.example"));
+        assert!(d.notes.contains(&Note::ReferrerWithheld));
+        assert!(d.headers.remove.contains(&"referer"));
+    }
+
+    #[test]
+    fn localhost_is_not_upgraded() {
+        let mut s = strict();
+        let url = Url::parse("http://localhost:8787/").unwrap();
+        let d = s.intercept(&url, ResourceType::Document, None);
+        assert_eq!(d.url.scheme, "http");
+        assert!(!d.is_upgraded());
+    }
+
+    #[test]
+    fn partitions_storage_by_top_level_site() {
+        let mut s = strict();
+        s.set_top_level("news.example.com");
+        assert_eq!(
+            s.storage_partition("ads.tracker.test"),
+            "example.com|tracker.test"
+        );
+    }
+
+    #[test]
+    fn off_settings_leave_requests_alone() {
+        let mut s = Session::new(Settings::off());
+        let url = Url::parse("http://news.example/?utm_source=x").unwrap();
+        let d = s.intercept(&url, ResourceType::Document, None);
+        assert_eq!(d.url.to_string(), "http://news.example/?utm_source=x");
+        assert!(!d.is_blocked());
+    }
+}

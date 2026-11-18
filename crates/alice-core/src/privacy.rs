@@ -1,0 +1,261 @@
+//! Privacy policy primitives: URL de-tracking, header shaping, partition keys.
+//!
+//! These are pure functions so they can be unit-tested and benchmarked without
+//! a browser. The shell applies them to every request it emits.
+
+use crate::url::Url;
+
+/// Query parameters that only exist to identify a person or a click.
+const TRACKING_PARAMS: &[&str] = &[
+    "fbclid",
+    "gclid",
+    "dclid",
+    "gbraid",
+    "wbraid",
+    "msclkid",
+    "yclid",
+    "twclid",
+    "ttclid",
+    "igshid",
+    "mc_cid",
+    "mc_eid",
+    "_hsenc",
+    "_hsmi",
+    "mkt_tok",
+    "vero_id",
+    "vero_conv",
+    "oly_anon_id",
+    "oly_enc_id",
+    "rb_clickid",
+    "s_cid",
+    "wickedid",
+    "sc_cid",
+    "_ga",
+    "_gl",
+    "pk_campaign",
+    "pk_kwd",
+    "pk_source",
+    "pk_medium",
+    "hsa_acc",
+    "hsa_cam",
+    "hsa_grp",
+    "hsa_ad",
+    "hsa_src",
+    "hsa_tgt",
+    "hsa_kw",
+    "hsa_mt",
+    "hsa_net",
+    "ref_src",
+    "ref_url",
+    "campaignid",
+    "adgroupid",
+    "adid",
+    "campid",
+    "elqtrackid",
+    "elqtrack",
+    "trkcampaign",
+];
+
+/// Headers the shell must not send, and the ones it always sends.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct HeaderPlan {
+    pub set: Vec<(&'static str, &'static str)>,
+    pub remove: Vec<&'static str>,
+}
+
+/// Build the header plan for a request.
+///
+/// Cross-site requests lose the referrer and every user-agent client hint that
+/// would narrow the fingerprint. `DNT` and `Sec-GPC` are always asserted: they
+/// are a request, not a promise, and Alice enforces the policy itself anyway.
+pub fn header_plan(cross_site: bool) -> HeaderPlan {
+    let mut plan = HeaderPlan {
+        set: vec![("dnt", "1"), ("sec-gpc", "1")],
+        remove: vec![
+            "x-client-data",
+            "sec-ch-ua",
+            "sec-ch-ua-mobile",
+            "sec-ch-ua-platform",
+            "sec-ch-ua-arch",
+            "sec-ch-ua-model",
+            "sec-ch-ua-bitness",
+            "sec-ch-ua-full-version",
+            "sec-ch-ua-full-version-list",
+            "sec-ch-ua-platform-version",
+            "sec-ch-ua-wow64",
+        ],
+    };
+    if cross_site {
+        plan.remove.push("referer");
+    }
+    plan
+}
+
+/// Remove tracking parameters in place and report how many were dropped.
+pub fn strip_tracking(url: &mut Url) -> usize {
+    let Some(query) = url.query.take() else {
+        return 0;
+    };
+
+    let mut kept: Vec<&str> = Vec::new();
+    let mut removed = 0usize;
+    for pair in query.split('&') {
+        if pair.is_empty() {
+            continue;
+        }
+        let name = pair.split('=').next().unwrap_or(pair);
+        if is_tracking_param(name) {
+            removed += 1;
+        } else {
+            kept.push(pair);
+        }
+    }
+
+    if removed > 0 && !kept.is_empty() {
+        url.query = Some(kept.join("&"));
+    } else if removed == 0 {
+        url.query = Some(query);
+    }
+    removed
+}
+
+fn is_tracking_param(name: &str) -> bool {
+    if name.len() >= 4 && name[..4].eq_ignore_ascii_case("utm_") {
+        return true;
+    }
+    TRACKING_PARAMS
+        .iter()
+        .any(|candidate| name.eq_ignore_ascii_case(candidate))
+}
+
+/// The registrable site a host belongs to, approximated without a PSL download.
+/// A short list of common two-label public suffixes covers the realistic cases;
+/// everything else falls back to the last two labels.
+pub fn site_key(host: &str) -> &str {
+    const TWO_LABEL: &[&str] = &[
+        "co.uk", "org.uk", "ac.uk", "gov.uk", "me.uk", "com.au", "net.au", "org.au", "co.jp",
+        "co.nz", "co.in", "com.br", "com.tr", "com.cn", "com.mx", "co.za", "com.sg", "co.kr",
+        "com.ar", "com.pl", "co.il",
+    ];
+
+    let host = host.strip_prefix("www.").unwrap_or(host);
+    let Some(last_dot) = host.rfind('.') else {
+        return host;
+    };
+    let tld = &host[last_dot + 1..];
+
+    if let Some(prev_dot) = host[..last_dot].rfind('.') {
+        let candidate = &host[prev_dot + 1..];
+        if TWO_LABEL.contains(&candidate) {
+            if let Some(third_dot) = host[..prev_dot].rfind('.') {
+                return &host[third_dot + 1..];
+            }
+            return host;
+        }
+        let _ = tld;
+        return &host[prev_dot + 1..];
+    }
+    host
+}
+
+/// True when two hosts are different sites.
+pub fn is_third_party(a: &str, b: &str) -> bool {
+    !a.is_empty() && !b.is_empty() && site_key(a) != site_key(b)
+}
+
+/// Storage partition key for a frame inside a top-level site.
+pub fn partition(top_level: &str, frame: &str) -> String {
+    let mut key = String::with_capacity(top_level.len() + frame.len() + 1);
+    key.push_str(site_key(top_level));
+    key.push('|');
+    key.push_str(site_key(frame));
+    key
+}
+
+/// Referrer to send when navigating from `source` to `target`.
+///
+/// Same-site requests get the bare origin. Cross-site requests get nothing.
+pub fn referrer_for(source: &Url, target: &Url) -> Option<String> {
+    if is_third_party(&source.host, &target.host) {
+        None
+    } else {
+        Some(source.origin())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn strips_known_trackers() {
+        let mut url = Url::parse(
+            "https://shop.test/p?utm_source=news&id=7&fbclid=abc&gclid=x&utm_medium=email&q=red",
+        )
+        .unwrap();
+        assert_eq!(strip_tracking(&mut url), 4);
+        assert_eq!(url.query.as_deref(), Some("id=7&q=red"));
+        assert_eq!(
+            url.to_string(),
+            "https://shop.test/p?id=7&q=red"
+        );
+    }
+
+    #[test]
+    fn leaves_clean_query_untouched() {
+        let mut url = Url::parse("https://a.test/?page=2&sort=new").unwrap();
+        assert_eq!(strip_tracking(&mut url), 0);
+        assert_eq!(url.query.as_deref(), Some("page=2&sort=new"));
+    }
+
+    #[test]
+    fn removes_all_params_when_all_track() {
+        let mut url = Url::parse("https://a.test/?utm_source=x&fbclid=y").unwrap();
+        assert_eq!(strip_tracking(&mut url), 2);
+        assert_eq!(url.query, None);
+        assert_eq!(url.to_string(), "https://a.test/");
+    }
+
+    #[test]
+    fn site_key_handles_compound_suffixes() {
+        assert_eq!(site_key("news.bbc.co.uk"), "bbc.co.uk");
+        assert_eq!(site_key("a.b.example.com"), "example.com");
+        assert_eq!(site_key("www.github.com"), "github.com");
+        assert_eq!(site_key("localhost"), "localhost");
+    }
+
+    #[test]
+    fn third_party_uses_site_key() {
+        assert!(!is_third_party("www.example.com", "cdn.example.com"));
+        assert!(is_third_party("example.com", "tracker.test"));
+    }
+
+    #[test]
+    fn referrer_is_withheld_cross_site() {
+        let a = Url::parse("https://news.example.com/a").unwrap();
+        let b = Url::parse("https://other.test/x").unwrap();
+        assert_eq!(referrer_for(&a, &b), None);
+        let c = Url::parse("https://cdn.example.com/b").unwrap();
+        assert_eq!(
+            referrer_for(&a, &c).as_deref(),
+            Some("https://news.example.com")
+        );
+    }
+
+    #[test]
+    fn header_plan_freezes_client_hints() {
+        let plan = header_plan(true);
+        assert!(plan.remove.contains(&"referer"));
+        assert!(plan.remove.contains(&"sec-ch-ua-platform"));
+        assert!(plan.set.contains(&("dnt", "1")));
+        assert!(!header_plan(false).remove.contains(&"referer"));
+    }
+
+    #[test]
+    fn partition_is_double_keyed() {
+        assert_eq!(
+            partition("news.example.com", "ads.other.test"),
+            "example.com|other.test"
+        );
+    }
+}

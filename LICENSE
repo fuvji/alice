@@ -1,0 +1,37 @@
+Alice Browser — Proprietary Software Licence
+Copyright (c) 2026 fuvji. All rights reserved.
+
+This repository, its source code, binaries, filter data, design system, copy
+and marks (collectively, "Alice") are proprietary.
+
+No licence or right is granted to copy, modify, merge, publish, distribute,
+sublicense, sell, host, mirror, or create derivative works of Alice, in whole
+or in part, without prior written permission from the copyright holder.
+
+You may:
+
+1. Read this repository's documentation for evaluation and review.
+2. Download and run official Alice builds for personal evaluation.
+3. Quote short excerpts with attribution for commentary or review.
+
+You may not:
+
+1. Redistribute Alice or any part of it, including modified builds.
+2. Publish benchmark results presented as official Alice results.
+3. Use the Alice name, wordmark, or aurora mark in a way that suggests
+   endorsement or official status.
+4. Remove or alter this notice.
+
+Alice is provided "as is", without warranty of any kind, express or implied,
+including but not limited to the warranties of merchantability, fitness for a
+particular purpose and non-infringement. In no event shall the copyright holder
+be liable for any claim, damages or other liability arising from, out of or in
+connection with Alice or its use.
+
+Third-party components, where present, remain under their own licences and are
+listed in NOTICE.
+
+The Alice filter set is data compiled for Alice from publicly available
+blocklist sources. It is not a redistribution of any single upstream list.
+
+For licensing enquiries: fuvji@users.noreply.github.com
