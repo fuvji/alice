@@ -1,7 +1,7 @@
 # alice
 
-**The quiet browser.** A Rust policy engine and shell that upgrades, strips and
-filters every request before it leaves the machine.
+**The quiet browser.** A Rust policy engine and a native Windows browser window
+that upgrades, strips and filters a request before it leaves the machine.
 
 Live site: **the origin in [`origin.txt`](origin.txt)** — the platform URL today, `https://alice.computer` once it is registered and attached.
 Engine: `alice-core 1.0.0` · codename **Aurora** · Windows · macOS · Linux
@@ -18,7 +18,8 @@ The project has two halves:
 | | |
 | --- | --- |
 | **`alice-core`** | A dependency-free Rust engine that parses URLs, resolves the omnibox, removes tracking parameters, blocks ad/tracker/telemetry hosts, shapes request headers, partitions storage and bounds the cache. |
-| **`alice`** | The shell. It owns the process, the command line and the window backend, and asks the engine for a decision before it navigates. |
+| **`alice-app`** | The native app. Win32 owns the frame, toolbar and address bar; an embedded WebView2 controller renders the page. No Helium, Edge or Chrome window is launched. |
+| **`alice`** | The command-line audit and self-check shell over the same engine. |
 
 The split is the design. The privacy promise lives in a crate small enough to
 read in one sitting, with an empty dependency tree, so there is nothing else to
@@ -28,13 +29,17 @@ trust.
 
 Engine: complete, tested, benchmarked. 62 tests pass, plus 11 in-app checks.
 
-Shell: command-line audit, destination launch and filter statistics work today.
-The embedded native webview backend is **not** wired in this build: it needs
-`windows-rs` `raw-dylib` import libraries, and the Windows GNU toolchain on the
-build machine ships a `dlltool` that cannot be spawned (see
-[`docs/BUILDING.md`](docs/BUILDING.md)). On Windows the shell launches the
-system WebView2 in a disposable app window instead, with the engine's decision
-applied first.
+Native app: `alice-app.exe` is a Win32 window with its own dark toolbar, address
+bar, back/forward/reload and an embedded WebView2 controller. It does not hand
+a URL to another browser and does not reuse another vendor's chrome. Because
+this GNU toolchain cannot link `windows-rs` (its `raw-dylib` path needs an
+assembler that rustup does not ship), the WebView2 interfaces are declared
+directly in [`crates/alice-app/src/webview2.rs`](crates/alice-app/src/webview2.rs),
+with method order from Microsoft's `WebView2.h`.
+
+Alice needs a complete **Microsoft Edge WebView2 Runtime**. The app finds it in
+the per-user or per-machine Edge WebView folder and says how to install it if
+missing. The runtime is not bundled; Alice's 195 KB loader is.
 
 No signed installers are published yet. Alice builds from source in about a
 minute.
@@ -45,24 +50,27 @@ minute.
 git clone https://github.com/fuvji/alice
 cd alice
 ./scripts/build.sh test        # 62 tests
-./scripts/build.sh release     # stripped release binary
+./scripts/build.sh release     # CLI + native app
 ./target/release/alice --self-check
 ./scripts/verify.sh            # tests, build, in-app checks, benchmarks, live site
 ```
 
-Run the browser with the shortcut in this folder:
+Run the app with the shortcut in this folder:
 
 - **Alice Browser.cmd** — double-click it, or pass a destination:
   `"Alice Browser.cmd" https://example.com`.
 - **Alice Browser.lnk** — the same launcher as a Windows shortcut, created by
   `scripts/make-shortcut.ps1`.
+- **`target\release\alice-app.exe`** — the window itself; use this if you want
+  to pin it to the taskbar.
 
-The launcher builds the release binary if it is missing, then applies policy and
-opens the destination in a Chromium app-mode window (Helium, Edge or Chrome)
-with a fresh disposable profile.
-Old profiles are pruned only after a week, only when no browser holds the
-profile's lockfile, and only when no Edge process names the profile on its
-command line, so pruning cannot remove a window that is still open.
+The launcher builds `alice-app.exe` if it is missing, then starts the native window.
+The window keeps a normal local WebView2 profile at
+`%LOCALAPPDATA%\Alice\WebView2`; delete that folder to reset the browser. The
+`alice` executable is still the audit/self-check CLI and does not open a window.
+
+The earlier app-mode fallback and its seven-day profile pruning remain in the
+CLI for reference, but the native app does not launch Helium, Edge or Chrome.
 
 Inspect a single request without opening anything:
 
@@ -102,8 +110,9 @@ black-boxed, after warm-up.
 | Cache hit, 2 KiB entry | recycled arena key, no allocation | **43.0 ns** | 23.3 M/s |
 
 Each row runs 200,000–2,000,000 iterations after a 10% warm-up; three runs at
-high process priority, median published (`scripts/bench.ps1`). The release
-binary is 430 KB (440,832 B). Publish the host with any number you quote.
+high process priority, median published (`scripts/bench.ps1`). The engine-only
+release binary is 430 KB (440,832 B); the native app is 558,592 B (546 KiB)
+because it embeds the WebView2 loader. Publish the host with any number you quote.
 
 ## The request funnel
 
@@ -133,10 +142,11 @@ clean subresource allocates nothing.
 | Crash reports | never sent |
 | Account, sign-in, sync | does not exist |
 | Remote search suggestions | not implemented |
-| Third-party cookies | partitioned, cleared on exit |
+| Third-party cookies | partitioned by the embedded engine |
 | Client hints | stripped from every request |
 | Referrer to another site | withheld |
 | Filter-list updates | manual, opt-in, identifier-free |
+| Local profile | `%LOCALAPPDATA%\Alice\WebView2`; delete it to reset |
 
 Full detail: [`docs/PRIVACY.md`](docs/PRIVACY.md).
 
@@ -162,7 +172,13 @@ crates/alice-core/       engine, zero dependencies
   src/session.rs         the request funnel
   assets/blocklist.txt   273 hosts · 12 cosmetic rules
   src/bin/alice-bench.rs measurement binary
-crates/alice-shell/      CLI, launcher, filter stats
+crates/alice-app/        native Win32 window + raw WebView2 COM
+  src/main.rs           Windows-only entry point
+  src/app.rs            window, toolbar, address bar, navigation
+  src/webview2.rs       environment, controller, events
+  src/win32.rs          minimal user32/gdi32/ole32 bindings
+crates/alice-shell/      CLI, audit, legacy app-mode launcher
+runtime/                 embedded WebView2Loader.dll + provenance
 site/                    single-file website
 deploy/worker.js         asset worker with strict CSP
 docs/                    architecture, privacy, building
@@ -189,8 +205,9 @@ opens.
 
 ## Roadmap
 
-- Native embedded webview backend per platform, with per-request interception
-  wired to `FilterEngine`.
+- Tab strip and multiple views in the native window.
+- Per-request (subresource) interception in the native app, wired to
+  `FilterEngine`, not just top-level navigation checks.
 - Cosmetic filter updates that do not restart the shell.
 - Signed installers with reproducible builds.
 - A fuzzer for `Url::parse` and the filter parser.
@@ -198,9 +215,13 @@ opens.
 
 ## Honest limits
 
-- Alice is a shell over the platform webview, not a new rendering engine.
-- Network-level blocking depends on what the platform webview exposes. Alice
-  does not perform TLS interception and never will.
+- Alice is a native shell over the platform WebView2 engine, not a new
+  rendering engine.
+- The native window is currently single-view: it has no tab strip yet.
+- The engine's ad/tracker decision is applied to top-level navigations in the
+  app. Subresource interception is the next wiring step, not a claim of this
+  build.
+- Alice does not perform TLS interception and never will.
 - Alice removes profiling surfaces; it does not route traffic through an
   anonymity network and does not claim to defeat a global adversary.
 - The bundled filter set is a curated starter set, not a full EasyList mirror.

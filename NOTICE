@@ -4,9 +4,15 @@ Copyright (c) 2026 fuvji. All rights reserved.
 Third-party components
 ----------------------
 
-Alice bundles no third-party runtime, rendering engine, JavaScript framework or
-analytics SDK. The policy engine (`alice-core`) has an empty dependency tree and
-links only the Rust standard library.
+Alice bundles no rendering engine, JavaScript framework or analytics SDK. The
+policy engine (`alice-core`) has an empty dependency tree and links only the
+Rust standard library.
+
+The native Windows window embeds Microsoft's **WebView2Loader.dll** from the
+official `Microsoft.Web.WebView2` NuGet package, version 1.0.4314.35, so the app
+can host the installed WebView2 runtime. The loader is redistributable under
+the WebView2 SDK licence. The runtime itself is installed separately and is not
+part of this repository.
 
 The bundled filter data in `crates/alice-core/assets/blocklist.txt` was compiled
 for Alice from publicly available host-list data. It is a curated set, not a

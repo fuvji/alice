@@ -1,0 +1,15 @@
+[package]
+name = "alice-app"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+authors.workspace = true
+repository.workspace = true
+description = "Alice native browser window: own toolbar, WebView2 content."
+
+[[bin]]
+name = "alice-app"
+path = "src/main.rs"
+
+[dependencies]
+alice-core.workspace = true

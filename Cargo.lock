@@ -10,5 +10,12 @@ dependencies = [
 ]
 
 [[package]]
+name = "alice-app"
+version = "1.0.0"
+dependencies = [
+ "alice-core",
+]
+
+[[package]]
 name = "alice-core"
 version = "1.0.0"

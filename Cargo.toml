@@ -1,6 +1,6 @@
 [workspace]
 resolver = "2"
-members = ["crates/alice-core", "crates/alice-shell"]
+members = ["crates/alice-core", "crates/alice-shell", "crates/alice-app"]
 
 [workspace.package]
 version = "1.0.0"

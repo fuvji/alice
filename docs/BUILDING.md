@@ -8,8 +8,10 @@
     MSVC Build Tools with `x86_64-pc-windows-msvc`.
   - macOS: Xcode command line tools.
   - Linux: `build-essential`.
-- Optional, for the native window backend: the platform webview runtime
-  (WebView2 on Windows, WebKitGTK on Linux).
+- For the native Windows app: a complete **Microsoft Edge WebView2 Runtime**.
+  Alice locates it automatically; install it from
+  <https://developer.microsoft.com/microsoft-edge/webview2/> if needed. The
+  per-user installer does not require administrator rights.
 
 ## Commands
 
@@ -19,6 +21,9 @@
 ./scripts/build.sh test       # full test suite
 ./scripts/build.sh bench      # engine micro-benchmarks
 ```
+
+The native app is `target/release/alice-app.exe`; the audit/self-check CLI is
+`target/release/alice.exe`. **Alice Browser.cmd** launches the app.
 
 Or directly:
 
@@ -30,7 +35,11 @@ cargo run --release -p alice-core --bin alice-bench
 ## Windows + GNU toolchain
 
 `rustc` on `x86_64-pc-windows-gnu` invokes `dlltool` when a crate uses
-`raw-dylib`. rustup ships it inside the toolchain but leaves it off `PATH`:
+`raw-dylib`. rustup ships it inside the toolchain but leaves it off `PATH`.
+Alice's native app deliberately avoids that path: it declares the small Win32
+and WebView2 surface itself and links against the import libraries in
+`lib/rustlib/x86_64-pc-windows-gnu/lib/self-contained`, so it needs no
+assembler.
 
 ```
 $(rustc --print sysroot)/lib/rustlib/x86_64-pc-windows-gnu/bin/self-contained

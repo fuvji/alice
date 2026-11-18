@@ -1,0 +1,277 @@
+//! Minimal Win32 bindings for the native shell.
+//!
+//! The GNU toolchain here has import libraries but no assembler, so this module
+//! declares only the functions Alice actually calls. It links against the
+//! import libraries shipped in the rustup self-contained sysroot.
+
+#![allow(non_snake_case, non_camel_case_types, dead_code)]
+
+use std::ffi::c_void;
+
+pub type HWND = *mut c_void;
+pub type HINSTANCE = *mut c_void;
+pub type HICON = *mut c_void;
+pub type HCURSOR = *mut c_void;
+pub type HBRUSH = *mut c_void;
+pub type HFONT = *mut c_void;
+pub type HDC = *mut c_void;
+pub type HMENU = *mut c_void;
+pub type WPARAM = usize;
+pub type LPARAM = isize;
+pub type LRESULT = isize;
+pub type HRESULT = i32;
+pub type WNDPROC = Option<unsafe extern "system" fn(HWND, u32, WPARAM, LPARAM) -> LRESULT>;
+
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub struct POINT {
+    pub x: i32,
+    pub y: i32,
+}
+
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub struct RECT {
+    pub left: i32,
+    pub top: i32,
+    pub right: i32,
+    pub bottom: i32,
+}
+
+#[repr(C)]
+pub struct MSG {
+    pub hwnd: HWND,
+    pub message: u32,
+    pub w_param: WPARAM,
+    pub l_param: LPARAM,
+    pub time: u32,
+    pub pt: POINT,
+    pub private: u32,
+}
+
+#[repr(C)]
+pub struct WNDCLASSW {
+    pub style: u32,
+    pub lpfnWndProc: WNDPROC,
+    pub cb_cls_extra: i32,
+    pub cb_wnd_extra: i32,
+    pub h_instance: HINSTANCE,
+    pub h_icon: HICON,
+    pub h_cursor: HCURSOR,
+    pub hbr_background: HBRUSH,
+    pub lpsz_menu_name: *const u16,
+    pub lpsz_class_name: *const u16,
+}
+
+#[repr(C)]
+pub struct PAINTSTRUCT {
+    pub hdc: HDC,
+    pub f_erase: i32,
+    pub rc_paint: RECT,
+    pub f_restore: i32,
+    pub f_inc_update: i32,
+    pub reserved: [u8; 32],
+}
+
+#[repr(C)]
+pub struct DRAWITEMSTRUCT {
+    pub ctl_type: u32,
+    pub ctl_id: u32,
+    pub item_id: u32,
+    pub item_action: u32,
+    pub item_state: u32,
+    pub hwnd_item: HWND,
+    pub hdc: HDC,
+    pub rc_item: RECT,
+    pub item_data: usize,
+}
+
+// Window styles and messages.
+pub const CS_HREDRAW: u32 = 0x0002;
+pub const CS_VREDRAW: u32 = 0x0001;
+pub const WS_OVERLAPPEDWINDOW: u32 = 0x00CF_0000;
+pub const WS_CHILD: u32 = 0x4000_0000;
+pub const WS_VISIBLE: u32 = 0x1000_0000;
+pub const WS_TABSTOP: u32 = 0x0001_0000;
+pub const WS_BORDER: u32 = 0x0080_0000;
+pub const ES_AUTOHSCROLL: u32 = 0x0080;
+pub const BS_OWNERDRAW: u32 = 0x0000_000B;
+pub const CW_USEDEFAULT: i32 = 0x8000_0000u32 as i32;
+pub const SW_SHOW: i32 = 5;
+
+pub const WM_CREATE: u32 = 0x0001;
+pub const WM_DESTROY: u32 = 0x0002;
+pub const WM_SIZE: u32 = 0x0005;
+pub const WM_SETFOCUS: u32 = 0x0007;
+pub const WM_PAINT: u32 = 0x000F;
+pub const WM_CLOSE: u32 = 0x0010;
+pub const WM_GETMINMAXINFO: u32 = 0x0024;
+pub const WM_DRAWITEM: u32 = 0x002B;
+pub const WM_COMMAND: u32 = 0x0111;
+pub const WM_KEYDOWN: u32 = 0x0100;
+pub const WM_CHAR: u32 = 0x0102;
+pub const WM_SETFONT: u32 = 0x0030;
+pub const WM_CTLCOLOREDIT: u32 = 0x0133;
+pub const EM_SETSEL: u32 = 0x00B1;
+pub const BN_CLICKED: u16 = 0;
+pub const GWLP_WNDPROC: i32 = -4;
+
+pub const ODS_SELECTED: u32 = 0x0001;
+pub const ODS_DISABLED: u32 = 0x0004;
+pub const DT_CENTER: u32 = 0x0001;
+pub const DT_VCENTER: u32 = 0x0004;
+pub const DT_SINGLELINE: u32 = 0x0020;
+pub const DT_LEFT: u32 = 0x0000;
+pub const DT_END_ELLIPSIS: u32 = 0x8000;
+
+pub const VK_LBUTTON: i32 = 0x01;
+pub const VK_RETURN: i32 = 0x0D;
+pub const VK_ESCAPE: i32 = 0x1B;
+pub const VK_LEFT: i32 = 0x25;
+pub const VK_RIGHT: i32 = 0x27;
+pub const VK_F5: i32 = 0x74;
+pub const VK_CONTROL: i32 = 0x11;
+pub const VK_MENU: i32 = 0x12;
+pub const VK_L: i32 = 0x4C;
+pub const VK_R: i32 = 0x52;
+pub const VK_T: i32 = 0x54;
+pub const VK_W: i32 = 0x57;
+
+pub const DEFAULT_CHARSET: u32 = 1;
+pub const CLEARTYPE_QUALITY: u32 = 5;
+pub const FF_DONTCARE: u32 = 0;
+pub const DEFAULT_PITCH: u32 = 0;
+pub const FW_NORMAL: i32 = 400;
+pub const FW_SEMIBOLD: i32 = 600;
+
+pub const IDC_ARROW: *const u16 = 32512 as *const u16;
+pub const S_OK: HRESULT = 0;
+
+pub const MB_OK: u32 = 0x0000;
+pub const MB_ICONERROR: u32 = 0x0010;
+
+#[repr(C)]
+pub struct GUID {
+    pub data1: u32,
+    pub data2: u16,
+    pub data3: u16,
+    pub data4: [u8; 8],
+}
+
+#[link(name = "user32")]
+unsafe extern "system" {
+    pub fn RegisterClassW(class: *const WNDCLASSW) -> u16;
+    pub fn CreateWindowExW(
+        ex_style: u32,
+        class_name: *const u16,
+        window_name: *const u16,
+        style: u32,
+        x: i32,
+        y: i32,
+        width: i32,
+        height: i32,
+        parent: HWND,
+        menu: HMENU,
+        instance: HINSTANCE,
+        param: *mut c_void,
+    ) -> HWND;
+    pub fn DefWindowProcW(hwnd: HWND, msg: u32, w: WPARAM, l: LPARAM) -> LRESULT;
+    pub fn ShowWindow(hwnd: HWND, command: i32) -> i32;
+    pub fn UpdateWindow(hwnd: HWND) -> i32;
+    pub fn GetMessageW(msg: *mut MSG, hwnd: HWND, min: u32, max: u32) -> i32;
+    pub fn TranslateMessage(msg: *const MSG) -> i32;
+    pub fn DispatchMessageW(msg: *const MSG) -> LRESULT;
+    pub fn PostQuitMessage(code: i32);
+    pub fn DestroyWindow(hwnd: HWND) -> i32;
+    pub fn LoadCursorW(instance: HINSTANCE, name: *const u16) -> HCURSOR;
+    pub fn SetWindowLongPtrW(hwnd: HWND, index: i32, value: isize) -> isize;
+    pub fn CallWindowProcW(
+        proc_: WNDPROC,
+        hwnd: HWND,
+        msg: u32,
+        w: WPARAM,
+        l: LPARAM,
+    ) -> LRESULT;
+    pub fn SetWindowTextW(hwnd: HWND, text: *const u16) -> i32;
+    pub fn GetWindowTextW(hwnd: HWND, buffer: *mut u16, max: i32) -> i32;
+    pub fn GetWindowTextLengthW(hwnd: HWND) -> i32;
+    pub fn SetFocus(hwnd: HWND) -> HWND;
+    pub fn GetClientRect(hwnd: HWND, rect: *mut RECT) -> i32;
+    pub fn MoveWindow(hwnd: HWND, x: i32, y: i32, w: i32, h: i32, repaint: i32) -> i32;
+    pub fn InvalidateRect(hwnd: HWND, rect: *const RECT, erase: i32) -> i32;
+    pub fn BeginPaint(hwnd: HWND, paint: *mut PAINTSTRUCT) -> HDC;
+    pub fn EndPaint(hwnd: HWND, paint: *const PAINTSTRUCT) -> i32;
+    pub fn FillRect(dc: HDC, rect: *const RECT, brush: HBRUSH) -> i32;
+    pub fn DrawTextW(dc: HDC, text: *const u16, len: i32, rect: *mut RECT, flags: u32) -> i32;
+    pub fn SetBkMode(dc: HDC, mode: i32) -> i32;
+    pub fn SetTextColor(dc: HDC, color: u32) -> u32;
+    pub fn SetBkColor(dc: HDC, color: u32) -> u32;
+    pub fn MessageBoxW(hwnd: HWND, text: *const u16, caption: *const u16, flags: u32) -> i32;
+    pub fn SendMessageW(hwnd: HWND, msg: u32, w: WPARAM, l: LPARAM) -> LRESULT;
+    pub fn EnableWindow(hwnd: HWND, enable: i32) -> i32;
+    pub fn GetKeyState(key: i32) -> i16;
+    pub fn IsWindow(hwnd: HWND) -> i32;
+    pub fn PostMessageW(hwnd: HWND, msg: u32, w: WPARAM, l: LPARAM) -> i32;
+    pub fn GetDpiForWindow(hwnd: HWND) -> u32;
+    pub fn SetProcessDpiAwarenessContext(context: isize) -> i32;
+}
+
+#[link(name = "gdi32")]
+unsafe extern "system" {
+    pub fn CreateSolidBrush(color: u32) -> HBRUSH;
+    pub fn CreateFontW(
+        height: i32,
+        width: i32,
+        escapement: i32,
+        orientation: i32,
+        weight: i32,
+        italic: u32,
+        underline: u32,
+        strike_out: u32,
+        charset: u32,
+        out_precision: u32,
+        clip_precision: u32,
+        quality: u32,
+        pitch: u32,
+        face: *const u16,
+    ) -> HFONT;
+    pub fn SelectObject(dc: HDC, object: *mut c_void) -> *mut c_void;
+    pub fn DeleteObject(object: *mut c_void) -> i32;
+    pub fn SetTextAlign(dc: HDC, align: u32) -> u32;
+}
+
+#[link(name = "kernel32")]
+unsafe extern "system" {
+    pub fn GetModuleHandleW(name: *const u16) -> HINSTANCE;
+    pub fn LoadLibraryW(path: *const u16) -> HINSTANCE;
+    pub fn GetProcAddress(module: HINSTANCE, name: *const u8) -> *mut c_void;
+    pub fn FreeLibrary(module: HINSTANCE) -> i32;
+}
+
+#[link(name = "ole32")]
+unsafe extern "system" {
+    pub fn CoInitializeEx(reserved: *mut c_void, flags: u32) -> HRESULT;
+    pub fn CoUninitialize();
+    pub fn CoTaskMemFree(ptr: *mut c_void);
+}
+
+pub const COINIT_APARTMENTTHREADED: u32 = 0x2;
+pub const DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2: isize = -4;
+
+/// NUL-terminated UTF-16, owned by the caller.
+pub fn wide(text: &str) -> Vec<u16> {
+    text.encode_utf16().chain(std::iter::once(0)).collect()
+}
+
+pub unsafe fn take_com_string(ptr: *mut u16) -> String {
+    if ptr.is_null() {
+        return String::new();
+    }
+    let mut len = 0usize;
+    while unsafe { *ptr.add(len) } != 0 {
+        len += 1;
+    }
+    let text = String::from_utf16_lossy(unsafe { std::slice::from_raw_parts(ptr, len) });
+    unsafe { CoTaskMemFree(ptr as *mut c_void) };
+    text
+}

@@ -2,11 +2,8 @@
 setlocal
 cd /d "%~dp0"
 
-rem rustup keeps dlltool off PATH on the GNU toolchain; add it for the build.
-set "SELF=%USERPROFILE%\.rustup\toolchains\stable-x86_64-pc-windows-gnu\lib\rustlib\x86_64-pc-windows-gnu\bin\self-contained"
-if exist "%SELF%" set "PATH=%SELF%;%PATH%"
-
-if not exist "target\release\alice.exe" (
+rem The native window embeds WebView2. Build it if it is missing.
+if not exist "target\release\alice-app.exe" (
   echo Building Alice for the first time...
   cargo build --release --workspace
   if errorlevel 1 (
@@ -17,5 +14,4 @@ if not exist "target\release\alice.exe" (
   )
 )
 
-"target\release\alice.exe" %*
-if errorlevel 1 pause
+start "" "target\release\alice-app.exe" %*
