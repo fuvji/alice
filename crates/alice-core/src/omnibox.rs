@@ -4,7 +4,7 @@
 //! search. Nothing is sent anywhere to make that decision, and the default
 //! engine has no suggestion endpoint wired into it.
 
-use crate::url::Url;
+use crate::url::{Text, Url};
 
 /// What the address bar resolved to.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -77,12 +77,13 @@ pub fn resolve_with(input: &str, engine: &SearchEngine) -> Option<Resolution> {
     }
 
     let encoded = encode_query(text);
+    // Provider components are `'static`, so only the encoded query allocates.
     let url = Url {
-        scheme: engine.scheme.to_string(),
-        host: engine.host.to_string(),
+        scheme: Text::literal(engine.scheme),
+        host: Text::literal(engine.host),
         port: None,
-        path: engine.path.to_string(),
-        query: Some(format!("{}={}", engine.query_key, encoded)),
+        path: Text::literal(engine.path),
+        query: Some(Text::from(format!("{}={}", engine.query_key, encoded))),
     };
     Some(Resolution::Search {
         query: text.to_string(),

@@ -29,7 +29,7 @@ pub use filter::{BlockReason, Category, FilterEngine, ResourceType, Verdict};
 pub use omnibox::{resolve, Resolution, SearchEngine, DUCKDUCKGO};
 pub use privacy::{header_plan, is_third_party, site_key, strip_tracking, HeaderPlan};
 pub use session::{Decision, Note, Notes, Session, SessionStats, Settings};
-pub use url::Url;
+pub use url::{Text, Url};
 
 /// Engine version, taken from the crate manifest.
 pub const VERSION: &str = env!("CARGO_PKG_VERSION");

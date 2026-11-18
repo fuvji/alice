@@ -4,23 +4,127 @@
 //! avoids regexes and keeps the hot path to a handful of scans. It is stricter
 //! than the WHATWG parser (no backslash normalisation, no percent re-encoding)
 //! because the shell only ever hands it cleaned-up input.
+//!
+//! Components use [`Text`], which is free to clone for the handful of literals
+//! a URL usually contains (`https`, `/`) and an atomic increment otherwise.
+//! Rewriting a URL therefore copies almost nothing.
 
 use std::fmt;
+use std::hash::{Hash, Hasher};
+use std::ops::Deref;
+use std::sync::Arc;
+
+#[derive(Clone, Debug)]
+enum TextRepr {
+    Static(&'static str),
+    Shared(Arc<str>),
+}
+
+/// An immutable string that is either a static literal or shared.
+///
+/// Equality and hashing are by content, so `Text::literal("https")` equals a
+/// heap-allocated `Text` holding the same bytes.
+#[derive(Clone, Debug)]
+pub struct Text(TextRepr);
+
+impl Text {
+    /// Wrap a `'static` literal with no allocation.
+    pub const fn literal(value: &'static str) -> Self {
+        Text(TextRepr::Static(value))
+    }
+
+    /// Wrap a borrowed string in shared storage.
+    pub fn shared(value: &str) -> Self {
+        Text(TextRepr::Shared(Arc::from(value)))
+    }
+
+    /// Borrow the contents.
+    pub fn as_str(&self) -> &str {
+        match &self.0 {
+            TextRepr::Static(value) => value,
+            TextRepr::Shared(value) => value,
+        }
+    }
+}
+
+impl Deref for Text {
+    type Target = str;
+
+    fn deref(&self) -> &str {
+        self.as_str()
+    }
+}
+
+impl AsRef<str> for Text {
+    fn as_ref(&self) -> &str {
+        self.as_str()
+    }
+}
+
+impl fmt::Display for Text {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(self.as_str())
+    }
+}
+
+impl PartialEq for Text {
+    fn eq(&self, other: &Self) -> bool {
+        self.as_str() == other.as_str()
+    }
+}
+
+impl Eq for Text {}
+
+impl Hash for Text {
+    fn hash<H: Hasher>(&self, state: &mut H) {
+        self.as_str().hash(state);
+    }
+}
+
+impl PartialEq<&str> for Text {
+    fn eq(&self, other: &&str) -> bool {
+        self.as_str() == *other
+    }
+}
+
+impl PartialEq<str> for Text {
+    fn eq(&self, other: &str) -> bool {
+        self.as_str() == other
+    }
+}
+
+impl PartialEq<Text> for &str {
+    fn eq(&self, other: &Text) -> bool {
+        *self == other.as_str()
+    }
+}
+
+impl From<&str> for Text {
+    fn from(value: &str) -> Self {
+        Text::shared(value)
+    }
+}
+
+impl From<String> for Text {
+    fn from(value: String) -> Self {
+        Text(TextRepr::Shared(Arc::from(value)))
+    }
+}
 
 /// A parsed URL. Hosts are lowercased and fragments are dropped — Alice never
 /// sends a fragment to a server and never keeps one in the block cache key.
 #[derive(Clone, PartialEq, Eq, Debug)]
 pub struct Url {
     /// Lowercase scheme, e.g. `https`.
-    pub scheme: String,
+    pub scheme: Text,
     /// Lowercase host without brackets for IPv4/DNS; IPv6 keeps its brackets.
-    pub host: String,
+    pub host: Text,
     /// Explicit port, if the input had one.
     pub port: Option<u16>,
     /// Always begins with `/`, or holds the opaque payload for `about:`/`alice:`.
-    pub path: String,
+    pub path: Text,
     /// Query string without the leading `?`.
-    pub query: Option<String>,
+    pub query: Option<Text>,
 }
 
 impl Url {
@@ -41,7 +145,7 @@ impl Url {
                 if !is_scheme(scheme) {
                     return None;
                 }
-                (scheme.to_ascii_lowercase(), &s[i + 3..])
+                (scheme, &s[i + 3..])
             }
             None => {
                 // Opaque URL: `about:blank`, `alice:home`, `mailto:…`.
@@ -51,18 +155,16 @@ impl Url {
                     return None;
                 }
                 return Some(Url {
-                    scheme: scheme.to_ascii_lowercase(),
-                    host: String::new(),
+                    scheme: scheme_text(scheme),
+                    host: Text::literal(""),
                     port: None,
-                    path: s[i + 1..].to_string(),
+                    path: Text::from(&s[i + 1..]),
                     query: None,
                 });
             }
         };
 
-        let authority_end = rest
-            .find(['/', '?', '#'])
-            .unwrap_or(rest.len());
+        let authority_end = rest.find(['/', '?', '#']).unwrap_or(rest.len());
         let authority = &rest[..authority_end];
         let tail = &rest[authority_end..];
 
@@ -91,22 +193,20 @@ impl Url {
             None => tail,
         };
         let (path, query) = match tail.split_once('?') {
-            Some((p, q)) => (p, if q.is_empty() { None } else { Some(q.to_string()) }),
+            Some((p, q)) => (p, if q.is_empty() { None } else { Some(q) }),
             None => (tail, None),
         };
 
-        let path = if path.is_empty() {
-            "/".to_string()
-        } else {
-            path.to_string()
-        };
-
         Some(Url {
-            scheme,
-            host: host.to_ascii_lowercase(),
+            scheme: scheme_text(scheme),
+            host: lower_text(host),
             port,
-            path,
-            query,
+            path: if path.is_empty() || path == "/" {
+                Text::literal("/")
+            } else {
+                Text::from(path)
+            },
+            query: query.map(Text::from),
         })
     }
 
@@ -154,14 +254,34 @@ impl Url {
     pub fn request_target(&self) -> String {
         match &self.query {
             Some(q) => format!("{}?{}", self.path, q),
-            None => self.path.clone(),
+            None => self.path.to_string(),
         }
     }
 
     /// Rewrite the scheme in place (used by the HTTPS upgrade).
     pub fn set_scheme(&mut self, scheme: &str) {
-        self.scheme.clear();
-        self.scheme.push_str(scheme);
+        self.scheme = scheme_text(scheme);
+    }
+}
+
+/// Known schemes are interned as literals, so the common case allocates nothing.
+fn scheme_text(raw: &str) -> Text {
+    const KNOWN: &[&str] = &[
+        "http", "https", "file", "about", "alice", "ws", "wss", "ftp", "data", "blob",
+    ];
+    for &known in KNOWN {
+        if raw.eq_ignore_ascii_case(known) {
+            return Text::literal(known);
+        }
+    }
+    Text::from(raw.to_ascii_lowercase())
+}
+
+fn lower_text(raw: &str) -> Text {
+    if raw.bytes().any(|b| b.is_ascii_uppercase()) {
+        Text::from(raw.to_ascii_lowercase())
+    } else {
+        Text::from(raw)
     }
 }
 
@@ -275,7 +395,7 @@ mod tests {
         assert_eq!(u.scheme, "about");
         assert_eq!(u.to_string(), "about:blank");
         let home = Url::parse("alice:home").unwrap();
-        assert_eq!(home.host, "");
+        assert!(home.host.is_empty());
     }
 
     #[test]
@@ -292,5 +412,26 @@ mod tests {
         let u = Url::parse("https://a.test/x").unwrap();
         assert_eq!(u.origin(), "https://a.test");
         assert_eq!(u.effective_port(), Some(443));
+    }
+
+    #[test]
+    fn clone_shares_backing_strings() {
+        let u = Url::parse("https://example.com/a/b?x=1").unwrap();
+        let v = u.clone();
+        assert_eq!(u, v);
+        assert_eq!(u.host.as_str().as_ptr(), v.host.as_str().as_ptr());
+        assert_eq!(u.path.as_str().as_ptr(), v.path.as_str().as_ptr());
+        assert_eq!(
+            u.query.as_deref().unwrap().as_ptr(),
+            v.query.as_deref().unwrap().as_ptr()
+        );
+    }
+
+    #[test]
+    fn root_path_and_scheme_are_static() {
+        let u = Url::parse("https://example.com/").unwrap();
+        assert_eq!(u.path, "/");
+        // Literal storage must not allocate a buffer of its own.
+        assert!(matches!(u.path.0, TextRepr::Static("/")));
     }
 }

@@ -3,7 +3,7 @@
 //! These are pure functions so they can be unit-tested and benchmarked without
 //! a browser. The shell applies them to every request it emits.
 
-use crate::url::Url;
+use crate::url::{Text, Url};
 
 /// Query parameters that only exist to identify a person or a click.
 const TRACKING_PARAMS: &[&str] = &[
@@ -161,7 +161,11 @@ pub fn strip_tracking(url: &mut Url) -> usize {
         first = false;
     }
 
-    url.query = if kept.is_empty() { None } else { Some(kept) };
+    url.query = if kept.is_empty() {
+        None
+    } else {
+        Some(Text::from(kept))
+    };
     removed
 }
 

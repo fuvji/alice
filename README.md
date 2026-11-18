@@ -26,7 +26,7 @@ trust.
 
 ## Status
 
-Engine: complete, tested, benchmarked. 50 tests pass, plus 11 in-app checks.
+Engine: complete, tested, benchmarked. 54 tests pass, plus 11 in-app checks.
 
 Shell: command-line audit, destination launch and filter statistics work today.
 The embedded native webview backend is **not** wired in this build: it needs
@@ -44,11 +44,21 @@ minute.
 ```bash
 git clone https://github.com/fuvji/alice
 cd alice
-./scripts/build.sh test        # 50 tests
+./scripts/build.sh test        # 54 tests
 ./scripts/build.sh release     # stripped release binary
 ./target/release/alice --self-check
 ./scripts/verify.sh            # tests, build, in-app checks, benchmarks, live site
 ```
+
+Run the browser with the shortcut in this folder:
+
+- **Alice Browser.cmd** — double-click it, or pass a destination:
+  `"Alice Browser.cmd" https://example.com`.
+- **Alice Browser.lnk** — the same launcher as a Windows shortcut, created by
+  `scripts/make-shortcut.ps1`.
+
+The launcher builds the release binary if it is missing, then applies policy and
+opens the destination in the platform webview with a disposable profile.
 
 Inspect a single request without opening anything:
 
@@ -80,15 +90,14 @@ black-boxed, after warm-up.
 
 | Operation | Path | Time | Throughput |
 | --- | --- | ---: | ---: |
-| Filter decision, blocked host | one gate probe, shallow rule | **28.5 ns** | 35.1 M/s |
-| Filter decision, clean host | one gate probe, no allocation | **15.9 ns** | 62.8 M/s |
-| URL parse | scheme, authority, host, query | **251 ns** | 4.0 M/s |
-| Intercept, rewritten navigation | upgrade + strip + decide + URL copy | **407 ns** | 2.5 M/s |
-| Intercept, clean subresource | borrowed URL, no copy | **50.5 ns** | 19.8 M/s |
-| Cache hit, 2 KiB entry | arena key, no allocation | **42.1 ns** | 23.8 M/s |
+| Filter decision, blocked host | one gate probe, shallow rule | **28.7 ns** | 34.8 M/s |
+| Filter decision, clean host | one gate probe, no allocation | **16.2 ns** | 61.7 M/s |
+| URL parse | interned scheme and root path | **245 ns** | 4.1 M/s |
+| Intercept, rewritten navigation | shared clone + upgrade + strip + decide | **186 ns** | 5.4 M/s |
+| Intercept, clean subresource | borrowed URL, no copy | **52.5 ns** | 19.0 M/s |
+| Cache hit, 2 KiB entry | recycled arena key, no allocation | **42.8 ns** | 23.4 M/s |
 
-Median of three runs, 1–2 million iterations each. The release binary is 405 KB
-(414,720 B). Publish the host with any number you quote.
+The release binary is 407 KB (416,768 B). Publish the host with any number you quote.
 
 ## The request funnel
 
@@ -160,9 +169,10 @@ scripts/                 build and filter-update wrappers
 cargo test -p alice-core
 ```
 
-50 tests: URL edge cases, omnibox resolution, tracker stripping, header policy,
-partition keys, filter exceptions, gate correctness, LRU eviction, cache wipe,
-arena reuse, and end-to-end policy flows over a realistic page load.
+54 tests: URL edge cases, omnibox resolution, tracker stripping, header policy,
+partition keys, filter exceptions, gate/category agreement under duplicate
+rules, LRU eviction, cache wipe, arena slot recycling, shared URL components,
+and end-to-end policy flows over a realistic page load.
 
 `alice --self-check` runs 11 more checks inside the shipped binary against the
 shipped filter set, so a broken list or regressed funnel fails before a window
