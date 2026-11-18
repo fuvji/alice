@@ -107,15 +107,14 @@ fn open(target: &str) -> ExitCode {
 /// Hand the destination to the platform webview in a disposable profile.
 ///
 /// On Windows this prefers an Edge app-mode window, which is the same WebView2
-/// runtime alice would embed; the profile is temporary, so the session leaves
-/// nothing behind. A native embedded backend can replace this function without
-/// touching the engine or the command line.
+/// runtime alice would embed. Every launch gets a brand-new profile directory;
+/// profiles older than a day are pruned at startup. A native embedded backend
+/// can replace this function without touching the engine or the command line.
 #[cfg(target_os = "windows")]
 fn launch(url: &str) -> std::io::Result<()> {
     use std::process::Command;
 
-    let profile = std::env::temp_dir().join("alice-profile");
-    std::fs::create_dir_all(&profile)?;
+    let profile = fresh_profile()?;
 
     let candidates = [
         r"C:\Program Files (x86)\Microsoft\Edge\Application\msedge.exe",
@@ -141,6 +140,63 @@ fn launch(url: &str) -> std::io::Result<()> {
         .args(["/C", "start", "", url])
         .spawn()
         .map(|_| ())
+}
+
+/// Create a new, never-reused profile directory for this launch.
+#[cfg(target_os = "windows")]
+fn fresh_profile() -> std::io::Result<std::path::PathBuf> {
+    use std::time::{SystemTime, UNIX_EPOCH};
+
+    let base = std::env::temp_dir();
+    prune_profiles(&base);
+    let stamp = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|since| since.as_nanos())
+        .unwrap_or(0);
+    let profile = base.join(format!("alice-profile-{}-{stamp}", std::process::id()));
+    std::fs::create_dir(&profile)?;
+    Ok(profile)
+}
+
+/// Best-effort cleanup of profiles left by earlier runs.
+#[cfg(target_os = "windows")]
+fn prune_profiles(base: &std::path::Path) {
+    let Ok(entries) = std::fs::read_dir(base) else {
+        return;
+    };
+    for entry in entries.flatten() {
+        if !entry
+            .file_name()
+            .to_string_lossy()
+            .starts_with("alice-profile")
+        {
+            continue;
+        }
+        let Ok(modified) = entry.metadata().and_then(|meta| meta.modified()) else {
+            continue;
+        };
+        let stale = modified
+            .elapsed()
+            .map(|age| age.as_secs() > 24 * 60 * 60)
+            .unwrap_or(false);
+        if stale {
+            let _ = std::fs::remove_dir_all(entry.path());
+        }
+    }
+}
+
+#[cfg(all(test, target_os = "windows"))]
+mod tests {
+    #[test]
+    fn every_launch_gets_a_new_profile_directory() {
+        let first = super::fresh_profile().expect("first profile");
+        let second = super::fresh_profile().expect("second profile");
+        assert_ne!(first, second);
+        assert!(first.is_dir() && second.is_dir());
+        assert!(first.file_name().unwrap().to_string_lossy().starts_with("alice-profile-"));
+        let _ = std::fs::remove_dir_all(&first);
+        let _ = std::fs::remove_dir_all(&second);
+    }
 }
 
 #[cfg(target_os = "macos")]

@@ -488,7 +488,7 @@
           <div class="kicker">Engine</div>
           <h2>Speed you can<br>measure.</h2>
         </div>
-        <p>The engine has no runtime, no IPC hop and no dependency tree. A clean host is rejected in 16 ns and a blocked one answered in 28 ns, on the machine that built this page.</p>
+        <p>The engine has no runtime, no IPC hop and no dependency tree. A clean host is decided in 17 ns and a blocked one answered in 34 ns, on the machine that built this page.</p>
       </div>
 
       <div class="cards">
@@ -502,8 +502,8 @@
         <article class="card glass reveal">
           <div class="icon"><svg viewBox="0 0 20 20" fill="none" stroke="currentColor" stroke-width="1.3" aria-hidden="true"><path d="M3 10h4l2-5 2 10 2-5h4" stroke-linecap="round" stroke-linejoin="round"/></svg></div>
           <h3>One pass per request</h3>
-          <p>Upgrade, strip, decide and shape headers in one pass. A clean subresource is decided in 52 ns, and it borrows its URL instead of copying one.</p>
-          <div class="foot">clean intercept · 52 ns</div>
+          <p>Upgrade, strip, decide and shape headers in one pass. A clean subresource is decided in 60 ns, and it borrows its URL instead of copying one.</p>
+          <div class="foot">clean intercept · 60 ns</div>
         </article>
 
         <article class="card glass reveal">
@@ -573,12 +573,12 @@
             <tr><th>Operation</th><th>Engine path</th><th>Time</th><th>Throughput</th></tr>
           </thead>
           <tbody>
-            <tr><td>Filter decision — blocked host</td><td>one gate probe answers shallow rules</td><td class="num">28.9 ns</td><td class="num">34.6 M/s</td></tr>
-            <tr><td>Filter decision — clean host</td><td>one gate probe, no allocation</td><td class="num">16.1 ns</td><td class="num">62.2 M/s</td></tr>
-            <tr><td>URL parse</td><td>path and query in one shared target buffer</td><td class="num">238 ns</td><td class="num">4.2 M/s</td></tr>
-            <tr><td>Intercept — rewritten navigation</td><td>shared clone, rebuild target, upgrade, strip, decide</td><td class="num">225 ns</td><td class="num">4.4 M/s</td></tr>
-            <tr><td>Intercept — clean subresource</td><td>borrowed URL, decide, headers, partition</td><td class="num">51.7 ns</td><td class="num">19.3 M/s</td></tr>
-            <tr><td>Cache hit — internal page</td><td>hash probe, recycled arena key, no allocation</td><td class="num">42.3 ns</td><td class="num">23.7 M/s</td></tr>
+            <tr><td>Filter decision — blocked host</td><td>one gate probe answers shallow rules</td><td class="num">34.4 ns</td><td class="num">29.1 M/s</td></tr>
+            <tr><td>Filter decision — clean host</td><td>one gate probe, no allocation</td><td class="num">17.1 ns</td><td class="num">58.5 M/s</td></tr>
+            <tr><td>URL parse</td><td>path and query in one owned target buffer</td><td class="num">233 ns</td><td class="num">4.3 M/s</td></tr>
+            <tr><td>Intercept — rewritten navigation</td><td>owned target copy, strip in place, upgrade, decide</td><td class="num">174 ns</td><td class="num">5.8 M/s</td></tr>
+            <tr><td>Intercept — clean subresource</td><td>borrowed URL, decide, headers, partition</td><td class="num">60.1 ns</td><td class="num">16.6 M/s</td></tr>
+            <tr><td>Cache hit — internal page</td><td>hash probe, recycled arena key, no allocation</td><td class="num">43.0 ns</td><td class="num">23.3 M/s</td></tr>
           </tbody>
         </table>
       </div>

@@ -132,42 +132,18 @@ pub fn has_tracking(url: &Url) -> bool {
 }
 
 /// Remove tracking parameters in place and report how many were dropped.
+///
+/// The clean path exits after the detection scan and allocates nothing. The
+/// dirty path edits the target buffer in place, so it allocates nothing either
+/// once a shared URL has copied its buffer on write.
 pub fn strip_tracking(url: &mut Url) -> usize {
     if !has_tracking(url) {
         return 0;
     }
-    // Single pass, then one rebuild of the combined target buffer.
-    let (kept, removed) = {
-        let Some(query) = url.query() else {
-            return 0;
-        };
-        let mut kept = String::with_capacity(query.len());
-        let mut removed = 0usize;
-        let mut first = true;
-        for pair in query.split('&') {
-            if pair.is_empty() {
-                continue;
-            }
-            let name = pair.split('=').next().unwrap_or(pair);
-            if is_tracking_param(name) {
-                removed += 1;
-                continue;
-            }
-            if !first {
-                kept.push('&');
-            }
-            kept.push_str(pair);
-            first = false;
-        }
-        (kept, removed)
-    };
-
-    if kept.is_empty() {
-        url.set_query(None);
-    } else {
-        url.set_query(Some(&kept));
-    }
-    removed
+    url.retain_query(|pair| {
+        let name = pair.split('=').next().unwrap_or(pair);
+        !is_tracking_param(name)
+    })
 }
 
 fn is_tracking_param(name: &str) -> bool {

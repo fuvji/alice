@@ -113,6 +113,46 @@ impl From<String> for Text {
     }
 }
 
+/// The request target: a static literal, or one owned buffer.
+///
+/// Path and query stay contiguous, and a query rewrite truncates and refills
+/// that same buffer in place. The buffer is deliberately not shared: a URL
+/// clone copies it once, which is cheaper than an Arc copy-on-write that would
+/// allocate both a new Arc and a new String on the first strip.
+#[derive(Clone, Debug)]
+enum Target {
+    Static(&'static str),
+    Owned(String),
+}
+
+impl Target {
+    fn owned(value: String) -> Self {
+        Target::Owned(value)
+    }
+
+    #[inline]
+    fn as_str(&self) -> &str {
+        match self {
+            Target::Static(value) => value,
+            Target::Owned(value) => value.as_str(),
+        }
+    }
+
+    /// Mutable access. A static target is promoted once.
+    fn make_mut(&mut self) -> &mut String {
+        match self {
+            Target::Static(value) => {
+                *self = Target::Owned((*value).to_string());
+            }
+            Target::Owned(_) => {}
+        }
+        match self {
+            Target::Owned(value) => value,
+            Target::Static(_) => unreachable!(),
+        }
+    }
+}
+
 /// A parsed URL. Hosts are lowercased and fragments are dropped — Alice never
 /// sends a fragment to a server and never keeps one in the block cache key.
 #[derive(Clone, Debug)]
@@ -124,7 +164,7 @@ pub struct Url {
     /// Explicit port, if the input had one.
     pub port: Option<u16>,
     /// `path` optionally followed by `?` and the query, in one buffer.
-    target: Text,
+    target: Target,
     /// Length of the path prefix inside `target`.
     path_len: u32,
     /// Whether `target` currently carries a query.
@@ -142,7 +182,7 @@ impl Url {
             scheme,
             host,
             port,
-            target: Text::from(target),
+            target: Target::owned(target),
             path_len: path_len as u32,
             has_query,
         }
@@ -200,7 +240,7 @@ impl Url {
                     scheme: scheme_text(scheme),
                     host: Text::literal(""),
                     port: None,
-                    target: Text::from(payload),
+                    target: Target::owned(payload.to_string()),
                     path_len: payload.len() as u32,
                     has_query: false,
                 });
@@ -247,10 +287,10 @@ impl Url {
                 buffer.push_str(path);
                 buffer.push('?');
                 buffer.push_str(query);
-                (Text::from(buffer), true)
+                (Target::owned(buffer), true)
             }
-            None if path == "/" => (Text::literal("/"), false),
-            None => (Text::from(path), false),
+            None if path == "/" => (Target::Static("/"), false),
+            None => (Target::owned(path.to_string()), false),
         };
 
         Some(Url {
@@ -266,14 +306,14 @@ impl Url {
     /// Path portion, always starting with `/` for hierarchical URLs.
     #[inline]
     pub fn path(&self) -> &str {
-        &self.target[..self.path_len as usize]
+        &self.target.as_str()[..self.path_len as usize]
     }
 
     /// Query without the leading `?`.
     #[inline]
     pub fn query(&self) -> Option<&str> {
         if self.has_query {
-            Some(&self.target[self.path_len as usize + 1..])
+            Some(&self.target.as_str()[self.path_len as usize + 1..])
         } else {
             None
         }
@@ -282,27 +322,27 @@ impl Url {
     /// Path plus query, the part a server actually receives. No allocation.
     #[inline]
     pub fn request_target(&self) -> &str {
-        if self.has_query {
-            &self.target
-        } else {
-            &self.target[..self.path_len as usize]
-        }
+        self.target.as_str()
     }
 
-    /// Replace the query in place. Passing `None` drops it without copying the
-    /// path: the target buffer keeps its prefix and the dead suffix is ignored.
+    /// Replace the query in place.
+    ///
+    /// The path prefix is kept and the query is rewritten inside the same
+    /// buffer, so an owned URL that only removes parameters allocates nothing.
+    /// A URL shared with a clone copies its buffer once, on the first write.
     pub fn set_query(&mut self, query: Option<&str>) {
-        match query {
+        let path_len = self.path_len as usize;
+        let target = self.target.make_mut();
+        target.truncate(path_len);
+        let has_query = match query {
             Some(query) if !query.is_empty() => {
-                let mut buffer = String::with_capacity(self.path_len as usize + query.len() + 2);
-                buffer.push_str(self.path());
-                buffer.push('?');
-                buffer.push_str(query);
-                self.target = Text::from(buffer);
-                self.has_query = true;
+                target.push('?');
+                target.push_str(query);
+                true
             }
-            _ => self.has_query = false,
-        }
+            _ => false,
+        };
+        self.has_query = has_query;
     }
 
     /// Scheme/host/port triple, e.g. `https://example.com:8443`.
@@ -343,6 +383,62 @@ impl Url {
             || h.starts_with("192.168.")
             || h.starts_with("169.254.")
             || (h.starts_with("172.") && private_172(h))
+    }
+
+    /// Keep only query pairs accepted by `keep`, editing the target buffer in
+    /// place. Returns how many pairs were removed.
+    ///
+    /// Pairs are visited from the end so a removal never invalidates an offset
+    /// that has not been read yet. No temporary string is allocated.
+    pub fn retain_query<F>(&mut self, mut keep: F) -> usize
+    where
+        F: FnMut(&str) -> bool,
+    {
+        if !self.has_query {
+            return 0;
+        }
+        let path_len = self.path_len as usize;
+        let query_start = path_len + 1;
+        let target = self.target.make_mut();
+        let mut end = target.len();
+        let mut removed = 0usize;
+
+        loop {
+            let start = target[query_start..end]
+                .rfind('&')
+                .map(|index| query_start + index + 1)
+                .unwrap_or(query_start);
+            let keep_pair = {
+                let pair = &target[start..end];
+                pair.is_empty() || keep(pair)
+            };
+            if !keep_pair {
+                if start > query_start {
+                    // Drop the pair and the `&` before it.
+                    target.replace_range(start - 1..end, "");
+                } else if end < target.len() {
+                    // First pair: drop it and the `&` after it instead.
+                    target.replace_range(start..end + 1, "");
+                } else {
+                    target.replace_range(start..end, "");
+                }
+                removed += 1;
+            }
+            if start == query_start {
+                break;
+            }
+            end = if start > query_start {
+                start - 1
+            } else {
+                query_start
+            };
+        }
+
+        if target.len() == query_start {
+            target.truncate(path_len);
+            self.has_query = false;
+        }
+        removed
     }
 
     /// Rewrite the scheme in place (used by the HTTPS upgrade).
@@ -551,12 +647,12 @@ mod tests {
     }
 
     #[test]
-    fn clone_shares_backing_strings() {
+    fn clone_shares_the_host_and_copies_the_target() {
         let u = Url::parse("https://example.com/a/b?x=1").unwrap();
         let v = u.clone();
         assert_eq!(u, v);
         assert_eq!(u.host.as_str().as_ptr(), v.host.as_str().as_ptr());
-        assert_eq!(u.request_target().as_ptr(), v.request_target().as_ptr());
+        assert_ne!(u.request_target().as_ptr(), v.request_target().as_ptr());
     }
 
     #[test]
@@ -564,6 +660,34 @@ mod tests {
         let u = Url::parse("https://example.com/").unwrap();
         assert_eq!(u.path(), "/");
         // Literal storage must not allocate a buffer of its own.
-        assert!(matches!(u.target.0, TextRepr::Static("/")));
+        assert!(matches!(u.target, Target::Static("/")));
+    }
+
+    #[test]
+    fn rewriting_an_owned_query_reuses_the_buffer() {
+        let mut u = Url::parse("https://a.test/p?utm_source=x&id=1").unwrap();
+        let before = u.request_target().as_ptr();
+        u.set_query(Some("id=1"));
+        assert_eq!(u.request_target(), "/p?id=1");
+        assert_eq!(u.request_target().as_ptr(), before);
+    }
+
+    #[test]
+    fn retain_query_filters_without_allocating() {
+        let mut u = Url::parse("https://a.test/p?keep=1&drop=2&keep=3&drop=4").unwrap();
+        let before = u.request_target().as_ptr();
+        let removed = u.retain_query(|pair| !pair.starts_with("drop"));
+        assert_eq!(removed, 2);
+        assert_eq!(u.request_target(), "/p?keep=1&keep=3");
+        assert_eq!(u.request_target().as_ptr(), before);
+    }
+
+    #[test]
+    fn rewriting_a_cloned_target_does_not_touch_the_clone() {
+        let mut u = Url::parse("https://a.test/p?utm_source=x&id=1").unwrap();
+        let original = u.clone();
+        u.set_query(Some("id=1"));
+        assert_eq!(u.request_target(), "/p?id=1");
+        assert_eq!(original.request_target(), "/p?utm_source=x&id=1");
     }
 }
