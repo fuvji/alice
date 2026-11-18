@@ -18,7 +18,7 @@ The project has two halves:
 | | |
 | --- | --- |
 | **`alice-core`** | A dependency-free Rust engine that parses URLs, resolves the omnibox, removes tracking parameters, blocks ad/tracker/telemetry hosts, shapes request headers, partitions storage and bounds the cache. |
-| **`alice-app`** | The native app. Win32 owns the frame, toolbar and address bar; an embedded WebView2 controller renders the page. No Helium, Edge or Chrome window is launched. |
+| **`alice-app`** | The native app. Win32 owns the frame, tab strip, toolbar and address bar; one embedded WebView2 controller renders each tab. No Helium, Edge or Chrome window is launched. |
 | **`alice`** | The command-line audit and self-check shell over the same engine. |
 
 The split is the design. The privacy promise lives in a crate small enough to
@@ -29,13 +29,18 @@ trust.
 
 Engine: complete, tested, benchmarked. 62 tests pass, plus 11 in-app checks.
 
-Native app: `alice-app.exe` is a Win32 window with its own dark toolbar, address
-bar, back/forward/reload and an embedded WebView2 controller. It does not hand
-a URL to another browser and does not reuse another vendor's chrome. Because
-this GNU toolchain cannot link `windows-rs` (its `raw-dylib` path needs an
-assembler that rustup does not ship), the WebView2 interfaces are declared
-directly in [`crates/alice-app/src/webview2.rs`](crates/alice-app/src/webview2.rs),
-with method order from Microsoft's `WebView2.h`.
+Native app: `alice-app.exe` is a Win32 browser window with a dark tab strip,
+toolbar and address bar. Tabs open with **+** or `Ctrl+T`, close with the tab's
+**×**, `Ctrl+W` or a middle-click, and switch by click, `Ctrl+Tab` or
+`Ctrl+Shift+Tab`. Each tab owns a separate WebView2 controller and page view;
+inactive views are hidden. The app opens on a local New Tab search page, and
+page-focused `Ctrl+L`, `Ctrl+R`, `Ctrl+T`, `Ctrl+W` and tab cycling reach the app
+through WebView2's accelerator event. It does not hand a URL to another
+browser and does not reuse another vendor's chrome. Because this GNU toolchain
+cannot link `windows-rs` (its `raw-dylib` path needs an assembler that rustup
+does not ship), the WebView2 interfaces are declared directly in
+[`crates/alice-app/src/webview2.rs`](crates/alice-app/src/webview2.rs), with
+method order from Microsoft's `WebView2.h`.
 
 Alice needs a complete **Microsoft Edge WebView2 Runtime**. The app finds it in
 the per-user or per-machine Edge WebView folder and says how to install it if
@@ -55,7 +60,8 @@ cd alice
 ./scripts/verify.sh            # tests, build, in-app checks, benchmarks, live site
 ```
 
-Run the app with the shortcut in this folder:
+Run the app with the shortcut in this folder. With no destination it opens the
+local **New Tab** page; the optional argument opens a URL or search directly.
 
 - **Alice Browser.cmd** — double-click it, or pass a destination:
   `"Alice Browser.cmd" https://example.com`.
@@ -111,12 +117,12 @@ black-boxed, after warm-up.
 
 Each row runs 200,000–2,000,000 iterations after a 10% warm-up; three runs at
 high process priority, median published (`scripts/bench.ps1`). The engine-only
-release binary is 430 KB (440,832 B); the native app is 558,592 B (546 KiB)
+release binary is 430 KB (440,832 B); the native app is 570,880 B (557 KiB)
 because it embeds the WebView2 loader. Publish the host with any number you quote.
 
 ## The request funnel
 
-Every request goes through the same five steps, in this order:
+In the engine, every request goes through the same five steps, in this order:
 
 1. **HTTPS upgrade** — before any other component sees the URL.
 2. **Tracking removal** — `utm_*`, `fbclid`, `gclid`, `msclkid`, `mc_eid`,
@@ -131,8 +137,11 @@ Every request goes through the same five steps, in this order:
    plan is two pointer writes.
 5. **Storage partition** — double-keyed to the top-level site.
 
-The decision borrows the request URL unless a rule actually rewrote it, so a
-clean subresource allocates nothing.
+The native app applies steps 1–3 to address-bar navigations and checks
+top-level page navigations against the host filter. Header shaping and
+subresource interception are not yet wired into WebView2; see **Honest limits**
+below. The decision borrows the request URL unless a rule actually rewrote it,
+so a clean subresource allocates nothing.
 
 ## Privacy
 
@@ -142,9 +151,9 @@ clean subresource allocates nothing.
 | Crash reports | never sent |
 | Account, sign-in, sync | does not exist |
 | Remote search suggestions | not implemented |
-| Third-party cookies | partitioned by the embedded engine |
-| Client hints | stripped from every request |
-| Referrer to another site | withheld |
+| Third-party cookies | WebView2/Chromium default; not yet enforced by Alice |
+| Client hints | removed by the engine for typed navigations; native interception is partial |
+| Referrer to another site | withheld by the engine; native interception is partial |
 | Filter-list updates | manual, opt-in, identifier-free |
 | Local profile | `%LOCALAPPDATA%\Alice\WebView2`; delete it to reset |
 
@@ -174,8 +183,8 @@ crates/alice-core/       engine, zero dependencies
   src/bin/alice-bench.rs measurement binary
 crates/alice-app/        native Win32 window + raw WebView2 COM
   src/main.rs           Windows-only entry point
-  src/app.rs            window, toolbar, address bar, navigation
-  src/webview2.rs       environment, controller, events
+  src/app.rs            window, tab strip, start page, shortcuts, navigation
+  src/webview2.rs       environment, per-tab controllers, events
   src/win32.rs          minimal user32/gdi32/ole32 bindings
 crates/alice-shell/      CLI, audit, legacy app-mode launcher
 runtime/                 embedded WebView2Loader.dll + provenance
@@ -203,24 +212,40 @@ page load.
 shipped filter set, so a broken list or regressed funnel fails before a window
 opens.
 
-## Roadmap
+## Roadmap and Helium comparison
 
-- Tab strip and multiple views in the native window.
-- Per-request (subresource) interception in the native app, wired to
-  `FilterEngine`, not just top-level navigation checks.
+[Helium](https://helium.computer/) is the reference point: a Chromium browser
+with built-in blocking, fingerprint resistance, vertical tabs, split view, tab
+groups, hibernation, extensions and bangs. Alice now has the core browser
+mechanics — real tabs, page-focused shortcuts, a local start page and a native
+frame — but it is not at parity. What is still missing:
+
+- Per-request (subresource) interception wired to `FilterEngine`, plus
+  cookie-banner, third-party-cookie and fingerprint-resistance policy.
+- Chromium extensions. WebView2 cannot install arbitrary Chrome extensions;
+  this needs a different engine.
+- Vertical tabs, split view, tab groups and tab hibernation.
+- Bookmarks/history, downloads UI, find-in-page, zoom controls, private
+  windows, session restore and a settings surface.
+- Customizable shortcuts, web apps and bangs.
+- Signed installers, auto-update and default-browser registration.
 - Cosmetic filter updates that do not restart the shell.
-- Signed installers with reproducible builds.
 - A fuzzer for `Url::parse` and the filter parser.
 - Session reports that show exactly what was refused, per site.
 
 ## Honest limits
 
 - Alice is a native shell over the platform WebView2 engine, not a new
-  rendering engine.
-- The native window is currently single-view: it has no tab strip yet.
-- The engine's ad/tracker decision is applied to top-level navigations in the
-  app. Subresource interception is the next wiring step, not a claim of this
-  build.
+  rendering engine. It is not a Helium replacement yet.
+- The native window has horizontal tabs only. Inactive tabs keep a live
+  WebView2 controller, so memory grows with the number of open tabs; there is
+  no hibernation.
+- The engine's ad/tracker decision is applied to address-bar and top-level
+  page navigations in the app. Subresource interception, header shaping and
+  the engine's storage partition are not wired into WebView2 in this build.
+- There is no bookmark manager, history page, password manager, sync,
+  private-window mode, find-in-page or download manager, and no Chromium
+  extension support.
 - Alice does not perform TLS interception and never will.
 - Alice removes profiling surfaces; it does not route traffic through an
   anonymity network and does not claim to defeat a global adversary.

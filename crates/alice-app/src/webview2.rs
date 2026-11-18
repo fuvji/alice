@@ -22,16 +22,26 @@ pub type CreateEnvironment = unsafe extern "system" fn(
 ) -> Hr;
 
 pub type EnvCallback = unsafe extern "system" fn(app: *mut c_void, hr: Hr, env: *mut c_void);
-pub type ControllerCallback =
-    unsafe extern "system" fn(app: *mut c_void, hr: Hr, controller: *mut c_void);
-pub type EventCallback =
-    unsafe extern "system" fn(app: *mut c_void, kind: u32, sender: *mut c_void, args: *mut c_void);
+pub type ControllerCallback = unsafe extern "system" fn(
+    app: *mut c_void,
+    tag: usize,
+    hr: Hr,
+    controller: *mut c_void,
+);
+pub type EventCallback = unsafe extern "system" fn(
+    app: *mut c_void,
+    tag: usize,
+    kind: u32,
+    sender: *mut c_void,
+    args: *mut c_void,
+);
 
 pub const EVENT_NAVIGATION_STARTING: u32 = 1;
 pub const EVENT_SOURCE_CHANGED: u32 = 2;
 pub const EVENT_NAVIGATION_COMPLETED: u32 = 3;
 pub const EVENT_TITLE_CHANGED: u32 = 4;
 pub const EVENT_NEW_WINDOW: u32 = 5;
+pub const EVENT_ACCELERATOR_KEY: u32 = 6;
 
 #[repr(C)]
 pub struct EnvHandlerVtbl {
@@ -64,6 +74,7 @@ pub struct ControllerHandler {
     pub vtbl: *const ControllerHandlerVtbl,
     pub refs: u32,
     pub app: *mut c_void,
+    pub tag: usize,
     pub callback: ControllerCallback,
 }
 
@@ -81,6 +92,7 @@ pub struct EventHandler {
     pub vtbl: *const EventVtbl,
     pub refs: u32,
     pub app: *mut c_void,
+    pub tag: usize,
     pub kind: u32,
     pub callback: EventCallback,
 }
@@ -119,7 +131,8 @@ pub struct ControllerVtbl {
     pub _unused_10: *const c_void,
     pub _unused_11: *const c_void,
     pub _unused_12: *const c_void,
-    pub _unused_13: *const c_void,
+    pub add_accelerator_key_pressed:
+        unsafe extern "system" fn(*mut c_void, *mut EventHandler, *mut Token) -> Hr,
     pub _unused_14: *const c_void,
     pub _unused_15: *const c_void,
     pub _unused_16: *const c_void,
@@ -250,6 +263,19 @@ pub struct NewWindowArgsVtbl {
     pub put_handled: unsafe extern "system" fn(*mut c_void, i32) -> Hr,
 }
 
+#[repr(C)]
+pub struct AccelArgsVtbl {
+    pub query_interface: *const c_void,
+    pub add_ref: *const c_void,
+    pub release: *const c_void,
+    pub get_key_event_kind: unsafe extern "system" fn(*mut c_void, *mut i32) -> Hr,
+    pub get_virtual_key: unsafe extern "system" fn(*mut c_void, *mut u32) -> Hr,
+    pub _get_key_event_lparam: *const c_void,
+    pub _get_physical_key_status: *const c_void,
+    pub _get_handled: *const c_void,
+    pub put_handled: unsafe extern "system" fn(*mut c_void, i32) -> Hr,
+}
+
 static ENV_VTBL: EnvHandlerVtbl = EnvHandlerVtbl {
     query_interface: env_qi,
     add_ref: env_add_ref,
@@ -344,7 +370,7 @@ unsafe extern "system" fn controller_invoke(
     controller: *mut c_void,
 ) -> Hr {
     unsafe {
-        ((*this).callback)((*this).app, hr, controller);
+        ((*this).callback)((*this).app, (*this).tag, hr, controller);
     }
     S_OK
 }
@@ -383,7 +409,7 @@ unsafe extern "system" fn event_invoke(
     args: *mut c_void,
 ) -> Hr {
     unsafe {
-        ((*this).callback)((*this).app, (*this).kind, sender, args);
+        ((*this).callback)((*this).app, (*this).tag, (*this).kind, sender, args);
     }
     S_OK
 }
@@ -399,18 +425,21 @@ pub unsafe fn env_handler(app: *mut c_void, callback: EnvCallback) -> *mut EnvHa
 
 pub unsafe fn controller_handler(
     app: *mut c_void,
+    tag: usize,
     callback: ControllerCallback,
 ) -> *mut ControllerHandler {
     Box::into_raw(Box::new(ControllerHandler {
         vtbl: &CONTROLLER_VTBL,
         refs: 1,
         app,
+        tag,
         callback,
     }))
 }
 
 pub unsafe fn event_handler(
     app: *mut c_void,
+    tag: usize,
     kind: u32,
     callback: EventCallback,
 ) -> *mut EventHandler {
@@ -418,6 +447,7 @@ pub unsafe fn event_handler(
         vtbl: &EVENT_VTBL,
         refs: 1,
         app,
+        tag,
         kind,
         callback,
     }))
@@ -449,6 +479,17 @@ pub unsafe fn controller_put_visible(controller: *mut c_void, visible: bool) -> 
 
 pub unsafe fn controller_put_bounds(controller: *mut c_void, bounds: RECT) -> Hr {
     unsafe { (vtbl::<ControllerVtbl>(controller).put_bounds)(controller, bounds) }
+}
+
+pub unsafe fn controller_add_accelerator(controller: *mut c_void, handler: *mut EventHandler) {
+    let mut token: Token = 0;
+    unsafe {
+        (vtbl::<ControllerVtbl>(controller).add_accelerator_key_pressed)(
+            controller,
+            handler,
+            &mut token,
+        );
+    }
 }
 
 pub unsafe fn controller_get_core(controller: *mut c_void) -> *mut c_void {
@@ -486,7 +527,7 @@ pub unsafe fn settings_harden(settings: *mut c_void) {
     unsafe {
         (vt.put_status_bar)(settings, 0);
         (vt.put_devtools)(settings, 0);
-        (vt.put_context_menus)(settings, 0);
+        (vt.put_context_menus)(settings, 1);
     }
 }
 
@@ -538,9 +579,10 @@ pub unsafe fn add_event(
     core: *mut c_void,
     kind: u32,
     app: *mut c_void,
+    tag: usize,
     callback: EventCallback,
 ) {
-    let handler = unsafe { event_handler(app, kind, callback) };
+    let handler = unsafe { event_handler(app, tag, kind, callback) };
     let mut token: Token = 0;
     let vt = unsafe { vtbl::<CoreVtbl>(core) };
     unsafe {
@@ -590,5 +632,27 @@ pub unsafe fn new_window_uri(args: *mut c_void) -> String {
 pub unsafe fn new_window_handled(args: *mut c_void, handled: bool) {
     unsafe {
         (vtbl::<NewWindowArgsVtbl>(args).put_handled)(args, handled as i32);
+    }
+}
+
+pub unsafe fn accelerator_key(args: *mut c_void) -> u32 {
+    let mut key = 0u32;
+    unsafe {
+        (vtbl::<AccelArgsVtbl>(args).get_virtual_key)(args, &mut key);
+    }
+    key
+}
+
+pub unsafe fn accelerator_key_kind(args: *mut c_void) -> i32 {
+    let mut kind = 1i32;
+    unsafe {
+        (vtbl::<AccelArgsVtbl>(args).get_key_event_kind)(args, &mut kind);
+    }
+    kind
+}
+
+pub unsafe fn accelerator_handled(args: *mut c_void, handled: bool) {
+    unsafe {
+        (vtbl::<AccelArgsVtbl>(args).put_handled)(args, handled as i32);
     }
 }

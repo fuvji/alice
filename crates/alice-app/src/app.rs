@@ -1,9 +1,8 @@
 //! Alice's native window.
 //!
-//! This is a real application window, not a shortcut: Win32 owns the frame and
-//! toolbar, and an embedded WebView2 controller draws the page. No Helium,
-//! Edge or Chrome window is launched, and no browser chrome from another
-//! vendor is reused.
+//! This is a real browser window: Win32 owns the frame, tab strip and toolbar.
+//! Every tab owns its own WebView2 controller, and only the active tab is
+//! visible. No Helium, Edge or Chrome window is launched.
 
 use std::ffi::c_void;
 use std::fs;
@@ -18,11 +17,16 @@ use crate::win32::*;
 
 const LOADER: &[u8] = include_bytes!("../../../runtime/WebView2Loader.dll");
 
+const TABS: i32 = 36;
 const TOOLBAR: i32 = 48;
 const BUTTON: i32 = 34;
 const GAP: i32 = 8;
 const PAD: i32 = 10;
 const FIELD: i32 = 30;
+const ADDRESS_HINT: &str = "Search or enter address";
+const NEW_TAB: i32 = 32;
+const TAB_MIN: i32 = 64;
+const TAB_MAX: i32 = 220;
 
 const BG: u32 = rgb(0x17, 0x17, 0x1a);
 const BAR: u32 = rgb(0x1f, 0x20, 0x24);
@@ -30,10 +34,23 @@ const BUTTON_BG: u32 = rgb(0x2a, 0x2c, 0x31);
 const BUTTON_HOT: u32 = rgb(0x3a, 0x3d, 0x45);
 const FIELD_BG: u32 = rgb(0x2a, 0x2c, 0x31);
 const TEXT: u32 = rgb(0xf2, 0xf2, 0xf4);
+const TEXT_DIM: u32 = rgb(0xa9, 0xab, 0xb4);
 const ACCENT: u32 = rgb(0x6f, 0x7c, 0xff);
+
+const WM_APP_NEW_TAB: u32 = 0x8001;
+const WM_APP_CLOSE_TAB: u32 = 0x8002;
+const WM_APP_CYCLE_TAB: u32 = 0x8003;
 
 const fn rgb(r: u8, g: u8, b: u8) -> u32 {
     ((b as u32) << 16) | ((g as u32) << 8) | (r as u32)
+}
+
+struct Tab {
+    id: usize,
+    controller: *mut c_void,
+    core: *mut c_void,
+    title: String,
+    url: String,
 }
 
 struct App {
@@ -50,11 +67,18 @@ struct App {
     brush_hot: HBRUSH,
     brush_field: HBRUSH,
     brush_accent: HBRUSH,
-    controller: *mut c_void,
-    core: *mut c_void,
+    tabs: Vec<Tab>,
+    active: usize,
+    next_tab: usize,
     env: *mut c_void,
     dpi: u32,
     initial: String,
+}
+
+struct TabHit {
+    id: usize,
+    rect: RECT,
+    close: RECT,
 }
 
 static mut APP: *mut App = ptr::null_mut();
@@ -68,10 +92,30 @@ fn scaled(app: &App, value: i32) -> i32 {
     (value * app.dpi as i32 / 96).max(1)
 }
 
+fn active_index(app: &App) -> Option<usize> {
+    if app.active < app.tabs.len() {
+        Some(app.active)
+    } else {
+        None
+    }
+}
+
+fn tab_index(app: &App, id: usize) -> Option<usize> {
+    app.tabs.iter().position(|tab| tab.id == id)
+}
+
+fn active_id(app: &App) -> Option<usize> {
+    active_index(app).map(|index| app.tabs[index].id)
+}
+
+fn active_core(app: &App) -> *mut c_void {
+    active_index(app)
+        .map(|index| app.tabs[index].core)
+        .unwrap_or(ptr::null_mut())
+}
+
 pub fn run() {
-    let target = std::env::args()
-        .nth(1)
-        .unwrap_or_else(|| format!("{}/", alice_core::site_origin()));
+    let target = std::env::args().nth(1).unwrap_or_default();
     let initial = initial_url(&target);
 
     unsafe {
@@ -107,8 +151,8 @@ pub fn run() {
             WS_OVERLAPPEDWINDOW,
             CW_USEDEFAULT,
             CW_USEDEFAULT,
-            1280,
-            860,
+            1200,
+            800,
             ptr::null_mut(),
             ptr::null_mut(),
             instance,
@@ -171,8 +215,9 @@ pub fn run() {
             brush_hot: CreateSolidBrush(BUTTON_HOT),
             brush_field: CreateSolidBrush(FIELD_BG),
             brush_accent: CreateSolidBrush(ACCENT),
-            controller: ptr::null_mut(),
-            core: ptr::null_mut(),
+            tabs: Vec::new(),
+            active: usize::MAX,
+            next_tab: 1,
             env: ptr::null_mut(),
             dpi,
             initial,
@@ -197,11 +242,29 @@ pub fn run() {
 }
 
 fn initial_url(target: &str) -> String {
+    if target.trim().is_empty() {
+        return String::new();
+    }
     match resolve(target) {
         Some(Resolution::Navigate(url)) => url.to_string(),
         Some(Resolution::Search { url, .. }) => url.to_string(),
-        None => format!("{}/", alice_core::site_origin()),
+        None => String::new(),
     }
+}
+
+fn new_tab_html() -> String {
+    let origin = alice_core::site_origin();
+    format!(
+        "<!doctype html><meta charset=\"utf-8\"><title>New Tab</title>\
+         <style>html,body{{height:100%;margin:0}}body{{background:radial-gradient(1100px 620px at 50% -10%,#26304a 0,#17171a 58%);color:#f2f2f4;font-family:'Segoe UI',system-ui;display:grid;place-items:center}}\
+         main{{width:min(620px,86vw);text-align:center}}.mark{{font-size:30px;font-weight:300;letter-spacing:.22em;color:#a9abb4;margin-bottom:26px}}\
+         form{{display:flex;background:#2a2c31;border:1px solid #3a3d45;border-radius:14px;padding:7px 14px}}input{{flex:1;background:transparent;border:0;outline:0;color:#f2f2f4;font:16px 'Segoe UI',system-ui;padding:10px}}\
+         button{{background:#6f7cff;color:#101116;border:0;border-radius:10px;padding:0 18px;font:600 13px 'Segoe UI',system-ui;cursor:pointer}}\
+         .links{{margin-top:24px;display:flex;gap:18px;justify-content:center;font-size:13px}}a{{color:#a9abb4;text-decoration:none}}a:hover{{color:#f2f2f4}}\
+         </style><main><div class=\"mark\">alice</div>\
+         <form action=\"https://duckduckgo.com/\" method=\"get\"><input name=\"q\" autofocus placeholder=\"Search quietly\" aria-label=\"Search\"><button>Search</button></form>\
+         <div class=\"links\"><a href=\"{origin}\">Alice</a><a href=\"https://github.com/fuvji/alice\">GitHub</a></div></main>"
+    )
 }
 
 fn log(line: &str) {
@@ -226,7 +289,12 @@ fn fatal(message: &str) {
     let text = wide(message);
     let title = wide("Alice");
     unsafe {
-        MessageBoxW(ptr::null_mut(), text.as_ptr(), title.as_ptr(), MB_OK | MB_ICONERROR);
+        MessageBoxW(
+            ptr::null_mut(),
+            text.as_ptr(),
+            title.as_ptr(),
+            MB_OK | MB_ICONERROR,
+        );
     }
 }
 
@@ -278,7 +346,7 @@ unsafe fn build_chrome(app: &mut App) {
         SendMessageW(app.edit, WM_SETFONT, app.font_ui as WPARAM, 1);
         let old = SetWindowLongPtrW(app.edit, GWLP_WNDPROC, edit_proc as *const () as isize);
         OLD_EDIT_PROC = std::mem::transmute::<isize, WNDPROC>(old);
-        set_text(app.edit, &app.initial);
+        show_address(app, &app.initial);
     }
 }
 
@@ -287,12 +355,13 @@ unsafe fn layout(app: &mut App) {
     if GetClientRect(app.hwnd, &mut client) == 0 {
         return;
     }
+    let tabs = scaled(app, TABS);
     let toolbar = scaled(app, TOOLBAR);
     let button = scaled(app, BUTTON);
     let gap = scaled(app, GAP);
     let pad = scaled(app, PAD);
     let field = scaled(app, FIELD);
-    let top = (toolbar - field) / 2;
+    let top = tabs + (toolbar - field) / 2;
 
     let mut x = pad;
     for id in [app.back, app.forward, app.reload] {
@@ -307,16 +376,191 @@ unsafe fn layout(app: &mut App) {
         MoveWindow(app.edit, x, top, width, field, 1);
     }
 
-    if !app.controller.is_null() {
-        let bounds = RECT {
-            left: 0,
-            top: toolbar,
-            right: client.right,
-            bottom: client.bottom,
-        };
-        webview2::controller_put_bounds(app.controller, bounds);
+    if let Some(index) = active_index(app) {
+        let controller = app.tabs[index].controller;
+        if !controller.is_null() {
+            let bounds = RECT {
+                left: 0,
+                top: tabs + toolbar,
+                right: client.right,
+                bottom: client.bottom,
+            };
+            webview2::controller_put_bounds(controller, bounds);
+        }
     }
     InvalidateRect(app.hwnd, ptr::null(), 1);
+}
+
+unsafe fn paint(hwnd: HWND) {
+    let mut paint: PAINTSTRUCT = std::mem::zeroed();
+    let dc = BeginPaint(hwnd, &mut paint);
+    if dc.is_null() {
+        return;
+    }
+    let app = app();
+    let mut client: RECT = std::mem::zeroed();
+    GetClientRect(hwnd, &mut client);
+    FillRect(dc, &client, app.brush_bg);
+
+    let tabs = scaled(app, TABS);
+    let toolbar = scaled(app, TOOLBAR);
+    let tab_bar = RECT {
+        left: 0,
+        top: 0,
+        right: client.right,
+        bottom: tabs,
+    };
+    FillRect(dc, &tab_bar, app.brush_bar);
+    let toolbar_bar = RECT {
+        left: 0,
+        top: tabs,
+        right: client.right,
+        bottom: tabs + toolbar,
+    };
+    FillRect(dc, &toolbar_bar, app.brush_bar);
+    let accent = RECT {
+        left: 0,
+        top: tabs + toolbar - 1,
+        right: client.right,
+        bottom: tabs + toolbar,
+    };
+    FillRect(dc, &accent, app.brush_accent);
+
+    let (hits, new_tab) = tab_hits(app, client.right);
+    let active = active_id(app);
+    let old_font = SelectObject(dc, app.font_ui as *mut c_void);
+    SetBkMode(dc, 1);
+
+    for hit in &hits {
+        let is_active = active == Some(hit.id);
+        FillRect(
+            dc,
+            &hit.rect,
+            if is_active {
+                app.brush_button
+            } else {
+                app.brush_bar
+            },
+        );
+        if is_active {
+            let underline = RECT {
+                left: hit.rect.left,
+                top: hit.rect.bottom - 2,
+                right: hit.rect.right,
+                bottom: hit.rect.bottom,
+            };
+            FillRect(dc, &underline, app.brush_accent);
+        }
+
+        let title = app
+            .tabs
+            .iter()
+            .find(|tab| tab.id == hit.id)
+            .map(|tab| {
+                if tab.title.is_empty() {
+                    "New Tab".to_string()
+                } else {
+                    tab.title.clone()
+                }
+            })
+            .unwrap_or_else(|| "New Tab".to_string());
+        let text = wide(&title);
+        let mut text_rect = RECT {
+            left: hit.rect.left + 10,
+            top: hit.rect.top,
+            right: hit.close.left - 4,
+            bottom: hit.rect.bottom,
+        };
+        SetTextColor(dc, if is_active { TEXT } else { TEXT_DIM });
+        DrawTextW(
+            dc,
+            text.as_ptr(),
+            -1,
+            &mut text_rect,
+            DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS,
+        );
+
+        let glyph = wide("×");
+        let mut close_rect = hit.close;
+        SetTextColor(dc, if is_active { TEXT } else { TEXT_DIM });
+        let old_glyph = SelectObject(dc, app.font_glyph as *mut c_void);
+        DrawTextW(
+            dc,
+            glyph.as_ptr(),
+            -1,
+            &mut close_rect,
+            DT_CENTER | DT_VCENTER | DT_SINGLELINE,
+        );
+        SelectObject(dc, old_glyph);
+    }
+
+    let plus = wide("+");
+    let mut plus_rect = new_tab;
+    SetTextColor(dc, TEXT_DIM);
+    let old_glyph = SelectObject(dc, app.font_glyph as *mut c_void);
+    DrawTextW(
+        dc,
+        plus.as_ptr(),
+        -1,
+        &mut plus_rect,
+        DT_CENTER | DT_VCENTER | DT_SINGLELINE,
+    );
+    SelectObject(dc, old_glyph);
+    SelectObject(dc, old_font);
+    EndPaint(hwnd, &paint);
+}
+
+fn tab_hits(app: &App, width: i32) -> (Vec<TabHit>, RECT) {
+    let tabs = scaled(app, TABS);
+    let pad = scaled(app, PAD);
+    let gap = scaled(app, 4);
+    let new_width = scaled(app, NEW_TAB);
+    let min_width = scaled(app, TAB_MIN);
+    let max_width = scaled(app, TAB_MAX);
+    let count = app.tabs.len() as i32;
+    let usable = (width - 2 * pad - new_width - gap * (count + 1)).max(0);
+    let tab_width = if count > 0 {
+        (usable / count).clamp(min_width, max_width)
+    } else {
+        0
+    };
+    let top = scaled(app, 4);
+    let bottom = (tabs - scaled(app, 4)).max(top + 1);
+
+    let mut hits = Vec::with_capacity(app.tabs.len());
+    let mut x = pad;
+    for tab in &app.tabs {
+        let rect = RECT {
+            left: x,
+            top,
+            right: x + tab_width,
+            bottom,
+        };
+        let close = RECT {
+            left: rect.right - scaled(app, 26),
+            top: rect.top + (rect.bottom - rect.top) / 2 - scaled(app, 10),
+            right: rect.right - scaled(app, 6),
+            bottom: rect.top + (rect.bottom - rect.top) / 2 + scaled(app, 10),
+        };
+        hits.push(TabHit {
+            id: tab.id,
+            rect,
+            close,
+        });
+        x += tab_width + gap;
+    }
+
+    let new_tab = RECT {
+        left: x,
+        top,
+        right: x + new_width,
+        bottom,
+    };
+    (hits, new_tab)
+}
+
+fn inside(rect: &RECT, x: i32, y: i32) -> bool {
+    x >= rect.left && x < rect.right && y >= rect.top && y < rect.bottom
 }
 
 unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, w: WPARAM, l: LPARAM) -> LRESULT {
@@ -337,7 +581,8 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, w: WPARAM, l: LPARAM) ->
                     return DefWindowProcW(hwnd, msg, w, l);
                 }
                 let dc = w as HDC;
-                SetTextColor(dc, TEXT);
+                let hint = get_text(app().edit) == ADDRESS_HINT;
+                SetTextColor(dc, if hint { TEXT_DIM } else { TEXT });
                 SetBkColor(dc, FIELD_BG);
                 app().brush_field as LRESULT
             }
@@ -355,18 +600,21 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, w: WPARAM, l: LPARAM) ->
                     let app = app();
                     match id {
                         1 => {
-                            if !app.core.is_null() {
-                                webview2::core_go_back(app.core);
+                            let core = active_core(app);
+                            if !core.is_null() {
+                                webview2::core_go_back(core);
                             }
                         }
                         2 => {
-                            if !app.core.is_null() {
-                                webview2::core_go_forward(app.core);
+                            let core = active_core(app);
+                            if !core.is_null() {
+                                webview2::core_go_forward(core);
                             }
                         }
                         3 => {
-                            if !app.core.is_null() {
-                                webview2::core_reload(app.core);
+                            let core = active_core(app);
+                            if !core.is_null() {
+                                webview2::core_reload(core);
                             }
                         }
                         _ => {}
@@ -374,9 +622,46 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, w: WPARAM, l: LPARAM) ->
                 }
                 0
             }
+            WM_LBUTTONDOWN => {
+                if !APP.is_null() {
+                    let x = (l as u32 & 0xffff) as i16 as i32;
+                    let y = ((l as u32 >> 16) & 0xffff) as i16 as i32;
+                    tab_click(x, y);
+                }
+                0
+            }
+            WM_MBUTTONDOWN => {
+                if !APP.is_null() {
+                    let x = (l as u32 & 0xffff) as i16 as i32;
+                    let y = ((l as u32 >> 16) & 0xffff) as i16 as i32;
+                    middle_click(x, y);
+                }
+                0
+            }
             WM_KEYDOWN => {
                 if !APP.is_null() {
-                    handle_key(w as i32);
+                    handle_shortcut(app(), w as i32, false);
+                }
+                0
+            }
+            WM_APP_NEW_TAB => {
+                if !APP.is_null() {
+                    let app = app();
+                    new_tab(app, String::new(), true);
+                }
+                0
+            }
+            WM_APP_CLOSE_TAB => {
+                if !APP.is_null() {
+                    let app = app();
+                    close_tab(app, w);
+                }
+                0
+            }
+            WM_APP_CYCLE_TAB => {
+                if !APP.is_null() {
+                    let app = app();
+                    cycle_tab(app, w as isize as i32);
                 }
                 0
             }
@@ -389,33 +674,260 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, w: WPARAM, l: LPARAM) ->
     }
 }
 
-unsafe fn paint(hwnd: HWND) {
-    let mut paint: PAINTSTRUCT = std::mem::zeroed();
-    let dc = BeginPaint(hwnd, &mut paint);
-    if dc.is_null() {
+unsafe fn tab_click(x: i32, y: i32) {
+    let app = app();
+    let tabs = scaled(app, TABS);
+    if y >= tabs {
         return;
     }
-    let app = app();
     let mut client: RECT = std::mem::zeroed();
-    GetClientRect(hwnd, &mut client);
-    FillRect(dc, &client, app.brush_bg);
+    GetClientRect(app.hwnd, &mut client);
+    let (hits, new_rect) = tab_hits(app, client.right);
 
-    let toolbar = scaled(app, TOOLBAR);
-    let bar = RECT {
-        left: 0,
-        top: 0,
-        right: client.right,
-        bottom: toolbar,
+    for hit in &hits {
+        if inside(&hit.close, x, y) {
+            close_tab(app, hit.id);
+            return;
+        }
+    }
+    for hit in &hits {
+        if inside(&hit.rect, x, y) {
+            activate_tab(app, hit.id);
+            return;
+        }
+    }
+    if inside(&new_rect, x, y) {
+        new_tab(app, String::new(), true);
+    }
+}
+
+unsafe fn middle_click(x: i32, y: i32) {
+    let app = app();
+    let tabs = scaled(app, TABS);
+    if y >= tabs {
+        return;
+    }
+    let mut client: RECT = std::mem::zeroed();
+    GetClientRect(app.hwnd, &mut client);
+    let (hits, _) = tab_hits(app, client.right);
+    for hit in &hits {
+        if inside(&hit.rect, x, y) {
+            close_tab(app, hit.id);
+            return;
+        }
+    }
+}
+
+unsafe fn new_tab(app: &mut App, url: String, activate: bool) -> usize {
+    if app.env.is_null() {
+        return 0;
+    }
+    let id = app.next_tab;
+    app.next_tab += 1;
+    app.tabs.push(Tab {
+        id,
+        controller: ptr::null_mut(),
+        core: ptr::null_mut(),
+        title: "New Tab".to_string(),
+        url,
+    });
+    log(&format!("tab {id} opened"));
+    let index = app.tabs.len() - 1;
+    if activate || active_index(app).is_none() {
+        app.active = index;
+    }
+    let handler = webview2::controller_handler(
+        app as *mut App as *mut c_void,
+        id,
+        controller_created,
+    );
+    let hr = webview2::env_create_controller(app.env, app.hwnd, handler);
+    if hr < 0 {
+        log(&format!("tab {id} could not be created (0x{:08X})", hr as u32));
+        if app.tabs.len() > 1 {
+            app.tabs.remove(index);
+        }
+        return 0;
+    }
+    if activate {
+        activate_tab(app, id);
+    } else {
+        InvalidateRect(app.hwnd, ptr::null(), 1);
+    }
+    id
+}
+
+unsafe fn activate_tab(app: &mut App, id: usize) {
+    let Some(index) = tab_index(app, id) else {
+        return;
     };
-    FillRect(dc, &bar, app.brush_bar);
-    let accent = RECT {
-        left: 0,
-        top: toolbar - 1,
-        right: client.right,
-        bottom: toolbar,
+    app.active = index;
+    for (position, tab) in app.tabs.iter().enumerate() {
+        if !tab.controller.is_null() {
+            webview2::controller_put_visible(tab.controller, position == index);
+        }
+    }
+    let controller = app.tabs[index].controller;
+    if !controller.is_null() {
+        webview2::controller_put_visible(controller, true);
+    }
+    let url = app.tabs[index].url.clone();
+    show_address(app, &url);
+    update_window_title(app);
+    layout(app);
+    InvalidateRect(app.hwnd, ptr::null(), 1);
+}
+
+unsafe fn close_tab(app: &mut App, id: usize) {
+    let Some(index) = tab_index(app, id) else {
+        return;
     };
-    FillRect(dc, &accent, app.brush_accent);
-    EndPaint(hwnd, &paint);
+    let was_active = active_index(app) == Some(index);
+    let tab = app.tabs.remove(index);
+    log(&format!("tab {id} closed"));
+
+    if !tab.controller.is_null() {
+        webview2::controller_close(tab.controller);
+    }
+    if !tab.core.is_null() {
+        webview2::com_release(tab.core);
+    }
+    if !tab.controller.is_null() {
+        webview2::com_release(tab.controller);
+    }
+
+    if app.tabs.is_empty() {
+        app.active = usize::MAX;
+        DestroyWindow(app.hwnd);
+        return;
+    }
+
+    if was_active {
+        let next = index.min(app.tabs.len() - 1);
+        let next_id = app.tabs[next].id;
+        activate_tab(app, next_id);
+    } else {
+        if index < app.active {
+            app.active -= 1;
+        }
+        update_window_title(app);
+        InvalidateRect(app.hwnd, ptr::null(), 1);
+    }
+}
+
+unsafe fn cycle_tab(app: &mut App, delta: i32) {
+    if app.tabs.is_empty() {
+        return;
+    }
+    let current = active_index(app).unwrap_or(0) as isize;
+    let count = app.tabs.len() as isize;
+    let next = (current + delta as isize).rem_euclid(count) as usize;
+    let id = app.tabs[next].id;
+    activate_tab(app, id);
+}
+
+unsafe fn focus_address(app: &App) {
+    unsafe {
+        if get_text(app.edit) == ADDRESS_HINT {
+            set_text(app.edit, "");
+        }
+        SetFocus(app.edit);
+        SendMessageW(app.edit, EM_SETSEL, 0, -1);
+    }
+}
+
+unsafe fn show_address(app: &App, url: &str) {
+    unsafe {
+        if url.is_empty() {
+            set_text(app.edit, ADDRESS_HINT);
+        } else {
+            set_text(app.edit, url);
+        }
+    }
+}
+
+unsafe fn reload_active(app: &App) {
+    let core = active_core(app);
+    if !core.is_null() {
+        if let Some(index) = active_index(app) {
+            log(&format!("reload tab {}", app.tabs[index].id));
+        }
+        unsafe { webview2::core_reload(core) };
+    }
+}
+
+unsafe fn close_active(app: &mut App, deferred: bool) {
+    let Some(index) = active_index(app) else {
+        return;
+    };
+    let id = app.tabs[index].id;
+    if deferred {
+        unsafe { PostMessageW(app.hwnd, WM_APP_CLOSE_TAB, id, 0) };
+    } else {
+        close_tab(app, id);
+    }
+}
+
+unsafe fn restore_address(app: &App) {
+    if let Some(index) = active_index(app) {
+        let url = app.tabs[index].url.clone();
+        show_address(app, &url);
+    }
+}
+
+unsafe fn handle_shortcut(app: &mut App, key: i32, page_focus: bool) -> bool {
+    let ctrl = unsafe { GetKeyState(VK_CONTROL) } < 0;
+    let alt = unsafe { GetKeyState(VK_MENU) } < 0;
+    let shift = unsafe { GetKeyState(VK_SHIFT) } < 0;
+
+    if ctrl && (key == VK_L || key == 0x44) {
+        focus_address(app);
+        return true;
+    }
+    if key == VK_F5 || (ctrl && key == VK_R) {
+        reload_active(app);
+        return true;
+    }
+    if ctrl && key == VK_T {
+        if page_focus {
+            unsafe { PostMessageW(app.hwnd, WM_APP_NEW_TAB, 0, 0) };
+        } else {
+            new_tab(app, String::new(), true);
+        }
+        return true;
+    }
+    if ctrl && key == VK_W {
+        close_active(app, page_focus);
+        return true;
+    }
+    if ctrl && key == VK_TAB {
+        let delta = if shift { -1 } else { 1 };
+        if page_focus {
+            unsafe { PostMessageW(app.hwnd, WM_APP_CYCLE_TAB, delta as usize, 0) };
+        } else {
+            cycle_tab(app, delta);
+        }
+        return true;
+    }
+    if alt && key == VK_LEFT {
+        let core = active_core(app);
+        if !core.is_null() {
+            unsafe { webview2::core_go_back(core) };
+        }
+        return true;
+    }
+    if alt && key == VK_RIGHT {
+        let core = active_core(app);
+        if !core.is_null() {
+            unsafe { webview2::core_go_forward(core) };
+        }
+        return true;
+    }
+    if key == VK_ESCAPE && !page_focus {
+        restore_address(app);
+        return true;
+    }
+    false
 }
 
 unsafe fn draw_item(item: *const DRAWITEMSTRUCT) {
@@ -450,42 +962,6 @@ unsafe fn draw_item(item: *const DRAWITEMSTRUCT) {
     }
 }
 
-unsafe fn handle_key(key: i32) {
-    let app = app();
-    let ctrl = unsafe { GetKeyState(VK_CONTROL) } < 0;
-    let alt = unsafe { GetKeyState(VK_MENU) } < 0;
-
-    if key == VK_F5 || (ctrl && key == VK_R) {
-        if !app.core.is_null() {
-            unsafe { webview2::core_reload(app.core) };
-        }
-    } else if ctrl && (key == VK_L || key == 0x44) {
-        unsafe {
-            SetFocus(app.edit);
-            SendMessageW(app.edit, EM_SETSEL, 0, -1);
-        }
-    } else if ctrl && key == VK_W {
-        unsafe { DestroyWindow(app.hwnd) };
-    } else if alt && key == VK_LEFT {
-        if !app.core.is_null() {
-            unsafe { webview2::core_go_back(app.core) };
-        }
-    } else if alt && key == VK_RIGHT {
-        if !app.core.is_null() {
-            unsafe { webview2::core_go_forward(app.core) };
-        }
-    } else if key == VK_ESCAPE {
-        let source = if app.core.is_null() {
-            String::new()
-        } else {
-            unsafe { webview2::core_source(app.core) }
-        };
-        if !source.is_empty() {
-            unsafe { set_text(app.edit, &source) };
-        }
-    }
-}
-
 unsafe extern "system" fn edit_proc(
     hwnd: HWND,
     msg: u32,
@@ -493,29 +969,32 @@ unsafe extern "system" fn edit_proc(
     l: LPARAM,
 ) -> LRESULT {
     unsafe {
-        if msg == WM_KEYDOWN && w as i32 == VK_RETURN {
-            if !APP.is_null() {
-                navigate_from_edit(app());
-            }
-            return 0;
-        }
-        if msg == WM_KEYDOWN && w as i32 == VK_ESCAPE {
-            if !APP.is_null() {
-                let app = app();
-                let source = if app.core.is_null() {
-                    String::new()
-                } else {
-                    webview2::core_source(app.core)
-                };
-                if !source.is_empty() {
-                    set_text(app.edit, &source);
+        if msg == WM_KEYDOWN {
+            let key = w as i32;
+            if key == VK_RETURN {
+                if !APP.is_null() {
+                    navigate_from_edit(app());
                 }
+                return 0;
             }
-            return 0;
+            if !APP.is_null() && handle_shortcut(app(), key, false) {
+                return 0;
+            }
         }
         let result = CallWindowProcW(OLD_EDIT_PROC, hwnd, msg, w, l);
         if msg == WM_SETFOCUS {
+            if get_text(hwnd) == ADDRESS_HINT {
+                set_text(hwnd, "");
+            }
             SendMessageW(hwnd, EM_SETSEL, 0, -1);
+        }
+        if msg == WM_KILLFOCUS && !APP.is_null() {
+            let app = app();
+            if get_text(hwnd).is_empty()
+                && active_index(app).map_or(true, |index| app.tabs[index].url.is_empty())
+            {
+                set_text(hwnd, ADDRESS_HINT);
+            }
         }
         result
     }
@@ -523,6 +1002,9 @@ unsafe extern "system" fn edit_proc(
 
 unsafe fn navigate_from_edit(app: &mut App) {
     let input = get_text(app.edit);
+    if input == ADDRESS_HINT {
+        return;
+    }
     let Some(resolution) = resolve(&input) else {
         return;
     };
@@ -534,42 +1016,46 @@ unsafe fn navigate_from_edit(app: &mut App) {
 }
 
 unsafe fn navigate_url(app: &mut App, url: &Url) {
+    let Some(index) = active_index(app) else {
+        return;
+    };
     let mut session = Session::new(Settings::strict());
     let decision = session.intercept(url, ResourceType::Document, None);
     if decision.is_blocked() {
-        set_text(app.edit, &url.to_string());
-        show_blocked(app, &url.host);
+        let original = url.to_string();
+        app.tabs[index].url = original.clone();
+        show_address(app, &original);
+        show_blocked(app, index, &url.host);
         return;
     }
     let destination = decision.url.to_string();
     session.set_top_level(&decision.url.host);
-    set_text(app.edit, &destination);
-    if !app.core.is_null() {
-        webview2::core_navigate(app.core, &destination);
-    } else {
-        app.initial = destination;
-    }
-}
-
-unsafe fn navigate_uri(app: &mut App, uri: &str) {
-    let Some(url) = Url::parse(uri) else {
+    app.tabs[index].url = destination.clone();
+    show_address(app, &destination);
+    let core = app.tabs[index].core;
+    if core.is_null() {
         return;
-    };
-    navigate_url(app, &url);
+    }
+    webview2::core_navigate(core, &destination);
 }
 
-unsafe fn show_blocked(app: &mut App, host: &str) {
+unsafe fn show_blocked(app: &mut App, index: usize, host: &str) {
     let host = escape_html(host);
     let html = format!(
-        "<!doctype html><meta charset=\"utf-8\"><title>Blocked — Alice</title>\
+        "<!doctype html><meta charset=\"utf-8\"><title>Blocked</title>\
          <body style=\"background:#17171a;color:#f2f2f4;font:16px 'Segoe UI',system-ui;display:grid;place-items:center;height:100vh;margin:0\">\
          <div style=\"max-width:520px;padding:32px\"><div style=\"color:#6f7cff;font-weight:600;letter-spacing:.08em;text-transform:uppercase;font-size:12px\">Alice policy</div>\
          <h1 style=\"font-weight:600;font-size:28px;margin:10px 0 8px\">This site is blocked.</h1>\
          <p style=\"color:#a9abb4;line-height:1.5\"><b style=\"color:#f2f2f4\">{host}</b> matches Alice's tracker, ad or telemetry filter set. Nothing was requested from it.</p>\
          <p style=\"color:#6d7079;font-size:13px\">Type another address above, or press Reload to try again.</p></div></body>"
     );
-    if !app.core.is_null() {
-        webview2::core_navigate_to_string(app.core, &html);
+    app.tabs[index].title = "Blocked".to_string();
+    if active_index(app) == Some(index) {
+        update_window_title(app);
+    }
+    let core = app.tabs[index].core;
+    if !core.is_null() {
+        webview2::core_navigate_to_string(core, &html);
     }
 }
 
@@ -594,6 +1080,21 @@ unsafe fn set_text(hwnd: HWND, text: &str) {
     let text = wide(text);
     unsafe {
         SetWindowTextW(hwnd, text.as_ptr());
+    }
+}
+
+unsafe fn update_window_title(app: &App) {
+    let title = active_index(app)
+        .map(|index| app.tabs[index].title.as_str())
+        .unwrap_or("Alice");
+    let full = if title.is_empty() || title == "Alice" {
+        "Alice".to_string()
+    } else {
+        format!("{title} — Alice")
+    };
+    let wide_title = wide(&full);
+    unsafe {
+        SetWindowTextW(app.hwnd, wide_title.as_ptr());
     }
 }
 
@@ -727,43 +1228,43 @@ unsafe extern "system" fn env_created(app_ptr: *mut c_void, hr: i32, env: *mut c
         let app = &mut *(app_ptr as *mut App);
         webview2::com_add_ref(env);
         app.env = env;
-        let handler = webview2::controller_handler(app_ptr, controller_created);
-        let hr = webview2::env_create_controller(env, app.hwnd, handler);
-        if hr < 0 {
-            fatal(&format!(
-                "Alice could not create its page controller (0x{:08X}).",
-                hr as u32
-            ));
-        }
+        let initial = app.initial.clone();
+        new_tab(app, initial, true);
     }
 }
 
 unsafe extern "system" fn controller_created(
     app_ptr: *mut c_void,
+    tag: usize,
     hr: i32,
     controller: *mut c_void,
 ) {
     if hr < 0 || controller.is_null() {
-        fatal(&format!(
-            "Alice could not attach its page controller (0x{:08X}).",
+        log(&format!(
+            "controller {tag} failed (0x{:08X})",
             hr as u32
         ));
         return;
     }
     unsafe {
         let app = &mut *(app_ptr as *mut App);
+        let Some(index) = tab_index(app, tag) else {
+            webview2::controller_close(controller);
+            webview2::com_release(controller);
+            return;
+        };
+
         webview2::com_add_ref(controller);
-        app.controller = controller;
-        app.core = webview2::controller_get_core(controller);
-        if app.core.is_null() {
-            fatal("Alice's controller returned no page view.");
+        app.tabs[index].controller = controller;
+        let core = webview2::controller_get_core(controller);
+        if core.is_null() {
+            log(&format!("tab {tag} returned no page view"));
             return;
         }
-        webview2::com_add_ref(app.core);
-        webview2::controller_put_visible(controller, true);
-        layout(app);
+        webview2::com_add_ref(core);
+        app.tabs[index].core = core;
 
-        let settings = webview2::core_get_settings(app.core);
+        let settings = webview2::core_get_settings(core);
         if !settings.is_null() {
             webview2::settings_harden(settings);
             webview2::com_release(settings);
@@ -776,22 +1277,40 @@ unsafe extern "system" fn controller_created(
             webview2::EVENT_TITLE_CHANGED,
             webview2::EVENT_NEW_WINDOW,
         ] {
-            webview2::add_event(app.core, kind, app_ptr, on_event);
+            webview2::add_event(core, kind, app_ptr, tag, on_event);
+        }
+        let accelerator =
+            webview2::event_handler(app_ptr, tag, webview2::EVENT_ACCELERATOR_KEY, on_event);
+        webview2::controller_add_accelerator(controller, accelerator);
+
+        let is_active = active_id(app) == Some(tag);
+        webview2::controller_put_visible(controller, is_active);
+        if is_active {
+            layout(app);
         }
 
-        log(&format!(
-            "engine ready · {}/{}",
-            env!("CARGO_PKG_VERSION"),
-            alice_core::CODENAME
-        ));
-        let initial = app.initial.clone();
-        webview2::core_navigate(app.core, &initial);
-        set_text(app.edit, &initial);
+        let url = app.tabs[index].url.clone();
+        if url.is_empty() {
+            let html = new_tab_html();
+            webview2::core_navigate_to_string(core, &html);
+            if is_active {
+                show_address(app, "");
+                update_window_title(app);
+            }
+        } else {
+            webview2::core_navigate(core, &url);
+            if is_active {
+                show_address(app, &url);
+                update_window_title(app);
+            }
+        }
+        log(&format!("tab {tag} ready · {url}"));
     }
 }
 
 unsafe extern "system" fn on_event(
     app_ptr: *mut c_void,
+    tag: usize,
     kind: u32,
     sender: *mut c_void,
     args: *mut c_void,
@@ -801,36 +1320,56 @@ unsafe extern "system" fn on_event(
     }
     unsafe {
         let app = &mut *(app_ptr as *mut App);
+        let Some(index) = tab_index(app, tag) else {
+            return;
+        };
+        let is_active = active_id(app) == Some(tag);
+
         match kind {
             webview2::EVENT_NAVIGATION_STARTING => {
                 let uri = webview2::nav_starting_uri(args);
                 if should_block(&uri) {
                     let host = host_of(&uri);
                     webview2::nav_starting_cancel(args, true);
-                    show_blocked(app, &host);
+                    show_blocked(app, index, &host);
                 }
             }
             webview2::EVENT_SOURCE_CHANGED => {
                 let source = webview2::core_source(sender);
                 if !source.is_empty() && source != "about:blank" {
-                    set_text(app.edit, &source);
+                    app.tabs[index].url = source.clone();
+                    if is_active {
+                        show_address(app, &source);
+                    }
+                    InvalidateRect(app.hwnd, ptr::null(), 1);
                 }
             }
             webview2::EVENT_TITLE_CHANGED => {
                 let title = webview2::core_title(sender);
-                let title = if title.is_empty() {
-                    "Alice".to_string()
+                app.tabs[index].title = if title.is_empty() {
+                    "New Tab".to_string()
                 } else {
-                    format!("{title} — Alice")
+                    title
                 };
-                let wide_title = wide(&title);
-                SetWindowTextW(app.hwnd, wide_title.as_ptr());
+                if is_active {
+                    update_window_title(app);
+                }
+                InvalidateRect(app.hwnd, ptr::null(), 1);
             }
             webview2::EVENT_NEW_WINDOW => {
                 let uri = webview2::new_window_uri(args);
                 webview2::new_window_handled(args, true);
                 if !uri.is_empty() {
-                    navigate_uri(app, &uri);
+                    new_tab(app, uri, true);
+                }
+            }
+            webview2::EVENT_ACCELERATOR_KEY => {
+                let kind = webview2::accelerator_key_kind(args);
+                if kind == 0 || kind == 2 {
+                    let key = webview2::accelerator_key(args) as i32;
+                    if handle_shortcut(app, key, true) {
+                        webview2::accelerator_handled(args, true);
+                    }
                 }
             }
             _ => {}
@@ -860,17 +1399,18 @@ unsafe fn shutdown() {
         return;
     }
     let app = app();
+    app.active = usize::MAX;
     unsafe {
-        if !app.controller.is_null() {
-            webview2::controller_close(app.controller);
-        }
-        if !app.core.is_null() {
-            webview2::com_release(app.core);
-            app.core = ptr::null_mut();
-        }
-        if !app.controller.is_null() {
-            webview2::com_release(app.controller);
-            app.controller = ptr::null_mut();
+        while let Some(tab) = app.tabs.pop() {
+            if !tab.controller.is_null() {
+                webview2::controller_close(tab.controller);
+            }
+            if !tab.core.is_null() {
+                webview2::com_release(tab.core);
+            }
+            if !tab.controller.is_null() {
+                webview2::com_release(tab.controller);
+            }
         }
         if !app.env.is_null() {
             webview2::com_release(app.env);
