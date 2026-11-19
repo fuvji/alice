@@ -1,7 +1,9 @@
 # WebView2Loader.dll and Alice icon
 
 `alice.ico` is the app/window/shortcut icon: a dark disc with the aurora ring
-and a white lowercase **a**, stored as a multi-size 32-bit DIB icon (16–256 px).
+and Alice's white arc-and-dot mark, stored as a multi-size 32-bit DIB icon
+(16, 32, 48 and 256 px). It is generated from the same mark as the website by
+`scripts/make-icon.ps1`.
 It is compiled into the app and written to `%LOCALAPPDATA%\Alice\alice.ico`
 at startup so the window class, title bar and taskbar can load it without a
 sidecar file next to the executable. `scripts/make-shortcut.ps1` points the

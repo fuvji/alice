@@ -71,7 +71,15 @@ the main message queue instead of running inside the WebView2 callback.
 A new tab loads a local, inline **New Tab** page with a search box through
 `NavigateToString`; no request is made to render the start surface. The address
 bar shows a placeholder until focused, then restores the active tab's URL or
-the placeholder on tab switches.
+the placeholder on tab switches. `alice:bookmarks`, `alice:history` and
+`alice:settings` typed into the address bar open the same internal pages as the
+menu and shortcuts.
+
+Find-in-page is a self-contained script injected with
+`ICoreWebView2::ExecuteScript`. It builds a closed-shadow-DOM rounded bar,
+highlights text without touching page styles, reports the match count, and
+steps matches with Enter/Shift+Enter. `Ctrl+F` and the ⋮ menu call the same
+path; Esc removes highlights and the bar.
 
 The window owns one `Session`, shared by every tab. Bookmarks (☆/Ctrl+D),
 history (`Ctrl+H`), the native ⋮ menu, protection toggles and zoom are app
@@ -117,6 +125,14 @@ replaced with a local Alice policy page. A controller-owned session setting
 changes immediately when a menu toggle flips; the next request sees the new
 policy.
 
+## Logging
+
+Normal launches do not create or append an app log; startup removes a previous
+`app.log`. Diagnostics are opt-in with `ALICE_TRACE=1`, which the automated
+traffic proof enables in an isolated data directory. The native executable is a
+GUI subsystem binary, and the normal shortcut starts it through `wscript`-hosted
+`Alice Browser.vbs`, so neither shows a console window.
+
 ## Zero footprint
 
 - No telemetry code path exists in the binary, not even a disabled one.
@@ -152,8 +168,8 @@ engine. That means:
   shaping and the storage partition are still not wired into WebView2.
 - Tabs are horizontal only. There is no vertical tab strip, split view, tab
   grouping or hibernation; inactive controllers remain live.
-- There is no password manager, sync, private mode, find-in-page or download
-  manager, and WebView2 cannot load arbitrary Chromium extensions.
+- There is no password manager, sync, private mode or download manager, and
+  WebView2 cannot load arbitrary Chromium extensions.
 - Zoom and the three protection toggles are available; there is no full
   settings surface for every WebView2 policy.
 - Alice does not perform TLS interception and never will.

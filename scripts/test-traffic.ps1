@@ -21,7 +21,9 @@ $data = Join-Path $env:TEMP ("alice-traffic-" + [guid]::NewGuid().ToString("N"))
 New-Item -ItemType Directory -Path $data | Out-Null
 
 $oldDataDir = $env:ALICE_DATA_DIR
+$oldTrace = $env:ALICE_TRACE
 $env:ALICE_DATA_DIR = $data
+$env:ALICE_TRACE = "1"
 $uri = "file:///" + ($fixture -replace '\\', '/')
 $app = $null
 $failed = $false
@@ -70,6 +72,11 @@ finally {
         Remove-Item Env:ALICE_DATA_DIR -ErrorAction SilentlyContinue
     } else {
         $env:ALICE_DATA_DIR = $oldDataDir
+    }
+    if ($null -eq $oldTrace) {
+        Remove-Item Env:ALICE_TRACE -ErrorAction SilentlyContinue
+    } else {
+        $env:ALICE_TRACE = $oldTrace
     }
     Remove-Item -Recurse -Force $data -ErrorAction SilentlyContinue
 }

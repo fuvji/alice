@@ -58,6 +58,8 @@ const MENU_TOGGLE_TRACKERS: usize = 110;
 const MENU_SETTINGS: usize = 111;
 const MENU_CLEAR_HISTORY: usize = 112;
 const MENU_ABOUT: usize = 113;
+const MENU_FIND: usize = 114;
+const EM_SETMARGINS: u32 = 0xD3;
 
 const fn rgb(r: u8, g: u8, b: u8) -> u32 {
     ((b as u32) << 16) | ((g as u32) << 8) | (r as u32)
@@ -159,6 +161,7 @@ pub fn run() {
     unsafe {
         SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
         let _ = CoInitializeEx(ptr::null_mut(), COINIT_APARTMENTTHREADED);
+        reset_log();
 
         let instance = GetModuleHandleW(ptr::null());
         let class_name = wide("AliceNativeWindow");
@@ -313,22 +316,240 @@ fn initial_url(target: &str) -> String {
     }
 }
 
+const ALICE_MARK: &str = r#"<svg viewBox="4 6 22 22" aria-hidden="true"><path d="M6 25c1.4-9.4 6.4-15 11.4-15 3.4 0 5.4 2.3 5.4 5.6 0 4.8-3.9 9-8.8 9" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round"/><circle cx="22.6" cy="9.2" r="1.8" fill="currentColor"/></svg>"#;
+
+const FIND_SCRIPT: &str = r#"
+(() => {
+  const existing = window.__aliceFind;
+  if (existing) { existing.open(); return; }
+  const host = document.createElement('div');
+  host.id = 'alice-find-root';
+  host.style.cssText = 'position:fixed;top:14px;right:18px;z-index:2147483647;display:block';
+  const shadow = host.attachShadow({ mode: 'closed' });
+  const css = `
+    :host{all:initial}
+    .bar{display:flex;align-items:center;gap:6px;padding:7px 9px 7px 12px;border-radius:999px;
+      background:rgba(20,21,27,.94);border:1px solid rgba(255,255,255,.14);color:#f4f4f7;
+      box-shadow:0 18px 46px -20px rgba(0,0,0,.82),inset 0 1px 0 rgba(255,255,255,.09);
+      font:13px 'Segoe UI',system-ui,sans-serif;backdrop-filter:blur(18px) saturate(150%);
+      -webkit-backdrop-filter:blur(18px) saturate(150%);max-width:calc(100vw - 36px)}
+    .mk{width:18px;height:18px;flex:none;color:#9aa4ff}
+    input{width:220px;min-width:90px;background:rgba(255,255,255,.07);border:1px solid transparent;
+      border-radius:999px;color:inherit;font:inherit;padding:7px 12px;outline:none}
+    input::placeholder{color:#858894}
+    input:focus{border-color:rgba(154,164,255,.65);background:rgba(255,255,255,.1)}
+    .count{min-width:42px;text-align:center;color:#a9abb4;font-variant-numeric:tabular-nums;font-size:11px}
+    button{border:0;width:27px;height:27px;border-radius:50%;background:transparent;color:#a9abb4;
+      cursor:pointer;font:16px 'Segoe UI Symbol',system-ui;display:grid;place-items:center;padding:0}
+    button:hover{background:rgba(255,255,255,.12);color:#fff}
+    button:focus-visible{outline:2px solid #9aa4ff;outline-offset:1px}
+    button[data-close]{font-size:18px}
+    ::selection{background:rgba(111,124,255,.45)}
+    @media (max-width:560px){input{width:120px}.bar{gap:4px;padding-left:9px}}
+    @media (prefers-reduced-motion:reduce){*{transition:none!important;animation:none!important}}
+  `;
+  try {
+    const sheet = new CSSStyleSheet();
+    sheet.replaceSync(css);
+    shadow.adoptedStyleSheets = [sheet];
+  } catch (_) {
+    const style = document.createElement('style');
+    style.textContent = css;
+    shadow.appendChild(style);
+  }
+  const bar = document.createElement('div');
+  bar.className = 'bar';
+  bar.setAttribute('role', 'search');
+  bar.setAttribute('aria-label', 'Find in page');
+  const svg = document.createElementNS('http://www.w3.org/2000/svg', 'svg');
+  svg.setAttribute('class', 'mk');
+  svg.setAttribute('viewBox', '4 6 22 22');
+  svg.setAttribute('aria-hidden', 'true');
+  const arc = document.createElementNS('http://www.w3.org/2000/svg', 'path');
+  arc.setAttribute('d', 'M6 25c1.4-9.4 6.4-15 11.4-15 3.4 0 5.4 2.3 5.4 5.6 0 4.8-3.9 9-8.8 9');
+  arc.setAttribute('fill', 'none');
+  arc.setAttribute('stroke', 'currentColor');
+  arc.setAttribute('stroke-width', '1.8');
+  arc.setAttribute('stroke-linecap', 'round');
+  const dot = document.createElementNS('http://www.w3.org/2000/svg', 'circle');
+  dot.setAttribute('cx', '22.6');
+  dot.setAttribute('cy', '9.2');
+  dot.setAttribute('r', '1.9');
+  dot.setAttribute('fill', 'currentColor');
+  svg.append(arc, dot);
+  const input = document.createElement('input');
+  input.id = 'alice-find-input';
+  input.type = 'text';
+  input.placeholder = 'Find in page';
+  input.spellcheck = false;
+  input.setAttribute('autocomplete', 'off');
+  input.setAttribute('aria-label', 'Find in page');
+  const count = document.createElement('span');
+  count.id = 'alice-find-count';
+  count.className = 'count';
+  count.setAttribute('aria-live', 'polite');
+  count.textContent = '0/0';
+  function makeButton(id, text, label) {
+    const button = document.createElement('button');
+    button.id = id;
+    button.type = 'button';
+    button.title = label;
+    button.setAttribute('aria-label', label);
+    button.textContent = text;
+    return button;
+  }
+  const previous = makeButton('alice-find-prev', '↑', 'Previous match');
+  const next = makeButton('alice-find-next', '↓', 'Next match');
+  const closeButton = makeButton('alice-find-close', '×', 'Close find');
+  closeButton.setAttribute('data-close', '');
+  bar.append(svg, input, count, previous, next, closeButton);
+  shadow.appendChild(bar);
+  const skip = 'script,style,noscript,textarea,select,option,[contenteditable="true"],[data-alice-find]';
+  let marks = [];
+  let active = -1;
+  let query = '';
+
+  function clearHighlights() {
+    for (const mark of marks) {
+      const parent = mark.parentNode;
+      if (!parent) continue;
+      parent.replaceChild(document.createTextNode(mark.textContent || ''), mark);
+      if (parent.normalize) parent.normalize();
+    }
+    marks = [];
+    active = -1;
+  }
+
+  function setActive(index) {
+    if (!marks.length) {
+      count.textContent = '0/0';
+      return;
+    }
+    active = (index + marks.length) % marks.length;
+    marks.forEach((mark, at) => {
+      const current = at === active;
+      mark.classList.toggle('current', current);
+      mark.style.background = current ? '#6f7cff' : 'rgba(111,124,255,.34)';
+      mark.style.color = current ? '#101116' : 'inherit';
+      mark.style.boxShadow = current ? '0 0 0 1px rgba(255,255,255,.18)' : 'none';
+    });
+    const mark = marks[active];
+    try { mark.scrollIntoView({ block: 'center', inline: 'nearest' }); } catch (_) {}
+    count.textContent = (active + 1) + '/' + marks.length;
+  }
+
+  function step(delta) {
+    if (marks.length) setActive(active + delta);
+  }
+
+  function search() {
+    clearHighlights();
+    query = input.value.trim();
+    if (!query) {
+      count.textContent = '0/0';
+      return;
+    }
+    const needle = query.toLocaleLowerCase();
+    const walker = document.createTreeWalker(document.body || document.documentElement, NodeFilter.SHOW_TEXT, {
+      acceptNode(node) {
+        if (!node.nodeValue || !node.nodeValue.trim()) return NodeFilter.FILTER_REJECT;
+        const parent = node.parentElement;
+        if (!parent || parent.closest(skip)) return NodeFilter.FILTER_REJECT;
+        return NodeFilter.FILTER_ACCEPT;
+      }
+    });
+    const nodes = [];
+    while (walker.nextNode()) nodes.push(walker.currentNode);
+    for (const node of nodes) {
+      const value = node.nodeValue;
+      const hay = value.toLocaleLowerCase();
+      const positions = [];
+      let at = 0;
+      while (at <= hay.length) {
+        const found = hay.indexOf(needle, at);
+        if (found < 0) break;
+        positions.push(found);
+        at = found + Math.max(needle.length, 1);
+      }
+      if (!positions.length) continue;
+      const fragment = document.createDocumentFragment();
+      let last = 0;
+      for (const position of positions) {
+        if (position > last) fragment.appendChild(document.createTextNode(value.slice(last, position)));
+        const mark = document.createElement('mark');
+        mark.className = 'alice-hit';
+        mark.style.cssText = 'background:rgba(111,124,255,.34);color:inherit;border-radius:4px;padding:0 2px;box-decoration-break:clone';
+        mark.textContent = value.slice(position, position + query.length);
+        fragment.appendChild(mark);
+        marks.push(mark);
+        last = position + query.length;
+      }
+      if (last < value.length) fragment.appendChild(document.createTextNode(value.slice(last)));
+      node.parentNode.replaceChild(fragment, node);
+    }
+    if (marks.length) setActive(0); else count.textContent = '0/0';
+  }
+
+  function open() {
+    if (!host.isConnected) document.documentElement.appendChild(host);
+    input.focus();
+    input.select();
+  }
+
+  function close() {
+    clearHighlights();
+    host.remove();
+    input.value = '';
+    count.textContent = '0/0';
+  }
+
+  input.addEventListener('input', search);
+  input.addEventListener('keydown', (event) => {
+    if (event.key === 'Escape') { event.preventDefault(); close(); }
+    else if (event.key === 'Enter') { event.preventDefault(); step(event.shiftKey ? -1 : 1); }
+  });
+  previous.addEventListener('click', () => step(-1));
+  next.addEventListener('click', () => step(1));
+  closeButton.addEventListener('click', close);
+  document.addEventListener('keydown', (event) => {
+    if ((event.ctrlKey || event.metaKey) && event.key.toLowerCase() === 'f') {
+      event.preventDefault();
+      open();
+    }
+  }, true);
+  window.__aliceFind = { open, close };
+  open();
+})();
+"#;
+
 fn new_tab_html() -> String {
     let origin = alice_core::site_origin();
+    let mark = ALICE_MARK;
     format!(
         "<!doctype html><meta charset=\"utf-8\"><title>New Tab</title>\
-         <style>html,body{{height:100%;margin:0}}body{{background:radial-gradient(1100px 620px at 50% -10%,#26304a 0,#17171a 58%);color:#f2f2f4;font-family:'Segoe UI',system-ui;display:grid;place-items:center}}\
-         main{{width:min(620px,86vw);text-align:center}}.mark{{font-size:30px;font-weight:300;letter-spacing:.22em;color:#a9abb4;margin-bottom:26px}}\
-         form{{display:flex;background:#2a2c31;border:1px solid #3a3d45;border-radius:14px;padding:7px 14px}}input{{flex:1;background:transparent;border:0;outline:0;color:#f2f2f4;font:16px 'Segoe UI',system-ui;padding:10px}}\
-         button{{background:#6f7cff;color:#101116;border:0;border-radius:10px;padding:0 18px;font:600 13px 'Segoe UI',system-ui;cursor:pointer}}\
-         .links{{margin-top:24px;display:flex;gap:18px;justify-content:center;font-size:13px}}a{{color:#a9abb4;text-decoration:none}}a:hover{{color:#f2f2f4}}\
-         </style><main><div class=\"mark\">alice</div>\
-         <form action=\"https://duckduckgo.com/\" method=\"get\"><input name=\"q\" autofocus placeholder=\"Search quietly\" aria-label=\"Search\"><button>Search</button></form>\
+         <style>html,body{{height:100%;margin:0}}body{{background:radial-gradient(900px 620px at 50% -12%,#2a3550 0,#17171a 58%);color:#f2f2f4;font-family:'Segoe UI Variable Display','Segoe UI',system-ui;display:grid;place-items:center;min-height:100vh}}\
+         main{{width:min(640px,86vw);text-align:center;padding:32px 0}}.brand{{display:flex;align-items:center;justify-content:center;gap:12px;margin-bottom:12px}}.logo{{display:grid;place-items:center;width:38px;height:38px;color:#9aa4ff;filter:drop-shadow(0 0 18px rgba(111,124,255,.45))}}.logo svg{{display:block;width:100%;height:100%}}\
+         .wordmark{{font-size:25px;font-weight:300;letter-spacing:.16em;color:#f2f2f4}}.tagline{{color:#a9abb4;font-size:14px;letter-spacing:.02em;margin:0 0 30px}}\
+         form{{display:flex;background:rgba(42,44,49,.82);border:1px solid rgba(255,255,255,.12);border-radius:999px;padding:6px 7px 6px 20px;box-shadow:0 18px 50px -24px rgba(0,0,0,.85),inset 0 1px 0 rgba(255,255,255,.06)}}input{{flex:1;min-width:0;background:transparent;border:0;outline:0;color:#f2f2f4;font:16px 'Segoe UI',system-ui;padding:10px 4px}}input::placeholder{{color:#7d808a}}\
+         button{{background:linear-gradient(150deg,#8b96ff,#5d6cff);color:#101116;border:0;border-radius:999px;padding:0 21px;font:600 13px 'Segoe UI',system-ui;cursor:pointer;box-shadow:0 8px 22px -12px rgba(111,124,255,.9)}}button:hover{{filter:brightness(1.08)}}\
+         .links{{margin-top:24px;display:flex;gap:10px;justify-content:center;flex-wrap:wrap;font-size:13px}}a{{color:#a9abb4;text-decoration:none;padding:8px 15px;border-radius:999px;border:1px solid rgba(255,255,255,.08);background:rgba(255,255,255,.025);transition:background .2s,color .2s}}a:hover{{color:#f2f2f4;background:rgba(255,255,255,.08)}}\
+         :focus-visible{{outline:2px solid #9aa4ff;outline-offset:3px}}@media (prefers-reduced-motion:reduce){{*{{transition:none!important;animation:none!important}}}}\
+         </style><main><div class=\"brand\"><span class=\"logo\">{mark}</span><span class=\"wordmark\">alice</span></div><p class=\"tagline\">Nothing between you and the page.</p>\
+         <form action=\"https://duckduckgo.com/\" method=\"get\"><input name=\"q\" autofocus placeholder=\"Search or enter an address\" aria-label=\"Search\"><button>Search</button></form>\
          <div class=\"links\"><a href=\"{origin}\">Alice</a><a href=\"https://github.com/fuvji/alice\">GitHub</a></div></main>"
     )
 }
 
+fn reset_log() {
+    if std::env::var_os("ALICE_TRACE").is_none() {
+        let _ = fs::remove_file(app_dir().join("app.log"));
+    }
+}
+
 fn log(line: &str) {
+    if std::env::var_os("ALICE_TRACE").is_none() {
+        return;
+    }
     let dir = app_dir();
     let _ = fs::create_dir_all(&dir);
     if let Ok(mut file) = fs::OpenOptions::new()
@@ -586,15 +807,20 @@ fn internal_title(page: &str) -> &'static str {
 }
 
 fn page_shell(title: &str, body: &str) -> String {
+    let mark = ALICE_MARK;
     format!(
         "<!doctype html><meta charset=\"utf-8\"><title>{title}</title>\
-         <style>html,body{{margin:0;background:#17171a;color:#f2f2f4;font-family:'Segoe UI',system-ui}}\
-         main{{max-width:760px;margin:0 auto;padding:64px 28px 80px}}h1{{font-size:30px;font-weight:300;letter-spacing:.02em;margin:0 0 8px}}\
-         .sub{{color:#a9abb4;font-size:14px;margin-bottom:32px}}a{{color:#9aa4ff;text-decoration:none}}a:hover{{text-decoration:underline}}\
-         ul{{list-style:none;padding:0;margin:0}}li{{border-bottom:1px solid #2a2c31;padding:14px 0}}li a{{font-size:15px}}li .u{{display:block;color:#6d7079;font-size:12px;margin-top:5px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}}\
-         .empty{{color:#a9abb4;padding:24px 0}}h2{{font-size:13px;text-transform:uppercase;letter-spacing:.08em;color:#a9abb4;margin:30px 0 8px}}\
-         .on{{color:#8ee6a8}} .off{{color:#ff9d9d}} code{{color:#c8ccff}}</style>\
-         <main><h1>{title}</h1><div class=\"sub\">alice · {}</div>{body}</main>",
+         <style>html,body{{margin:0;background:radial-gradient(900px 620px at 18% -18%,#252f48 0,#17171a 55%);color:#f2f2f4;font-family:'Segoe UI Variable Display','Segoe UI',system-ui;min-height:100%}}\
+         main{{max-width:820px;margin:0 auto;padding:48px 28px 84px}}.brand{{display:flex;align-items:center;gap:11px;margin-bottom:46px;color:#9aa4ff}}.brand>span{{display:inline-flex}}.brand svg{{width:28px;height:28px;filter:drop-shadow(0 0 14px rgba(111,124,255,.4))}}.brand .name{{font-size:18px;font-weight:300;letter-spacing:.16em;color:#f2f2f4}}.brand .crumb{{margin-left:auto;color:#686b75;font-size:12px;letter-spacing:.04em}}\
+         h1{{font-size:34px;font-weight:300;letter-spacing:-.015em;margin:0 0 8px}}h2{{font-size:11px;text-transform:uppercase;letter-spacing:.14em;color:#9aa4ff;margin:32px 0 10px}}\
+         .sub{{color:#a9abb4;font-size:13.5px;line-height:1.65;margin:0 0 28px}}.sub code{{color:#c8ccff;background:rgba(255,255,255,.06);padding:2px 7px;border-radius:8px}}\
+         a{{color:#aeb6ff;text-decoration:none}}a:hover{{color:#fff;text-decoration:underline;text-underline-offset:3px}}\
+         ul{{list-style:none;padding:0;margin:0;display:flex;flex-direction:column;gap:9px}}li{{background:rgba(255,255,255,.035);border:1px solid rgba(255,255,255,.075);border-radius:18px;padding:15px 18px;transition:background .2s,border-color .2s}}li:hover{{background:rgba(255,255,255,.065);border-color:rgba(154,164,255,.25)}}\
+         li a{{font-size:15px}}li .u{{display:block;color:#747781;font-size:12px;margin-top:5px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}}\
+         .empty{{color:#a9abb4;padding:22px;border-radius:18px;background:rgba(255,255,255,.03);border:1px solid rgba(255,255,255,.06)}}\
+         .on{{color:#8ee6a8}} .off{{color:#ff9d9d}} :focus-visible{{outline:2px solid #9aa4ff;outline-offset:3px}}@media (prefers-reduced-motion:reduce){{*{{transition:none!important;animation:none!important}}}}\
+         </style>\
+         <main><div class=\"brand\"><span>{mark}</span><span class=\"name\">alice</span><span class=\"crumb\">{title}</span></div><h1>{title}</h1><div class=\"sub\">{}</div>{body}</main>",
         escape_html(&format!("{} / {}", alice_core::CODENAME, alice_core::VERSION)),
     )
 }
@@ -695,6 +921,7 @@ unsafe fn show_app_menu(app: &mut App) {
         }
     };
     add(MENU_NEW_TAB, "New tab");
+    add(MENU_FIND, "Find in page");
     unsafe { AppendMenuW(menu, MF_SEPARATOR, 0, ptr::null()) };
     add(
         MENU_BOOKMARK,
@@ -789,7 +1016,23 @@ unsafe fn handle_menu_command(app: &mut App, command: usize) {
             log("history cleared");
         }
         MENU_ABOUT => show_about(app),
+        MENU_FIND => find_in_page(app),
         _ => {}
+    }
+}
+
+unsafe fn find_in_page(app: &App) {
+    let Some(index) = active_index(app) else {
+        return;
+    };
+    let controller = app.tabs[index].controller;
+    let core = app.tabs[index].core;
+    if controller.is_null() || core.is_null() {
+        return;
+    }
+    unsafe {
+        webview2::controller_move_focus(controller, 0);
+        webview2::core_execute_script(core, FIND_SCRIPT);
     }
 }
 
@@ -880,7 +1123,7 @@ unsafe fn build_chrome(app: &mut App) {
         0,
         edit_class.as_ptr(),
         empty.as_ptr(),
-        WS_CHILD | WS_VISIBLE | WS_TABSTOP | ES_AUTOHSCROLL | WS_BORDER,
+        WS_CHILD | WS_VISIBLE | WS_TABSTOP | ES_AUTOHSCROLL,
         0,
         0,
         10,
@@ -924,6 +1167,13 @@ unsafe fn layout(app: &mut App) {
     if !app.edit.is_null() {
         let width = (client.right - x - pad - right_controls).max(scaled(app, 120));
         MoveWindow(app.edit, x, top, width, field, 1);
+        let radius = (field / 2).max(2);
+        let region = CreateRoundRectRgn(0, 0, width + 1, field + 1, radius, radius);
+        if !region.is_null() {
+            SetWindowRgn(app.edit, region, 1);
+        }
+        let margins = 10isize | (10isize << 16);
+        SendMessageW(app.edit, EM_SETMARGINS, 1, margins);
         x += width + gap;
     }
     for id in [app.star, app.menu] {
@@ -946,6 +1196,24 @@ unsafe fn layout(app: &mut App) {
         }
     }
     InvalidateRect(app.hwnd, ptr::null(), 1);
+}
+
+unsafe fn fill_round(dc: HDC, rect: &RECT, brush: HBRUSH, radius: i32) {
+    let width = (rect.right - rect.left).max(1);
+    let height = (rect.bottom - rect.top).max(1);
+    let radius = radius.clamp(1, width.min(height) / 2);
+    let region = CreateRoundRectRgn(
+        rect.left,
+        rect.top,
+        rect.right + 1,
+        rect.bottom + 1,
+        radius * 2,
+        radius * 2,
+    );
+    if !region.is_null() {
+        FillRgn(dc, region, brush);
+        DeleteObject(region);
+    }
 }
 
 unsafe fn paint(hwnd: HWND) {
@@ -990,23 +1258,21 @@ unsafe fn paint(hwnd: HWND) {
 
     for hit in &hits {
         let is_active = active == Some(hit.id);
-        FillRect(
-            dc,
-            &hit.rect,
-            if is_active {
-                app.brush_button
-            } else {
-                app.brush_bar
-            },
-        );
         if is_active {
-            let underline = RECT {
-                left: hit.rect.left,
-                top: hit.rect.bottom - 2,
-                right: hit.rect.right,
-                bottom: hit.rect.bottom,
+            let tab_fill = RECT {
+                left: hit.rect.left + 2,
+                top: hit.rect.top + 4,
+                right: hit.rect.right - 2,
+                bottom: hit.rect.bottom - 2,
             };
-            FillRect(dc, &underline, app.brush_accent);
+            fill_round(dc, &tab_fill, app.brush_button, 9);
+            let underline = RECT {
+                left: hit.rect.left + 12,
+                top: hit.rect.bottom - 4,
+                right: hit.rect.right - 12,
+                bottom: hit.rect.bottom - 1,
+            };
+            fill_round(dc, &underline, app.brush_accent, 2);
         }
 
         let title = app
@@ -1171,7 +1437,7 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, w: WPARAM, l: LPARAM) ->
                         3 => reload_active(app),
                         4 => show_app_menu(app),
                         5 => toggle_bookmark(app),
-                        101..=113 => handle_menu_command(app, id),
+                        101..=114 => handle_menu_command(app, id),
                         _ => {}
                     }
                 }
@@ -1464,6 +1730,10 @@ unsafe fn handle_shortcut(app: &mut App, key: i32, page_focus: bool) -> bool {
         focus_address(app);
         return true;
     }
+    if ctrl && key == 0x46 {
+        find_in_page(app);
+        return true;
+    }
     if ctrl && key == 0x44 {
         toggle_bookmark(app);
         return true;
@@ -1574,7 +1844,7 @@ unsafe fn draw_item(item: *const DRAWITEMSTRUCT) {
         TEXT
     };
     unsafe {
-        FillRect(item.hdc, &item.rc_item, brush);
+        fill_round(item.hdc, &item.rc_item, brush, 12);
         SetBkMode(item.hdc, 1);
         SetTextColor(item.hdc, color);
         let old = SelectObject(item.hdc, app.font_glyph as *mut c_void);
@@ -1629,6 +1899,14 @@ unsafe fn navigate_from_edit(app: &mut App) {
     if input == ADDRESS_HINT {
         return;
     }
+    let typed = input.trim();
+    if matches!(
+        typed,
+        "alice:bookmarks" | "alice:history" | "alice:settings"
+    ) {
+        open_internal(app, typed);
+        return;
+    }
     let Some(resolution) = resolve(&input) else {
         return;
     };
@@ -1667,14 +1945,10 @@ unsafe fn navigate_url(app: &mut App, url: &Url) {
 
 unsafe fn show_blocked(app: &mut App, index: usize, host: &str) {
     let host = escape_html(host);
-    let html = format!(
-        "<!doctype html><meta charset=\"utf-8\"><title>Blocked</title>\
-         <body style=\"background:#17171a;color:#f2f2f4;font:16px 'Segoe UI',system-ui;display:grid;place-items:center;height:100vh;margin:0\">\
-         <div style=\"max-width:520px;padding:32px\"><div style=\"color:#6f7cff;font-weight:600;letter-spacing:.08em;text-transform:uppercase;font-size:12px\">Alice policy</div>\
-         <h1 style=\"font-weight:600;font-size:28px;margin:10px 0 8px\">This site is blocked.</h1>\
-         <p style=\"color:#a9abb4;line-height:1.5\"><b style=\"color:#f2f2f4\">{host}</b> matches Alice's tracker, ad or telemetry filter set. Nothing was requested from it.</p>\
-         <p style=\"color:#6d7079;font-size:13px\">Type another address above, or press Reload to try again.</p></div></body>"
+    let body = format!(
+        "<h2>Alice policy</h2><div class=\"empty\"><b style=\"color:#f2f2f4\">{host}</b> matches Alice's tracker, ad or telemetry filter set. Nothing was requested from it.<br><br>Type another address above, or press Reload to try again.</div>"
     );
+    let html = page_shell("Blocked", &body);
     app.tabs[index].title = "Blocked".to_string();
     if active_index(app) == Some(index) {
         update_window_title(app);

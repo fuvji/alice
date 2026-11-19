@@ -16,6 +16,7 @@ pub type HBRUSH = *mut c_void;
 pub type HFONT = *mut c_void;
 pub type HDC = *mut c_void;
 pub type HMENU = *mut c_void;
+pub type HRGN = *mut c_void;
 pub type WPARAM = usize;
 pub type LPARAM = isize;
 pub type LRESULT = isize;
@@ -237,6 +238,7 @@ unsafe extern "system" {
     pub fn GetCursorPos(point: *mut POINT) -> i32;
     pub fn GetWindowRect(hwnd: HWND, rect: *mut RECT) -> i32;
     pub fn SetForegroundWindow(hwnd: HWND) -> i32;
+    pub fn SetWindowRgn(hwnd: HWND, region: HRGN, redraw: i32) -> i32;
     pub fn CreatePopupMenu() -> HMENU;
     pub fn DestroyMenu(menu: HMENU) -> i32;
     pub fn AppendMenuW(menu: HMENU, flags: u32, id: usize, text: *const u16) -> i32;
@@ -255,6 +257,15 @@ unsafe extern "system" {
 #[link(name = "gdi32")]
 unsafe extern "system" {
     pub fn CreateSolidBrush(color: u32) -> HBRUSH;
+    pub fn CreateRoundRectRgn(
+        left: i32,
+        top: i32,
+        right: i32,
+        bottom: i32,
+        width: i32,
+        height: i32,
+    ) -> HRGN;
+    pub fn FillRgn(dc: HDC, region: HRGN, brush: HBRUSH) -> i32;
     pub fn CreateFontW(
         height: i32,
         width: i32,

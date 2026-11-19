@@ -130,7 +130,7 @@ pub struct ControllerVtbl {
     pub _unused_3: *const c_void,
     pub _unused_4: *const c_void,
     pub _unused_5: *const c_void,
-    pub _unused_6: *const c_void,
+    pub move_focus: unsafe extern "system" fn(*mut c_void, i32) -> Hr,
     pub _unused_7: *const c_void,
     pub _unused_8: *const c_void,
     pub _unused_9: *const c_void,
@@ -211,7 +211,7 @@ pub struct CoreVtbl {
     pub _remove_process_failed: *const c_void,
     pub _add_script_to_execute: *const c_void,
     pub _remove_script_to_execute: *const c_void,
-    pub _execute_script: *const c_void,
+    pub execute_script: unsafe extern "system" fn(*mut c_void, *const u16, *mut c_void) -> Hr,
     pub _capture_preview: *const c_void,
     pub reload: unsafe extern "system" fn(*mut c_void) -> Hr,
     pub _post_web_message_as_json: *const c_void,
@@ -521,6 +521,10 @@ pub unsafe fn controller_put_zoom(controller: *mut c_void, zoom: f64) -> Hr {
     unsafe { (vtbl::<ControllerVtbl>(controller).put_zoom_factor)(controller, zoom) }
 }
 
+pub unsafe fn controller_move_focus(controller: *mut c_void, reason: i32) -> Hr {
+    unsafe { (vtbl::<ControllerVtbl>(controller).move_focus)(controller, reason) }
+}
+
 pub unsafe fn controller_add_accelerator(controller: *mut c_void, handler: *mut EventHandler) {
     let mut token: Token = 0;
     unsafe {
@@ -589,6 +593,11 @@ pub unsafe fn core_navigate(core: *mut c_void, url: &str) -> Hr {
 pub unsafe fn core_navigate_to_string(core: *mut c_void, html: &str) -> Hr {
     let html = crate::win32::wide(html);
     unsafe { (vtbl::<CoreVtbl>(core).navigate_to_string)(core, html.as_ptr()) }
+}
+
+pub unsafe fn core_execute_script(core: *mut c_void, script: &str) -> Hr {
+    let script = crate::win32::wide(script);
+    unsafe { (vtbl::<CoreVtbl>(core).execute_script)(core, script.as_ptr(), std::ptr::null_mut()) }
 }
 
 pub unsafe fn core_reload(core: *mut c_void) {

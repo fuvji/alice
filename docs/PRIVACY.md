@@ -63,10 +63,12 @@ Tor Browser-style uniformity across all users; Alice does not claim it.
 - Cookies and site storage: owned by the persistent WebView2 profile at
   `%LOCALAPPDATA%\Alice\WebView2`; delete that folder to reset it. They are not
   cleared on exit in this build.
-- Native app log: a local operational log at `%LOCALAPPDATA%\Alice\app.log`
-  records runtime selection, tab open/close/reload events, URLs loaded in tabs,
-  blocked subresources and rewritten links. It is never uploaded and can be
-  deleted at any time.
+- Native app log: **disabled by default**. Normal launches write no log and
+  erase any previous `%LOCALAPPDATA%\Alice\app.log`. Setting `ALICE_TRACE=1`
+  opts into a local diagnostic trace (used by `scripts/test-traffic.ps1`) that
+  records runtime selection, tab events, URLs, blocked subresources and
+  rewritten links. The trace is never uploaded and is removed by the next
+  normal launch.
 - Bookmarks and history: plain local files (`bookmarks.tsv`, `history.tsv`) in
   `%LOCALAPPDATA%\Alice`, written only by the native app. History can be cleared
   from the ⋮ menu; both files can be deleted at any time. There is no sync and

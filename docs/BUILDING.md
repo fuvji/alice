@@ -23,7 +23,9 @@
 ```
 
 The native app is `target/release/alice-app.exe`; the audit/self-check CLI is
-`target/release/alice.exe`. **Alice Browser.cmd** launches the app.
+`target/release/alice.exe`. **Alice Browser.lnk** (through the console-free
+`Alice Browser.vbs`) launches the app. **Alice Browser.cmd** is a developer
+fallback that builds in a console window.
 
 Or directly:
 

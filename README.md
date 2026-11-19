@@ -35,16 +35,19 @@ toolbar and address bar. Tabs open with **+** or `Ctrl+T`, close with the tab's
 **×**, `Ctrl+W` or a middle-click, and switch by click, `Ctrl+Tab` or
 `Ctrl+Shift+Tab`. Each tab owns a separate WebView2 controller and page view;
 inactive views are hidden. The app opens on a local New Tab search page, and
-page-focused `Ctrl+L`, `Ctrl+R`, `Ctrl+T`, `Ctrl+W` and tab cycling reach the app
-through WebView2's accelerator event. It does not hand a URL to another
-browser and does not reuse another vendor's chrome.
+page-focused `Ctrl+L`, `Ctrl+R`, `Ctrl+T`, `Ctrl+W`, `Ctrl+F` and tab cycling
+reach the app through WebView2's accelerator event. `Ctrl+F` (or ⋮ → Find in
+page) opens a rounded find bar with match count, Enter/Shift+Enter stepping and
+Esc to close. It does not hand a URL to another browser and does not reuse
+another vendor's chrome.
 
 All WebView2 traffic shares one `Session`. An installed `WebResourceRequested`
 filter sends every subresource through the engine before WebView2 fetches it;
 top-level `NavigationStarting` events run through the same funnel. The app has
 persistent **bookmarks** (☆ toolbar button or `Ctrl+D`) and **history**
-(`Ctrl+H`), a native **⋮ menu** with protection toggles and zoom, a Settings
-page, and a generated Alice icon in the window, shortcut and taskbar. Because this GNU toolchain
+(`Ctrl+H`), a native **⋮ menu** with protection toggles, zoom and find-in-page,
+a Settings page, and the site's arc-and-dot Alice mark as the window, shortcut
+and taskbar icon. Because this GNU toolchain
 cannot link `windows-rs` (its `raw-dylib` path needs an assembler that rustup
 does not ship), the WebView2 interfaces are declared directly in
 [`crates/alice-app/src/webview2.rs`](crates/alice-app/src/webview2.rs), with
@@ -72,12 +75,15 @@ cd alice
 Run the app with the shortcut in this folder. With no destination it opens the
 local **New Tab** page; the optional argument opens a URL or search directly.
 
-- **Alice Browser.cmd** — double-click it, or pass a destination:
-  `"Alice Browser.cmd" https://example.com`.
-- **Alice Browser.lnk** — the same launcher as a Windows shortcut, created by
-  `scripts/make-shortcut.ps1`.
-- **`target\release\alice-app.exe`** — the window itself; use this if you want
-  to pin it to the taskbar.
+- **Alice Browser.lnk** — the normal Windows shortcut; it runs the console-free
+  `Alice Browser.vbs` launcher and uses the Alice logo as its icon.
+- **Alice Browser.vbs** — the same launcher; double-clicking it starts the GUI
+  without a terminal window, or pass a destination:
+  `wscript "Alice Browser.vbs" https://example.com`.
+- **`target\release\alice-app.exe`** — the GUI itself; use this to pin Alice to
+  the taskbar.
+- **Alice Browser.cmd** — a developer fallback that builds in a console window;
+  the shortcut does not use it.
 
 The launcher builds `alice-app.exe` if it is missing, then starts the native window.
 The window keeps a normal local WebView2 profile at
@@ -128,8 +134,8 @@ black-boxed, after warm-up.
 
 Each row runs 200,000–2,000,000 iterations after a 10% warm-up; three runs at
 high process priority, median published (`scripts/bench.ps1`). The engine-only
-release binary is 430 KB (440,832 B); the native app is 983,040 B (960 KiB)
-because it embeds the WebView2 loader and the multi-size Alice icon. Publish the
+release binary is 430 KB (440,832 B); the native app is 909,824 B (889 KiB)
+because it embeds the WebView2 loader and the multi-size Alice logo icon. Publish the
 host with any number you quote.
 
 ## The request funnel
@@ -218,7 +224,7 @@ scripts/                 build and filter-update wrappers
 cargo test -p alice-core
 ```
 
-65 tests: URL edge cases, omnibox resolution, tracker stripping, header policy,
+65 automated tests: URL edge cases, omnibox resolution, tracker stripping, header policy,
 partition keys, filter exceptions, gate/category agreement under duplicate
 rules, LRU eviction, cache wipe, arena slot recycling, shared URL components,
 one owned target buffer for path and query, in-place query filtering, a fresh
@@ -232,10 +238,11 @@ shipped filter set, so a broken list or regressed funnel fails before a window
 opens.
 
 `scripts/test-traffic.ps1` starts the release app against a local page and
-asserts four runtime facts in its log: an ad subresource, a tracker subresource
-and a telemetry subresource are refused, and a clicked `http://` link carrying
-`utm_source` and `fbclid` is rewritten to its clean `https://` form. It runs in
-an isolated `ALICE_DATA_DIR`, so it does not touch the real profile.
+asserts four runtime facts in its opt-in trace log: an ad subresource, a tracker
+subresource and a telemetry subresource are refused, and a clicked `http://`
+link carrying `utm_source` and `fbclid` is rewritten to its clean `https://`
+form. It runs in an isolated `ALICE_DATA_DIR` and enables `ALICE_TRACE=1`, so it
+does not create a log during normal use or touch the real profile.
 
 ## Roadmap and Helium comparison
 
@@ -250,8 +257,8 @@ is not at parity. What is still missing:
 - Chromium extensions. WebView2 cannot install arbitrary Chrome extensions;
   this needs a different engine.
 - Vertical tabs, split view, tab groups and tab hibernation.
-- Downloads UI, find-in-page, private windows, session restore and a full
-  settings surface beyond the protection toggles.
+- Downloads UI, private windows, session restore and a full settings surface
+  beyond the protection toggles.
 - Customizable shortcuts, web apps and bangs.
 - Signed installers, auto-update and default-browser registration.
 - Cosmetic filter updates that do not restart the shell.
@@ -268,8 +275,8 @@ is not at parity. What is still missing:
 - The engine's ad/tracker/telemetry decision is applied to every WebView2
   document and subresource in the app. Header shaping and the engine's storage
   partition are still not wired into WebView2 in this build.
-- There is no password manager, sync, private-window mode, find-in-page or
-  download manager, and no Chromium extension support.
+- There is no password manager, sync, private-window mode or download manager,
+  and no Chromium extension support.
 - Alice does not perform TLS interception and never will.
 - Alice removes profiling surfaces; it does not route traffic through an
   anonymity network and does not claim to defeat a global adversary.
