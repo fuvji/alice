@@ -1,13 +1,16 @@
 # WebView2Loader.dll and Alice icon
 
-`alice.ico` is the app/window/shortcut icon: a dark disc with the aurora ring
-and Alice's white arc-and-dot mark, stored as a multi-size 32-bit DIB icon
-(16, 32, 48 and 256 px). It is generated from the same mark as the website by
+`alice.ico` is the app/window/shortcut icon: Alice's arc-and-dot mark with a
+fully transparent background and no plate, disc or ring, stored as a multi-size
+32-bit DIB icon (16, 20, 24, 32, 40, 48, 64, 128 and 256 px). The mark runs
+from white to iris with a soft dark under-stroke so it reads on both light and
+dark taskbars. It is generated from the same mark as the website by
 `scripts/make-icon.ps1`.
 It is compiled into the app and written to `%LOCALAPPDATA%\Alice\alice.ico`
 at startup so the window class, title bar and taskbar can load it without a
-sidecar file next to the executable. `scripts/make-shortcut.ps1` points the
-Windows shortcut at the same file.
+sidecar file next to the executable. `scripts/make-shortcut.ps1` and
+`scripts/install.ps1` point their shortcuts at the same file. The installed
+per-user copy lives at `%LOCALAPPDATA%\Alice\App\alice.ico`.
 
 This loader is compiled into `Alice.exe` and written to
 `%LOCALAPPDATA%\Alice\WebView2Loader-1.0.4314.35.dll` at startup.

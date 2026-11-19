@@ -19,25 +19,28 @@ use crate::win32::*;
 const LOADER: &[u8] = include_bytes!("../../../runtime/WebView2Loader.dll");
 const ICON: &[u8] = include_bytes!("../../../runtime/alice.ico");
 
-const TABS: i32 = 36;
-const TOOLBAR: i32 = 48;
-const BUTTON: i32 = 34;
-const GAP: i32 = 8;
-const PAD: i32 = 10;
-const FIELD: i32 = 30;
+const TABS: i32 = 34;
+const TOOLBAR: i32 = 44;
+const BOOKS: i32 = 32;
+const BUTTON: i32 = 32;
+const GAP: i32 = 6;
+const PAD: i32 = 8;
+const FIELD: i32 = 28;
 const ADDRESS_HINT: &str = "Search or enter address";
-const NEW_TAB: i32 = 32;
+const NEW_TAB: i32 = 30;
 const TAB_MIN: i32 = 64;
-const TAB_MAX: i32 = 220;
+const TAB_MAX: i32 = 210;
 
-const BG: u32 = rgb(0x17, 0x17, 0x1a);
-const BAR: u32 = rgb(0x1f, 0x20, 0x24);
-const BUTTON_BG: u32 = rgb(0x2a, 0x2c, 0x31);
-const BUTTON_HOT: u32 = rgb(0x3a, 0x3d, 0x45);
-const FIELD_BG: u32 = rgb(0x2a, 0x2c, 0x31);
-const TEXT: u32 = rgb(0xf2, 0xf2, 0xf4);
-const TEXT_DIM: u32 = rgb(0xa9, 0xab, 0xb4);
-const ACCENT: u32 = rgb(0x6f, 0x7c, 0xff);
+const BG: u32 = rgb(0x12, 0x13, 0x17);
+const BAR: u32 = rgb(0x17, 0x18, 0x1d);
+const BOOKS_BG: u32 = rgb(0x14, 0x15, 0x1a);
+const BUTTON_BG: u32 = rgb(0x23, 0x25, 0x2b);
+const BUTTON_HOT: u32 = rgb(0x30, 0x33, 0x3c);
+const FIELD_BG: u32 = rgb(0x20, 0x22, 0x28);
+const TEXT: u32 = rgb(0xf4, 0xf5, 0xf8);
+const TEXT_DIM: u32 = rgb(0x9b, 0x9e, 0xab);
+const ACCENT: u32 = rgb(0x7c, 0x8c, 0xff);
+const LINE: u32 = rgb(0x25, 0x27, 0x2e);
 
 const WM_APP_NEW_TAB: u32 = 0x8001;
 const WM_APP_CLOSE_TAB: u32 = 0x8002;
@@ -59,7 +62,21 @@ const MENU_SETTINGS: usize = 111;
 const MENU_CLEAR_HISTORY: usize = 112;
 const MENU_ABOUT: usize = 113;
 const MENU_FIND: usize = 114;
+const MENU_TOGGLE_BOOKS: usize = 115;
+const MENU_UPDATE: usize = 116;
 const EM_SETMARGINS: u32 = 0xD3;
+
+#[derive(Clone, Copy)]
+enum Icon {
+    Back,
+    Forward,
+    Reload,
+    Star,
+    StarFilled,
+    More,
+    Close,
+    Plus,
+}
 
 const fn rgb(r: u8, g: u8, b: u8) -> u32 {
     ((b as u32) << 16) | ((g as u32) << 8) | (r as u32)
@@ -90,19 +107,17 @@ struct HistoryEntry {
 struct App {
     hwnd: HWND,
     edit: HWND,
-    back: HWND,
-    forward: HWND,
-    reload: HWND,
-    star: HWND,
-    menu: HWND,
+    hover: Option<Tool>,
+    pressed: Option<Tool>,
     font_ui: HFONT,
-    font_glyph: HFONT,
     brush_bg: HBRUSH,
     brush_bar: HBRUSH,
     brush_button: HBRUSH,
     brush_hot: HBRUSH,
     brush_field: HBRUSH,
     brush_accent: HBRUSH,
+    brush_line: HBRUSH,
+    brush_books: HBRUSH,
     tabs: Vec<Tab>,
     active: usize,
     next_tab: usize,
@@ -113,12 +128,66 @@ struct App {
     history: Vec<HistoryEntry>,
     dpi: u32,
     initial: String,
+    show_books: bool,
+    find_check: bool,
+    find_ready: bool,
 }
 
 struct TabHit {
     id: usize,
     rect: RECT,
     close: RECT,
+}
+
+struct BookHit {
+    rect: RECT,
+    url: String,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Tool {
+    Back,
+    Forward,
+    Reload,
+    Star,
+    Menu,
+}
+
+struct Toolbar {
+    back: RECT,
+    forward: RECT,
+    reload: RECT,
+    edit: RECT,
+    star: RECT,
+    menu: RECT,
+}
+
+impl Toolbar {
+    fn rect(&self, tool: Tool) -> RECT {
+        match tool {
+            Tool::Back => self.back,
+            Tool::Forward => self.forward,
+            Tool::Reload => self.reload,
+            Tool::Star => self.star,
+            Tool::Menu => self.menu,
+        }
+    }
+
+    fn tool_at(&self, x: i32, y: i32) -> Option<Tool> {
+        for tool in [
+            Tool::Back,
+            Tool::Forward,
+            Tool::Reload,
+            Tool::Star,
+            Tool::Menu,
+        ] {
+            let rect = self.rect(tool);
+            if x >= rect.left && x < rect.right && y >= rect.top && y < rect.bottom {
+                return Some(tool);
+            }
+        }
+        None
+    }
 }
 
 static mut APP: *mut App = ptr::null_mut();
@@ -155,13 +224,43 @@ fn active_core(app: &App) -> *mut c_void {
 }
 
 pub fn run() {
-    let target = std::env::args().nth(1).unwrap_or_default();
+    let args: Vec<String> = std::env::args().skip(1).collect();
+    let mut find_check = false;
+    let mut target = String::new();
+    for arg in &args {
+        if arg == "--find-check" {
+            find_check = true;
+        } else if !arg.starts_with('-') && target.is_empty() {
+            target = arg.clone();
+        }
+    }
+    if find_check && !target.contains("://") && !target.is_empty() {
+        target = file_url(&target);
+    }
     let initial = initial_url(&target);
 
     unsafe {
         SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
         let _ = CoInitializeEx(ptr::null_mut(), COINIT_APARTMENTTHREADED);
         reset_log();
+        set_app_id();
+
+        // One Alice per desktop. A second launch restores the window it finds
+        // instead of paying for another WebView2 environment. The isolated
+        // find-check run skips the guard so it can never steal a real window.
+        if !find_check {
+            let mutex_name = wide("Local\\AliceBrowser.SingleInstance");
+            let mutex = CreateMutexW(ptr::null_mut(), 0, mutex_name.as_ptr());
+            if !mutex.is_null() && GetLastError() == ERROR_ALREADY_EXISTS {
+                let class = wide("AliceNativeWindow");
+                let existing = FindWindowW(class.as_ptr(), ptr::null());
+                if !existing.is_null() {
+                    ShowWindow(existing, SW_RESTORE);
+                    SetForegroundWindow(existing);
+                }
+                return;
+            }
+        }
 
         let instance = GetModuleHandleW(ptr::null());
         let class_name = wide("AliceNativeWindow");
@@ -220,19 +319,16 @@ pub fn run() {
         }
 
         let face_ui = wide("Segoe UI");
-        let face_glyph = wide("Segoe UI Symbol");
         let settings = load_settings();
         let session = Session::new(settings);
         let bookmarks = load_bookmarks();
         let history = load_history();
+        let show_books = load_books_bar();
         let mut app = Box::new(App {
             hwnd,
             edit: ptr::null_mut(),
-            back: ptr::null_mut(),
-            forward: ptr::null_mut(),
-            reload: ptr::null_mut(),
-            star: ptr::null_mut(),
-            menu: ptr::null_mut(),
+            hover: None,
+            pressed: None,
             font_ui: CreateFontW(
                 -(15 * dpi as i32 / 96),
                 0,
@@ -249,28 +345,14 @@ pub fn run() {
                 DEFAULT_PITCH | FF_DONTCARE,
                 face_ui.as_ptr(),
             ),
-            font_glyph: CreateFontW(
-                -(18 * dpi as i32 / 96),
-                0,
-                0,
-                0,
-                FW_NORMAL,
-                0,
-                0,
-                0,
-                DEFAULT_CHARSET,
-                0,
-                0,
-                CLEARTYPE_QUALITY,
-                DEFAULT_PITCH | FF_DONTCARE,
-                face_glyph.as_ptr(),
-            ),
             brush_bg,
             brush_bar: CreateSolidBrush(BAR),
             brush_button: CreateSolidBrush(BUTTON_BG),
             brush_hot: CreateSolidBrush(BUTTON_HOT),
             brush_field: CreateSolidBrush(FIELD_BG),
             brush_accent: CreateSolidBrush(ACCENT),
+            brush_line: CreateSolidBrush(LINE),
+            brush_books: CreateSolidBrush(BOOKS_BG),
             tabs: Vec::new(),
             active: usize::MAX,
             next_tab: 1,
@@ -281,6 +363,9 @@ pub fn run() {
             history,
             dpi,
             initial,
+            show_books,
+            find_check,
+            find_ready: false,
         });
 
         APP = &mut *app;
@@ -289,6 +374,11 @@ pub fn run() {
 
         ShowWindow(hwnd, SW_SHOW);
         UpdateWindow(hwnd);
+        if app.settings.ephemeral {
+            // The previous launch's cookies, cache and storage are erased before
+            // a new engine starts, so the next session begins from zero.
+            purge_profile();
+        }
         start_engine(&mut app);
 
         let mut msg: MSG = std::mem::zeroed();
@@ -313,6 +403,32 @@ fn initial_url(target: &str) -> String {
         Some(Resolution::Navigate(url)) => url.to_string(),
         Some(Resolution::Search { url, .. }) => url.to_string(),
         None => String::new(),
+    }
+}
+
+/// A Windows path as a file URL, used by the isolated runtime checks.
+fn file_url(path: &str) -> String {
+    let path = path.trim().trim_matches('"');
+    if path.starts_with("file:///") {
+        return path.to_string();
+    }
+    format!("file:///{}", path.replace('\\', "/"))
+}
+
+fn set_app_id() {
+    unsafe {
+        let id = wide("Alice.Browser");
+        let _ = SetCurrentProcessExplicitAppUserModelID(id.as_ptr());
+    }
+}
+
+/// Delete the previous session's WebView2 profile. Called before the engine
+/// starts so cookies, cache, storage and GPU shader caches never survive a
+/// restart; settings, bookmarks and history live outside this folder.
+fn purge_profile() {
+    let dir = app_dir().join("WebView2");
+    if dir.exists() {
+        let _ = fs::remove_dir_all(dir);
     }
 }
 
@@ -512,13 +628,86 @@ const FIND_SCRIPT: &str = r#"
   next.addEventListener('click', () => step(1));
   closeButton.addEventListener('click', close);
   document.addEventListener('keydown', (event) => {
+    if (event.key === 'Escape' && host.isConnected) {
+      event.preventDefault();
+      close();
+      return;
+    }
     if ((event.ctrlKey || event.metaKey) && event.key.toLowerCase() === 'f') {
       event.preventDefault();
       open();
     }
   }, true);
-  window.__aliceFind = { open, close };
+  // The find bar is one closed shadow root, so the runtime check drives the
+  // same functions the buttons and key handlers use rather than poking at DOM.
+  window.__aliceFind = {
+    open,
+    close,
+    type(value) {
+      input.value = value;
+      input.dispatchEvent(new Event('input', { bubbles: true }));
+    },
+    next() { step(1); },
+    previous() { step(-1); },
+    state() {
+      return {
+        open: host.isConnected,
+        count: marks.length,
+        active,
+        query: input.value,
+        highlights: document.querySelectorAll('mark.alice-hit').length
+      };
+    }
+  };
   open();
+})();
+"#;
+
+/// Drives the find bar through its real listeners and reports the observed
+/// state through the document title, which the native title handler reads.
+/// `--find-check` writes that JSON to the profile directory and exits.
+const FIND_CHECK_SCRIPT: &str = r#"
+(() => {
+  const result = { error: null };
+  let tries = 0;
+  function report() {
+    document.title = 'ALICE_FIND_RESULT ' + JSON.stringify(result);
+  }
+  function run() {
+    const find = window.__aliceFind;
+    if (!find) {
+      if (tries++ < 120) return setTimeout(run, 25);
+      result.error = 'find bar did not initialise';
+      return report();
+    }
+    try {
+      result.injectedOpen = find.state().open;
+      find.close();
+      document.dispatchEvent(new KeyboardEvent('keydown', { key: 'f', ctrlKey: true, bubbles: true, cancelable: true }));
+      result.shortcutOpen = find.state().open;
+      find.type('quiet');
+      const typed = find.state();
+      result.count = typed.count;
+      result.activeStart = typed.active;
+      find.next();
+      find.next();
+      result.activeNext = find.state().active;
+      find.previous();
+      result.activePrev = find.state().active;
+      const beforeClose = find.state();
+      result.query = beforeClose.query;
+      result.highlightsBefore = beforeClose.highlights;
+      document.dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape', bubbles: true, cancelable: true }));
+      const after = find.state();
+      result.escClosed = !after.open;
+      result.highlightsAfter = after.highlights;
+      result.countAfter = after.count;
+    } catch (error) {
+      result.error = String(error);
+    }
+    report();
+  }
+  run();
 })();
 "#;
 
@@ -596,22 +785,37 @@ fn load_settings() -> Settings {
             "strip_trackers" => settings.strip_trackers = on,
             "https_upgrade" => settings.https_upgrade = on,
             "strict_referrer" => settings.strict_referrer = on,
+            "ephemeral" => settings.ephemeral = on,
             _ => {}
         }
     }
     settings
 }
 
-fn save_settings(settings: Settings) {
+fn load_books_bar() -> bool {
+    let Ok(text) = fs::read_to_string(settings_path()) else {
+        return true;
+    };
+    for line in text.lines() {
+        if let Some(value) = line.strip_prefix("bookmarks_bar=") {
+            return matches!(value.trim(), "1" | "true" | "yes" | "on");
+        }
+    }
+    true
+}
+
+fn save_settings(settings: Settings, show_books: bool) {
     let _ = fs::create_dir_all(app_dir());
     let _ = fs::write(
         settings_path(),
         format!(
-            "block_ads={}\nstrip_trackers={}\nhttps_upgrade={}\nstrict_referrer={}\n",
+            "block_ads={}\nstrip_trackers={}\nhttps_upgrade={}\nstrict_referrer={}\nephemeral={}\nbookmarks_bar={}\n",
             settings.block_ads as u8,
             settings.strip_trackers as u8,
             settings.https_upgrade as u8,
             settings.strict_referrer as u8,
+            settings.ephemeral as u8,
+            show_books as u8,
         ),
     );
 }
@@ -721,18 +925,8 @@ fn page_is_bookmarked(app: &App) -> bool {
 }
 
 unsafe fn update_star(app: &App) {
-    if app.star.is_null() {
-        return;
-    }
-    let glyph = if page_is_bookmarked(app) {
-        "★"
-    } else {
-        "☆"
-    };
-    let text = wide(glyph);
     unsafe {
-        SetWindowTextW(app.star, text.as_ptr());
-        InvalidateRect(app.star, ptr::null(), 1);
+        InvalidateRect(app.hwnd, ptr::null(), 0);
     }
 }
 
@@ -806,6 +1000,92 @@ fn internal_title(page: &str) -> &'static str {
     }
 }
 
+/// Quote a string for a JavaScript literal. `<` is escaped so an injected
+/// stylesheet can never close a script context.
+fn js_string(value: &str) -> String {
+    let mut out = String::with_capacity(value.len() + 2);
+    out.push('"');
+    for ch in value.chars() {
+        match ch {
+            '"' => out.push_str("\\\""),
+            '\\' => out.push_str("\\\\"),
+            '\n' => out.push_str("\\n"),
+            '\r' => out.push_str("\\r"),
+            '\t' => out.push_str("\\t"),
+            '\u{2028}' => out.push_str("\\u2028"),
+            '\u{2029}' => out.push_str("\\u2029"),
+            '<' => out.push_str("\\u003c"),
+            ch => out.push(ch),
+        }
+    }
+    out.push('"');
+    out
+}
+
+fn cosmetic_script(css: &str) -> String {
+    format!(
+        "(()=>{{const s=document.createElement('style');s.textContent={};document.documentElement.appendChild(s);}})()",
+        js_string(css)
+    )
+}
+
+/// Apply a toggle or action from the settings page. The click cancels the
+/// navigation and re-renders the internal page in place, so the settings tab
+/// never turns into a failed `alice:` load.
+unsafe fn apply_settings_command(app: &mut App, index: usize, uri: &str) {
+    let Some(query) = uri.strip_prefix("alice:settings?") else {
+        return;
+    };
+    let (action, value) = query.split_once('=').unwrap_or((query, ""));
+    match (action, value) {
+        ("toggle", "block_ads") => app.settings.block_ads = !app.settings.block_ads,
+        ("toggle", "https_upgrade") => app.settings.https_upgrade = !app.settings.https_upgrade,
+        ("toggle", "strip_trackers") => app.settings.strip_trackers = !app.settings.strip_trackers,
+        ("toggle", "strict_referrer") => {
+            app.settings.strict_referrer = !app.settings.strict_referrer
+        }
+        ("toggle", "ephemeral") => app.settings.ephemeral = !app.settings.ephemeral,
+        ("toggle", "bookmarks_bar") => app.show_books = !app.show_books,
+        ("clear", "history") => {
+            app.history.clear();
+            save_history(&app.history);
+        }
+        ("clear", "cache") => app.session.wipe(),
+        _ => return,
+    }
+    save_settings(app.settings, app.show_books);
+    app.session = Session::new(app.settings);
+    if let Some(active) = active_index(app) {
+        if let Some(url) = Url::parse(&app.tabs[active].url) {
+            app.session.set_top_level(&url.host.to_string());
+        }
+    }
+    app.tabs[index].url = "alice:settings".to_string();
+    app.tabs[index].title = "Settings".to_string();
+    app.tabs[index].pending_document.clear();
+    let html = internal_page_html(app, "alice:settings");
+    let core = app.tabs[index].core;
+    if !core.is_null() {
+        webview2::core_navigate_to_string(core, &html);
+    }
+    if active_index(app) == Some(index) {
+        show_address(app, "alice:settings");
+        update_window_title(app);
+        layout(app);
+    }
+    InvalidateRect(app.hwnd, ptr::null(), 1);
+}
+
+fn toggle_row(label: &str, detail: &str, key: &str, on: bool) -> String {
+    format!(
+        "<a class=\"row\" href=\"alice:settings?toggle={}\"><span class=\"copy\"><b>{}</b><small>{}</small></span><span class=\"switch{}\"><i></i></span></a>",
+        key,
+        escape_html(label),
+        escape_html(detail),
+        if on { " on" } else { "" },
+    )
+}
+
 fn page_shell(title: &str, body: &str) -> String {
     let mark = ALICE_MARK;
     format!(
@@ -818,7 +1098,20 @@ fn page_shell(title: &str, body: &str) -> String {
          ul{{list-style:none;padding:0;margin:0;display:flex;flex-direction:column;gap:9px}}li{{background:rgba(255,255,255,.035);border:1px solid rgba(255,255,255,.075);border-radius:18px;padding:15px 18px;transition:background .2s,border-color .2s}}li:hover{{background:rgba(255,255,255,.065);border-color:rgba(154,164,255,.25)}}\
          li a{{font-size:15px}}li .u{{display:block;color:#747781;font-size:12px;margin-top:5px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}}\
          .empty{{color:#a9abb4;padding:22px;border-radius:18px;background:rgba(255,255,255,.03);border:1px solid rgba(255,255,255,.06)}}\
-         .on{{color:#8ee6a8}} .off{{color:#ff9d9d}} :focus-visible{{outline:2px solid #9aa4ff;outline-offset:3px}}@media (prefers-reduced-motion:reduce){{*{{transition:none!important;animation:none!important}}}}\
+         .on{{color:#8ee6a8}} .off{{color:#ff9d9d}} :focus-visible{{outline:2px solid #9aa4ff;outline-offset:3px}}\
+         .rows{{display:flex;flex-direction:column;gap:2px;border:1px solid rgba(255,255,255,.07);border-radius:22px;overflow:hidden;background:rgba(255,255,255,.025)}}\
+         a.row,.row{{display:flex;align-items:center;gap:18px;padding:15px 18px;color:inherit;text-decoration:none;border-bottom:1px solid rgba(255,255,255,.055);transition:background .18s ease}}\
+         a.row:last-child,.row:last-child{{border-bottom:0}}a.row:hover{{background:rgba(255,255,255,.055);text-decoration:none}}\
+         .row .copy{{display:flex;flex-direction:column;gap:3px;min-width:0}}.row b{{font-weight:400;font-size:14px}}.row small{{color:#8c8f9b;font-size:12px;line-height:1.45}}\
+         .switch{{margin-left:auto;flex:none;width:38px;height:22px;border-radius:999px;background:rgba(255,255,255,.12);position:relative;transition:background .2s ease}}\
+         .switch i{{position:absolute;left:3px;top:3px;width:16px;height:16px;border-radius:50%;background:#b9bcc8;transition:transform .2s ease,background .2s ease}}\
+         .switch.on{{background:rgba(124,140,255,.85)}}.switch.on i{{transform:translateX(16px);background:#fff}}\
+         .stats{{display:grid;grid-template-columns:repeat(3,1fr);gap:10px}}.stat{{padding:16px 18px;border-radius:18px;background:rgba(255,255,255,.035);border:1px solid rgba(255,255,255,.07)}}\
+         .stat span{{display:block;font-size:10.5px;letter-spacing:.1em;text-transform:uppercase;color:#7f828e}}.stat b{{display:block;font-weight:300;font-size:24px;letter-spacing:-.03em;margin-top:4px;font-variant-numeric:tabular-nums}}\
+         .actions{{display:flex;gap:8px;flex-wrap:wrap;margin-top:14px}}.mini{{font-size:12.5px;color:#c9cdd8;padding:9px 15px;border-radius:999px;border:1px solid rgba(255,255,255,.1);background:rgba(255,255,255,.04);text-decoration:none}}\
+         .mini:hover{{background:rgba(255,255,255,.09);color:#fff;text-decoration:none}}\
+         @media (max-width:560px){{.stats{{grid-template-columns:1fr 1fr}}}}\
+         @media (prefers-reduced-motion:reduce){{*{{transition:none!important;animation:none!important}}}}\
          </style>\
          <main><div class=\"brand\"><span>{mark}</span><span class=\"name\">alice</span><span class=\"crumb\">{title}</span></div><h1>{title}</h1><div class=\"sub\">{}</div>{body}</main>",
         escape_html(&format!("{} / {}", alice_core::CODENAME, alice_core::VERSION)),
@@ -862,29 +1155,22 @@ fn internal_page_html(app: &App, page: &str) -> String {
             page_shell("History", &body)
         }
         "alice:settings" => {
-            let on_off = |enabled: bool| {
-                if enabled {
-                    "<span class=\"on\">on</span>"
-                } else {
-                    "<span class=\"off\">off</span>"
-                }
-            };
             let stats = app.session.filter_stats();
             let body = format!(
-                "<h2>Protection</h2><ul>\
-                 <li>Block ads &amp; trackers {}</li>\
-                 <li>Upgrade links to HTTPS {}</li>\
-                 <li>Remove tracking parameters {}</li>\
-                 <li>Withhold cross-site referrers {}</li></ul>\
-                 <h2>Data</h2><ul><li>{} bookmarks</li><li>{} history entries</li><li>{} filter rules loaded</li></ul>\
-                 <h2>Where</h2><p class=\"sub\">Settings, bookmarks and history are local to this Windows account under <code>%LOCALAPPDATA%\\Alice</code>. Use the ⋮ menu to change the protection switches.</p>",
-                on_off(app.settings.block_ads),
-                on_off(app.settings.https_upgrade),
-                on_off(app.settings.strip_trackers),
-                on_off(app.settings.strict_referrer),
+                "<h2>Protection</h2><div class=\"rows\">{}{}{}{}</div>\
+                 <h2>Performance</h2><div class=\"rows\">{}{}</div>\
+                 <h2>Session</h2><div class=\"stats\"><div class=\"stat\"><span>Rules</span><b>{}</b></div><div class=\"stat\"><span>Bookmarks</span><b>{}</b></div><div class=\"stat\"><span>History</span><b>{}</b></div></div>\
+                 <div class=\"actions\"><a class=\"mini\" href=\"alice:settings?clear=history\">Clear history</a><a class=\"mini\" href=\"alice:settings?clear=cache\">Wipe session cache</a></div>\
+                 <h2>Where</h2><p class=\"sub\">Everything local to this Windows account under <code>%LOCALAPPDATA%\\Alice</code>. The profile is erased on every launch while <b>Erase session data</b> is on. WebView2 does not load extensions, so uBlock-compatible host rules are compiled into the engine instead.</p>",
+                toggle_row("Block ads, trackers & telemetry", "uBlock-compatible host rules answer in nanoseconds, before a socket opens.", "block_ads", app.settings.block_ads),
+                toggle_row("Upgrade links to HTTPS", "Plain HTTP is rewritten before the request leaves the app.", "https_upgrade", app.settings.https_upgrade),
+                toggle_row("Strip tracking parameters", "utm_*, fbclid, gclid and 40 other identifiers are removed in place.", "strip_trackers", app.settings.strip_trackers),
+                toggle_row("Withhold cross-site referrers", "Other sites never learn which page sent you.", "strict_referrer", app.settings.strict_referrer),
+                toggle_row("Erase session data", "Cookies, cache and storage are deleted before each launch.", "ephemeral", app.settings.ephemeral),
+                toggle_row("Bookmarks bar", "A compact Helium-style strip under the toolbar.", "bookmarks_bar", app.show_books),
+                stats.rules,
                 app.bookmarks.len(),
                 app.history.len(),
-                stats.rules,
             );
             page_shell("Settings", &body)
         }
@@ -900,7 +1186,7 @@ unsafe fn open_internal(app: &mut App, page: &str) {
 }
 
 fn save_settings_action(app: &mut App) {
-    save_settings(app.settings);
+    save_settings(app.settings, app.show_books);
     app.session = Session::new(app.settings);
     if let Some(index) = active_index(app) {
         if let Some(url) = Url::parse(&app.tabs[index].url) {
@@ -933,6 +1219,7 @@ unsafe fn show_app_menu(app: &mut App) {
     );
     add(MENU_BOOKMARKS, "Bookmarks");
     add(MENU_HISTORY, "History");
+    add(MENU_TOGGLE_BOOKS, "Bookmarks bar");
     unsafe { AppendMenuW(menu, MF_SEPARATOR, 0, ptr::null()) };
     add(MENU_ZOOM_IN, "Zoom in");
     add(MENU_ZOOM_OUT, "Zoom out");
@@ -943,9 +1230,13 @@ unsafe fn show_app_menu(app: &mut App) {
     add(MENU_TOGGLE_TRACKERS, "Remove tracking parameters");
     unsafe { AppendMenuW(menu, MF_SEPARATOR, 0, ptr::null()) };
     add(MENU_SETTINGS, "Settings");
+    add(MENU_UPDATE, "Check for updates");
     add(MENU_CLEAR_HISTORY, "Clear history");
     add(MENU_ABOUT, "About Alice");
     unsafe {
+        if app.show_books {
+            CheckMenuItem(menu, MENU_TOGGLE_BOOKS as u32, MF_CHECKED);
+        }
         if app.settings.block_ads {
             CheckMenuItem(menu, MENU_TOGGLE_ADS as u32, MF_CHECKED);
         }
@@ -955,19 +1246,20 @@ unsafe fn show_app_menu(app: &mut App) {
         if app.settings.strip_trackers {
             CheckMenuItem(menu, MENU_TOGGLE_TRACKERS as u32, MF_CHECKED);
         }
-        let mut anchor: RECT = std::mem::zeroed();
-        if !app.menu.is_null() {
-            GetWindowRect(app.menu, &mut anchor);
-        } else {
-            let mut point = POINT { x: 0, y: 0 };
-            GetCursorPos(&mut point);
-            anchor = RECT {
-                left: point.x,
-                top: point.y,
-                right: point.x,
-                bottom: point.y,
-            };
-        }
+        let mut client: RECT = std::mem::zeroed();
+        GetClientRect(app.hwnd, &mut client);
+        let bar = toolbar_layout(app, client.right);
+        let mut point = POINT {
+            x: bar.menu.right,
+            y: bar.menu.bottom,
+        };
+        ClientToScreen(app.hwnd, &mut point);
+        let anchor = RECT {
+            left: point.x,
+            top: point.y,
+            right: point.x,
+            bottom: point.y,
+        };
         SetForegroundWindow(app.hwnd);
         let command = TrackPopupMenu(
             menu,
@@ -994,6 +1286,14 @@ unsafe fn handle_menu_command(app: &mut App, command: usize) {
         MENU_BOOKMARK => toggle_bookmark(app),
         MENU_BOOKMARKS => open_internal(app, "alice:bookmarks"),
         MENU_HISTORY => open_internal(app, "alice:history"),
+        MENU_TOGGLE_BOOKS => toggle_books_bar(app),
+        MENU_UPDATE => {
+            new_tab(
+                app,
+                "https://github.com/fuvji/alice/releases/latest".to_string(),
+                true,
+            );
+        }
         MENU_ZOOM_IN => zoom_active(app, 0.1),
         MENU_ZOOM_OUT => zoom_active(app, -0.1),
         MENU_ZOOM_RESET => zoom_active(app, 0.0),
@@ -1018,6 +1318,66 @@ unsafe fn handle_menu_command(app: &mut App, command: usize) {
         MENU_ABOUT => show_about(app),
         MENU_FIND => find_in_page(app),
         _ => {}
+    }
+}
+
+/// The bookmarks strip is drawn by the same paint pass that owns the tabs, so
+/// it never adds a child window or a layout pass of its own.
+fn book_hits(app: &App, width: i32) -> Vec<BookHit> {
+    let pad = scaled(app, PAD);
+    let gap = scaled(app, 6);
+    let top = scaled(app, TABS + TOOLBAR + 5);
+    let bottom = top + scaled(app, BOOKS - 11);
+    let mut hits = Vec::with_capacity(app.bookmarks.len());
+    let mut x = pad;
+    for bookmark in app.bookmarks.iter().take(24) {
+        let label = if bookmark.title.is_empty() {
+            &bookmark.url
+        } else {
+            &bookmark.title
+        };
+        let text_width = label.chars().count() as i32 * scaled(app, 7);
+        let item_width = (text_width + scaled(app, 22)).clamp(scaled(app, 58), scaled(app, 190));
+        if x + item_width > width - pad {
+            break;
+        }
+        hits.push(BookHit {
+            rect: RECT {
+                left: x,
+                top,
+                right: x + item_width,
+                bottom,
+            },
+            url: bookmark.url.clone(),
+        });
+        x += item_width + gap;
+    }
+    hits
+}
+
+unsafe fn bookmark_click(app: &mut App, x: i32, y: i32, width: i32) {
+    let hits = book_hits(app, width);
+    for hit in &hits {
+        if inside(&hit.rect, x, y) {
+            let Some(resolution) = resolve(&hit.url) else {
+                return;
+            };
+            let url = match resolution {
+                Resolution::Navigate(url) => url,
+                Resolution::Search { url, .. } => url,
+            };
+            navigate_url(app, &url);
+            return;
+        }
+    }
+}
+
+unsafe fn toggle_books_bar(app: &mut App) {
+    app.show_books = !app.show_books;
+    save_settings(app.settings, app.show_books);
+    unsafe {
+        layout(app);
+        InvalidateRect(app.hwnd, ptr::null(), 1);
     }
 }
 
@@ -1090,35 +1450,9 @@ fn fatal(message: &str) {
 
 unsafe fn build_chrome(app: &mut App) {
     let instance = GetModuleHandleW(ptr::null());
-    let button_class = wide("BUTTON");
     let edit_class = wide("EDIT");
     let empty = wide("");
 
-    let make_button = |id: usize, glyph: &str| -> HWND {
-        let text = wide(glyph);
-        unsafe {
-            CreateWindowExW(
-                0,
-                button_class.as_ptr(),
-                text.as_ptr(),
-                WS_CHILD | WS_VISIBLE | WS_TABSTOP | BS_OWNERDRAW,
-                0,
-                0,
-                10,
-                10,
-                app.hwnd,
-                id as HMENU,
-                instance,
-                ptr::null_mut(),
-            )
-        }
-    };
-
-    app.back = make_button(1, "←");
-    app.forward = make_button(2, "→");
-    app.reload = make_button(3, "⟳");
-    app.star = make_button(5, "☆");
-    app.menu = make_button(4, "⋮");
     app.edit = CreateWindowExW(
         0,
         edit_class.as_ptr(),
@@ -1142,11 +1476,8 @@ unsafe fn build_chrome(app: &mut App) {
     }
 }
 
-unsafe fn layout(app: &mut App) {
-    let mut client: RECT = std::mem::zeroed();
-    if GetClientRect(app.hwnd, &mut client) == 0 {
-        return;
-    }
+/// One geometry source for the toolbar, shared by layout, paint and hit tests.
+fn toolbar_layout(app: &App, width: i32) -> Toolbar {
     let tabs = scaled(app, TABS);
     let toolbar = scaled(app, TOOLBAR);
     let button = scaled(app, BUTTON);
@@ -1154,19 +1485,80 @@ unsafe fn layout(app: &mut App) {
     let pad = scaled(app, PAD);
     let field = scaled(app, FIELD);
     let top = tabs + (toolbar - field) / 2;
-
+    let bottom = top + field;
     let mut x = pad;
-    for id in [app.back, app.forward, app.reload] {
-        if !id.is_null() {
-            MoveWindow(id, x, top, button, field, 1);
-            x += button + gap;
-        }
+    let back = RECT {
+        left: x,
+        top,
+        right: x + button,
+        bottom,
+    };
+    x += button + gap;
+    let forward = RECT {
+        left: x,
+        top,
+        right: x + button,
+        bottom,
+    };
+    x += button + gap;
+    let reload = RECT {
+        left: x,
+        top,
+        right: x + button,
+        bottom,
+    };
+    x += button + gap + scaled(app, 4);
+    let edit_width = (width - x - pad - 2 * button - 2 * gap).max(scaled(app, 120));
+    let edit = RECT {
+        left: x,
+        top,
+        right: x + edit_width,
+        bottom,
+    };
+    x = edit.right + gap;
+    let star = RECT {
+        left: x,
+        top,
+        right: x + button,
+        bottom,
+    };
+    x += button + gap;
+    let menu = RECT {
+        left: x,
+        top,
+        right: x + button,
+        bottom,
+    };
+    Toolbar {
+        back,
+        forward,
+        reload,
+        edit,
+        star,
+        menu,
     }
-    x += scaled(app, 4);
-    let right_controls = 2 * button + 2 * gap;
+}
+
+unsafe fn layout(app: &mut App) {
+    let mut client: RECT = std::mem::zeroed();
+    if GetClientRect(app.hwnd, &mut client) == 0 {
+        return;
+    }
+    let tabs = scaled(app, TABS);
+    let toolbar = scaled(app, TOOLBAR);
+    let bar = toolbar_layout(app, client.right);
+
     if !app.edit.is_null() {
-        let width = (client.right - x - pad - right_controls).max(scaled(app, 120));
-        MoveWindow(app.edit, x, top, width, field, 1);
+        let field = scaled(app, FIELD);
+        MoveWindow(
+            app.edit,
+            bar.edit.left,
+            bar.edit.top,
+            bar.edit.right - bar.edit.left,
+            field,
+            1,
+        );
+        let width = bar.edit.right - bar.edit.left;
         let radius = (field / 2).max(2);
         let region = CreateRoundRectRgn(0, 0, width + 1, field + 1, radius, radius);
         if !region.is_null() {
@@ -1174,13 +1566,6 @@ unsafe fn layout(app: &mut App) {
         }
         let margins = 10isize | (10isize << 16);
         SendMessageW(app.edit, EM_SETMARGINS, 1, margins);
-        x += width + gap;
-    }
-    for id in [app.star, app.menu] {
-        if !id.is_null() {
-            MoveWindow(id, x, top, button, field, 1);
-            x += button + gap;
-        }
     }
 
     if let Some(index) = active_index(app) {
@@ -1188,7 +1573,13 @@ unsafe fn layout(app: &mut App) {
         if !controller.is_null() {
             let bounds = RECT {
                 left: 0,
-                top: tabs + toolbar,
+                top: tabs
+                    + toolbar
+                    + if app.show_books {
+                        scaled(app, BOOKS)
+                    } else {
+                        0
+                    },
                 right: client.right,
                 bottom: client.bottom,
             };
@@ -1213,6 +1604,159 @@ unsafe fn fill_round(dc: HDC, rect: &RECT, brush: HBRUSH, radius: i32) {
     if !region.is_null() {
         FillRgn(dc, region, brush);
         DeleteObject(region);
+    }
+}
+
+/// Vector chrome icons. Drawing them with GDI removes any dependency on an
+/// installed symbol font, so the toolbar cannot degrade into tofu boxes and
+/// every stroke scales with the rect instead of a fixed point size.
+unsafe fn draw_icon(dc: HDC, icon: Icon, rect: &RECT, color: u32) {
+    let width = (rect.right - rect.left).max(1);
+    let height = (rect.bottom - rect.top).max(1);
+    let cx = (rect.left + rect.right) / 2;
+    let cy = (rect.top + rect.bottom) / 2;
+    let size = width.min(height) as f32;
+    let unit = (size / 14.0).max(1.0);
+    let thick = (size * 0.07).round().max(1.0) as i32;
+    let pen = unsafe { CreatePen(PS_SOLID as i32, thick, color) };
+    let old_pen = if pen.is_null() {
+        ptr::null_mut()
+    } else {
+        unsafe { SelectObject(dc, pen as *mut c_void) }
+    };
+
+    let line = |x1: f32, y1: f32, x2: f32, y2: f32| unsafe {
+        MoveToEx(dc, x1.round() as i32, y1.round() as i32, ptr::null_mut());
+        LineTo(dc, x2.round() as i32, y2.round() as i32);
+    };
+
+    match icon {
+        Icon::Back | Icon::Forward => {
+            let dir = if matches!(icon, Icon::Back) {
+                1.0
+            } else {
+                -1.0
+            };
+            let tip = cx as f32 - dir * 4.2 * unit;
+            let tail = cx as f32 + dir * 4.2 * unit;
+            line(tail, cy as f32 - 4.0 * unit, tip, cy as f32);
+            line(tip, cy as f32, tail, cy as f32 + 4.0 * unit);
+            line(tip, cy as f32, cx as f32 + dir * 1.2 * unit, cy as f32);
+        }
+        Icon::Reload => {
+            let r = 4.6 * unit;
+            let mut points = [POINT { x: 0, y: 0 }; 13];
+            for (index, point) in points.iter_mut().enumerate() {
+                let angle = (-60.0 + index as f32 * 22.5) * std::f32::consts::PI / 180.0;
+                point.x = cx + (angle.cos() * r).round() as i32;
+                point.y = cy + (angle.sin() * r).round() as i32;
+            }
+            unsafe {
+                Polyline(dc, points.as_ptr(), points.len() as i32);
+            }
+            let angle = 210.0 * std::f32::consts::PI / 180.0;
+            let end_x = cx as f32 + angle.cos() * r;
+            let end_y = cy as f32 + angle.sin() * r;
+            let tan_x = -angle.sin();
+            let tan_y = angle.cos();
+            let normal_x = -tan_y;
+            let normal_y = tan_x;
+            let arrow = [
+                POINT {
+                    x: (end_x + tan_x * 2.2 * unit).round() as i32,
+                    y: (end_y + tan_y * 2.2 * unit).round() as i32,
+                },
+                POINT {
+                    x: (end_x - tan_x * 0.6 * unit + normal_x * 2.0 * unit).round() as i32,
+                    y: (end_y - tan_y * 0.6 * unit + normal_y * 2.0 * unit).round() as i32,
+                },
+                POINT {
+                    x: (end_x - tan_x * 0.6 * unit - normal_x * 2.0 * unit).round() as i32,
+                    y: (end_y - tan_y * 0.6 * unit - normal_y * 2.0 * unit).round() as i32,
+                },
+            ];
+            let brush = unsafe { CreateSolidBrush(color) };
+            let old_brush = unsafe { SelectObject(dc, brush) };
+            unsafe {
+                Polygon(dc, arrow.as_ptr(), 3);
+                SelectObject(dc, old_brush);
+                DeleteObject(brush);
+            }
+        }
+        Icon::Close => {
+            line(
+                cx as f32 - 3.6 * unit,
+                cy as f32 - 3.6 * unit,
+                cx as f32 + 3.6 * unit,
+                cy as f32 + 3.6 * unit,
+            );
+            line(
+                cx as f32 + 3.6 * unit,
+                cy as f32 - 3.6 * unit,
+                cx as f32 - 3.6 * unit,
+                cy as f32 + 3.6 * unit,
+            );
+        }
+        Icon::Plus => {
+            line(
+                cx as f32 - 4.0 * unit,
+                cy as f32,
+                cx as f32 + 4.0 * unit,
+                cy as f32,
+            );
+            line(
+                cx as f32,
+                cy as f32 - 4.0 * unit,
+                cx as f32,
+                cy as f32 + 4.0 * unit,
+            );
+        }
+        Icon::More => {
+            let brush = unsafe { CreateSolidBrush(color) };
+            let old_brush = unsafe { SelectObject(dc, brush) };
+            let dot = (1.35 * unit).round().max(1.0) as i32;
+            for offset in [-4.4f32, 0.0, 4.4] {
+                let x = cx + (offset * unit).round() as i32;
+                unsafe { Ellipse(dc, x - dot, cy - dot, x + dot, cy + dot) };
+            }
+            unsafe {
+                SelectObject(dc, old_brush);
+                DeleteObject(brush);
+            }
+        }
+        Icon::Star | Icon::StarFilled => {
+            let mut points = [POINT { x: 0, y: 0 }; 10];
+            for (index, point) in points.iter_mut().enumerate() {
+                let radius = if index % 2 == 0 { 4.9 } else { 2.1 } * unit;
+                let angle =
+                    -std::f32::consts::FRAC_PI_2 + index as f32 * std::f32::consts::PI / 5.0;
+                point.x = cx + (angle.cos() * radius).round() as i32;
+                point.y = cy + (angle.sin() * radius).round() as i32;
+            }
+            if matches!(icon, Icon::StarFilled) {
+                let brush = unsafe { CreateSolidBrush(color) };
+                let old_brush = unsafe { SelectObject(dc, brush) };
+                unsafe {
+                    Polygon(dc, points.as_ptr(), 10);
+                    SelectObject(dc, old_brush);
+                    DeleteObject(brush);
+                }
+            } else {
+                let hollow = unsafe { GetStockObject(NULL_BRUSH) };
+                let old_brush = unsafe { SelectObject(dc, hollow) };
+                unsafe {
+                    Polygon(dc, points.as_ptr(), 10);
+                    SelectObject(dc, old_brush);
+                }
+            }
+        }
+    }
+
+    if !pen.is_null() {
+        unsafe {
+            SelectObject(dc, old_pen);
+            DeleteObject(pen);
+        }
     }
 }
 
@@ -1243,13 +1787,114 @@ unsafe fn paint(hwnd: HWND) {
         bottom: tabs + toolbar,
     };
     FillRect(dc, &toolbar_bar, app.brush_bar);
-    let accent = RECT {
+    let line = RECT {
         left: 0,
         top: tabs + toolbar - 1,
         right: client.right,
         bottom: tabs + toolbar,
     };
-    FillRect(dc, &accent, app.brush_accent);
+    FillRect(dc, &line, app.brush_line);
+
+    let bar = toolbar_layout(app, client.right);
+    for (tool, icon) in [
+        (Tool::Back, Icon::Back),
+        (Tool::Forward, Icon::Forward),
+        (Tool::Reload, Icon::Reload),
+        (
+            Tool::Star,
+            if page_is_bookmarked(app) {
+                Icon::StarFilled
+            } else {
+                Icon::Star
+            },
+        ),
+        (Tool::Menu, Icon::More),
+    ] {
+        let rect = bar.rect(tool);
+        let hot = app.hover == Some(tool) || app.pressed == Some(tool);
+        fill_round(
+            dc,
+            &rect,
+            if hot { app.brush_hot } else { app.brush_button },
+            scaled(app, 10),
+        );
+        let color = if tool == Tool::Star && page_is_bookmarked(app) {
+            ACCENT
+        } else {
+            TEXT
+        };
+        draw_icon(dc, icon, &rect, color);
+    }
+
+    if app.show_books {
+        let books_bar = RECT {
+            left: 0,
+            top: tabs + toolbar,
+            right: client.right,
+            bottom: tabs + toolbar + scaled(app, BOOKS),
+        };
+        FillRect(dc, &books_bar, app.brush_books);
+        let footer = RECT {
+            left: 0,
+            top: books_bar.bottom - 1,
+            right: client.right,
+            bottom: books_bar.bottom,
+        };
+        FillRect(dc, &footer, app.brush_line);
+
+        let books = book_hits(app, client.right);
+        let old_font = SelectObject(dc, app.font_ui as *mut c_void);
+        SetBkMode(dc, 1);
+        if books.is_empty() {
+            let hint = wide("Bookmark a page with Ctrl+D to pin it here");
+            let mut hint_rect = RECT {
+                left: scaled(app, PAD) + 6,
+                top: books_bar.top,
+                right: client.right - scaled(app, PAD),
+                bottom: books_bar.bottom,
+            };
+            SetTextColor(dc, TEXT_DIM);
+            DrawTextW(
+                dc,
+                hint.as_ptr(),
+                -1,
+                &mut hint_rect,
+                DT_LEFT | DT_VCENTER | DT_SINGLELINE,
+            );
+        } else {
+            for hit in &books {
+                fill_round(dc, &hit.rect, app.brush_button, scaled(app, 8));
+                let label = app
+                    .bookmarks
+                    .iter()
+                    .find(|bookmark| bookmark.url == hit.url)
+                    .map(|bookmark| {
+                        if bookmark.title.is_empty() {
+                            bookmark.url.clone()
+                        } else {
+                            bookmark.title.clone()
+                        }
+                    })
+                    .unwrap_or_else(|| hit.url.clone());
+                let text = wide(&label);
+                let mut text_rect = RECT {
+                    left: hit.rect.left + scaled(app, 9),
+                    top: hit.rect.top,
+                    right: hit.rect.right - scaled(app, 7),
+                    bottom: hit.rect.bottom,
+                };
+                SetTextColor(dc, TEXT);
+                DrawTextW(
+                    dc,
+                    text.as_ptr(),
+                    -1,
+                    &mut text_rect,
+                    DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS,
+                );
+            }
+        }
+        SelectObject(dc, old_font);
+    }
 
     let (hits, new_tab) = tab_hits(app, client.right);
     let active = active_id(app);
@@ -1303,32 +1948,15 @@ unsafe fn paint(hwnd: HWND) {
             DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS,
         );
 
-        let glyph = wide("×");
-        let mut close_rect = hit.close;
-        SetTextColor(dc, if is_active { TEXT } else { TEXT_DIM });
-        let old_glyph = SelectObject(dc, app.font_glyph as *mut c_void);
-        DrawTextW(
+        draw_icon(
             dc,
-            glyph.as_ptr(),
-            -1,
-            &mut close_rect,
-            DT_CENTER | DT_VCENTER | DT_SINGLELINE,
+            Icon::Close,
+            &hit.close,
+            if is_active { TEXT_DIM } else { TEXT_DIM },
         );
-        SelectObject(dc, old_glyph);
     }
 
-    let plus = wide("+");
-    let mut plus_rect = new_tab;
-    SetTextColor(dc, TEXT_DIM);
-    let old_glyph = SelectObject(dc, app.font_glyph as *mut c_void);
-    DrawTextW(
-        dc,
-        plus.as_ptr(),
-        -1,
-        &mut plus_rect,
-        DT_CENTER | DT_VCENTER | DT_SINGLELINE,
-    );
-    SelectObject(dc, old_glyph);
+    draw_icon(dc, Icon::Plus, &new_tab, TEXT_DIM);
     SelectObject(dc, old_font);
     EndPaint(hwnd, &paint);
 }
@@ -1409,45 +2037,73 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, w: WPARAM, l: LPARAM) ->
                 SetBkColor(dc, FIELD_BG);
                 app().brush_field as LRESULT
             }
-            WM_DRAWITEM => {
-                draw_item(l as *const DRAWITEMSTRUCT);
-                1
-            }
-            WM_COMMAND => {
-                if APP.is_null() {
-                    return 0;
-                }
-                let id = (w & 0xffff) as usize;
-                let notification = ((w >> 16) & 0xffff) as u16;
-                if notification == BN_CLICKED {
-                    let app = app();
-                    match id {
-                        1 => {
-                            let core = active_core(app);
-                            if !core.is_null() {
-                                webview2::core_go_back(core);
-                            }
-                        }
-                        2 => {
-                            let core = active_core(app);
-                            if !core.is_null() {
-                                webview2::core_go_forward(core);
-                            }
-                        }
-                        3 => reload_active(app),
-                        4 => show_app_menu(app),
-                        5 => toggle_bookmark(app),
-                        101..=114 => handle_menu_command(app, id),
-                        _ => {}
-                    }
-                }
-                0
-            }
             WM_LBUTTONDOWN => {
                 if !APP.is_null() {
                     let x = (l as u32 & 0xffff) as i16 as i32;
                     let y = ((l as u32 >> 16) & 0xffff) as i16 as i32;
-                    tab_click(x, y);
+                    let app = app();
+                    let mut client: RECT = std::mem::zeroed();
+                    GetClientRect(app.hwnd, &mut client);
+                    let bar = toolbar_layout(app, client.right);
+                    if let Some(tool) = bar.tool_at(x, y) {
+                        app.pressed = Some(tool);
+                        InvalidateRect(app.hwnd, ptr::null(), 0);
+                    } else {
+                        app.pressed = None;
+                        tab_click(x, y);
+                    }
+                }
+                0
+            }
+            WM_LBUTTONUP => {
+                if !APP.is_null() {
+                    let x = (l as u32 & 0xffff) as i16 as i32;
+                    let y = ((l as u32 >> 16) & 0xffff) as i16 as i32;
+                    let app = app();
+                    if let Some(tool) = app.pressed.take() {
+                        let mut client: RECT = std::mem::zeroed();
+                        GetClientRect(app.hwnd, &mut client);
+                        if toolbar_layout(app, client.right).tool_at(x, y) == Some(tool) {
+                            activate_tool(app, tool);
+                        }
+                        InvalidateRect(app.hwnd, ptr::null(), 0);
+                    }
+                }
+                0
+            }
+            WM_MOUSEMOVE => {
+                if !APP.is_null() {
+                    let x = (l as u32 & 0xffff) as i16 as i32;
+                    let y = ((l as u32 >> 16) & 0xffff) as i16 as i32;
+                    let app = app();
+                    let mut client: RECT = std::mem::zeroed();
+                    GetClientRect(app.hwnd, &mut client);
+                    let tool = if y >= scaled(app, TABS) && y < scaled(app, TABS + TOOLBAR) {
+                        toolbar_layout(app, client.right).tool_at(x, y)
+                    } else {
+                        None
+                    };
+                    if app.hover != tool {
+                        app.hover = tool;
+                        InvalidateRect(app.hwnd, ptr::null(), 0);
+                    }
+                    let mut track = TRACKMOUSEEVENT {
+                        cb_size: std::mem::size_of::<TRACKMOUSEEVENT>() as u32,
+                        flags: TME_LEAVE,
+                        hwnd: hwnd,
+                        hover_time: 0,
+                    };
+                    TrackMouseEvent(&mut track);
+                }
+                0
+            }
+            WM_MOUSELEAVE => {
+                if !APP.is_null() {
+                    let app = app();
+                    if app.hover.is_some() {
+                        app.hover = None;
+                        InvalidateRect(app.hwnd, ptr::null(), 0);
+                    }
                 }
                 0
             }
@@ -1510,11 +2166,17 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, w: WPARAM, l: LPARAM) ->
 unsafe fn tab_click(x: i32, y: i32) {
     let app = app();
     let tabs = scaled(app, TABS);
-    if y >= tabs {
-        return;
-    }
     let mut client: RECT = std::mem::zeroed();
     GetClientRect(app.hwnd, &mut client);
+    if y >= tabs {
+        if app.show_books {
+            let books_top = tabs + scaled(app, TOOLBAR);
+            if y >= books_top && y < books_top + scaled(app, BOOKS) {
+                bookmark_click(app, x, y, client.right);
+            }
+        }
+        return;
+    }
     let (hits, new_rect) = tab_hits(app, client.right);
 
     for hit in &hits {
@@ -1754,6 +2416,10 @@ unsafe fn handle_shortcut(app: &mut App, key: i32, page_focus: bool) -> bool {
         }
         return true;
     }
+    if ctrl && shift && key == 0x42 {
+        toggle_books_bar(app);
+        return true;
+    }
     if ctrl && (key == 0xBB || key == 0x6B) {
         zoom_active(app, 0.1);
         return true;
@@ -1812,52 +2478,23 @@ unsafe fn handle_shortcut(app: &mut App, key: i32, page_focus: bool) -> bool {
     false
 }
 
-unsafe fn draw_item(item: *const DRAWITEMSTRUCT) {
-    if item.is_null() || APP.is_null() {
-        return;
-    }
-    let item = unsafe { &*item };
-    let app = app();
-    let glyph = match item.ctl_id {
-        1 => "←",
-        2 => "→",
-        3 => "⟳",
-        4 => "⋮",
-        5 => {
-            if page_is_bookmarked(app) {
-                "★"
-            } else {
-                "☆"
+unsafe fn activate_tool(app: &mut App, tool: Tool) {
+    match tool {
+        Tool::Back => {
+            let core = active_core(app);
+            if !core.is_null() {
+                unsafe { webview2::core_go_back(core) };
             }
         }
-        _ => return,
-    };
-    let pressed = item.item_state & ODS_SELECTED != 0;
-    let brush = if pressed {
-        app.brush_hot
-    } else {
-        app.brush_button
-    };
-    let color = if item.ctl_id == 5 && page_is_bookmarked(app) {
-        ACCENT
-    } else {
-        TEXT
-    };
-    unsafe {
-        fill_round(item.hdc, &item.rc_item, brush, 12);
-        SetBkMode(item.hdc, 1);
-        SetTextColor(item.hdc, color);
-        let old = SelectObject(item.hdc, app.font_glyph as *mut c_void);
-        let text = wide(glyph);
-        let mut rect = item.rc_item;
-        DrawTextW(
-            item.hdc,
-            text.as_ptr(),
-            -1,
-            &mut rect,
-            DT_CENTER | DT_VCENTER | DT_SINGLELINE,
-        );
-        SelectObject(item.hdc, old);
+        Tool::Forward => {
+            let core = active_core(app);
+            if !core.is_null() {
+                unsafe { webview2::core_go_forward(core) };
+            }
+        }
+        Tool::Reload => reload_active(app),
+        Tool::Star => toggle_bookmark(app),
+        Tool::Menu => show_app_menu(app),
     }
 }
 
@@ -2216,6 +2853,12 @@ unsafe extern "system" fn controller_created(
             webview2::event_handler(app_ptr, tag, webview2::EVENT_WEB_RESOURCE, on_event);
         webview2::core_add_web_resource_requested(core, web_resource);
 
+        // Location, notifications, camera, microphone, clipboard and sensors
+        // are denied at the engine boundary, before Chromium can prompt.
+        let permission =
+            webview2::event_handler(app_ptr, tag, webview2::EVENT_PERMISSION_REQUESTED, on_event);
+        webview2::core_add_permission_requested(core, permission);
+
         let is_active = active_id(app) == Some(tag);
         webview2::controller_put_visible(controller, is_active);
         if is_active {
@@ -2274,6 +2917,11 @@ unsafe extern "system" fn on_event(
         match kind {
             webview2::EVENT_NAVIGATION_STARTING => {
                 let uri = webview2::nav_starting_uri(args);
+                if uri.starts_with("alice:settings?") {
+                    webview2::nav_starting_cancel(args, true);
+                    apply_settings_command(app, index, &uri);
+                    return;
+                }
                 match top_level_policy(&mut app.session, &uri) {
                     NavPolicy::Allow => {
                         app.tabs[index].pending_document = uri;
@@ -2317,6 +2965,18 @@ unsafe extern "system" fn on_event(
                 app.tabs[index].pending_document.clear();
                 record_history(app, index);
                 update_star(app);
+                let core = app.tabs[index].core;
+                if !core.is_null() {
+                    let css = app.session.cosmetic_css();
+                    if !css.is_empty() {
+                        webview2::core_execute_script(core, &cosmetic_script(&css));
+                    }
+                    if app.find_check && !app.find_ready {
+                        app.find_ready = true;
+                        webview2::core_execute_script(core, FIND_SCRIPT);
+                        webview2::core_execute_script(core, FIND_CHECK_SCRIPT);
+                    }
+                }
             }
             webview2::EVENT_SOURCE_CHANGED => {
                 let source = webview2::core_source(sender);
@@ -2331,6 +2991,14 @@ unsafe extern "system" fn on_event(
             }
             webview2::EVENT_TITLE_CHANGED => {
                 let title = webview2::core_title(sender);
+                if app.find_check {
+                    if let Some(payload) = title.strip_prefix("ALICE_FIND_RESULT ") {
+                        let _ = fs::create_dir_all(app_dir());
+                        let _ = fs::write(app_dir().join("find-check.json"), payload);
+                        PostMessageW(app.hwnd, WM_CLOSE, 0, 0);
+                        return;
+                    }
+                }
                 app.tabs[index].title = if title.is_empty() {
                     "New Tab".to_string()
                 } else {
@@ -2348,6 +3016,9 @@ unsafe extern "system" fn on_event(
                 if !uri.is_empty() {
                     new_tab(app, uri, true);
                 }
+            }
+            webview2::EVENT_PERMISSION_REQUESTED => {
+                webview2::permission_deny(args);
             }
             webview2::EVENT_ACCELERATOR_KEY => {
                 let kind = webview2::accelerator_key_kind(args);

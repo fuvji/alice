@@ -14,7 +14,8 @@ short, because Alice collects nothing.
 | Remote search suggestions | not implemented |
 | Remote font or asset loading in chrome | none; the UI ships inline |
 | Ad, tracker or telemetry requests | refused by the engine for top-level documents and every WebView2 subresource |
-| Third-party cookies | not yet controlled by Alice; platform WebView2 default applies |
+| Third-party cookies | platform WebView2 default within a session; the profile is erased before the next launch |
+| Location, camera, microphone, notifications, clipboard, sensors | every WebView2 permission request is denied |
 | Fingerprint-enriching client hints | removed by the engine for typed navigations; native request interception is partial |
 | Referrer to another site | withheld by the engine for typed navigations; native request interception is partial |
 | Bookmarks and history | local files only; never uploaded |
@@ -38,8 +39,15 @@ request. Steps 4 and the storage partition are not yet wired into WebView2, so
 header shaping remains partial. The **Honest limits** section of the README
 lists this accurately.
 
+Permissions are denied in the engine host: the `PermissionRequested` event sets
+`DENY` for location, notifications, camera, microphone, clipboard reads and
+sensors before Chromium can show a prompt. There is no per-site allow list in
+this build.
+
 Filter-list updates are the one optional outbound request. They are manual
-(`scripts/update-filters.sh`), fetch plain text, and carry no identifier.
+(`scripts/update-filters.sh`), fetch plain text from uBlock Origin's list set,
+and carry no identifier. The resulting host rules are compiled into
+`alice-core`; WebView2 cannot load a browser extension.
 
 ## What the operating system still does
 
@@ -60,9 +68,11 @@ Tor Browser-style uniformity across all users; Alice does not claim it.
 ## Data at rest
 
 - Engine session cache: in memory, byte-bounded, overwritten before release.
-- Cookies and site storage: owned by the persistent WebView2 profile at
-  `%LOCALAPPDATA%\Alice\WebView2`; delete that folder to reset it. They are not
-  cleared on exit in this build.
+- Cookies and site storage: owned by the WebView2 profile at
+  `%LOCALAPPDATA%\Alice\WebView2`. With **Erase session data** on (the default),
+  the entire profile is removed before the next launch, so cookies, cache,
+  storage and shader caches do not survive a restart. Turn the switch off if you
+  want a persistent profile; delete the folder to reset it immediately.
 - Native app log: **disabled by default**. Normal launches write no log and
   erase any previous `%LOCALAPPDATA%\Alice\app.log`. Setting `ALICE_TRACE=1`
   opts into a local diagnostic trace (used by `scripts/test-traffic.ps1`) that

@@ -15,6 +15,7 @@ pub type HCURSOR = *mut c_void;
 pub type HBRUSH = *mut c_void;
 pub type HFONT = *mut c_void;
 pub type HDC = *mut c_void;
+pub type HANDLE = *mut c_void;
 pub type HMENU = *mut c_void;
 pub type HRGN = *mut c_void;
 pub type WPARAM = usize;
@@ -49,6 +50,16 @@ pub struct MSG {
     pub pt: POINT,
     pub private: u32,
 }
+
+#[repr(C)]
+pub struct TRACKMOUSEEVENT {
+    pub cb_size: u32,
+    pub flags: u32,
+    pub hwnd: HWND,
+    pub hover_time: u32,
+}
+
+pub const TME_LEAVE: u32 = 0x0000_0002;
 
 #[repr(C)]
 pub struct WNDCLASSW {
@@ -97,8 +108,11 @@ pub const WS_TABSTOP: u32 = 0x0001_0000;
 pub const WS_BORDER: u32 = 0x0080_0000;
 pub const ES_AUTOHSCROLL: u32 = 0x0080;
 pub const BS_OWNERDRAW: u32 = 0x0000_000B;
+pub const BS_FLAT: u32 = 0x0000_8000;
 pub const CW_USEDEFAULT: i32 = 0x8000_0000u32 as i32;
 pub const SW_SHOW: i32 = 5;
+pub const SW_RESTORE: i32 = 9;
+pub const ERROR_ALREADY_EXISTS: u32 = 183;
 
 pub const WM_CREATE: u32 = 0x0001;
 pub const WM_DESTROY: u32 = 0x0002;
@@ -114,6 +128,9 @@ pub const WM_COMMAND: u32 = 0x0111;
 pub const WM_KEYDOWN: u32 = 0x0100;
 pub const WM_CHAR: u32 = 0x0102;
 pub const WM_LBUTTONDOWN: u32 = 0x0201;
+pub const WM_LBUTTONUP: u32 = 0x0202;
+pub const WM_MOUSEMOVE: u32 = 0x0200;
+pub const WM_MOUSELEAVE: u32 = 0x02A3;
 pub const WM_MBUTTONDOWN: u32 = 0x0207;
 pub const WM_SETFONT: u32 = 0x0030;
 pub const WM_SETICON: u32 = 0x0080;
@@ -237,7 +254,10 @@ unsafe extern "system" {
     pub fn SetProcessDpiAwarenessContext(context: isize) -> i32;
     pub fn GetCursorPos(point: *mut POINT) -> i32;
     pub fn GetWindowRect(hwnd: HWND, rect: *mut RECT) -> i32;
+    pub fn ClientToScreen(hwnd: HWND, point: *mut POINT) -> i32;
+    pub fn TrackMouseEvent(track: *mut TRACKMOUSEEVENT) -> i32;
     pub fn SetForegroundWindow(hwnd: HWND) -> i32;
+    pub fn FindWindowW(class_name: *const u16, window_name: *const u16) -> HWND;
     pub fn SetWindowRgn(hwnd: HWND, region: HRGN, redraw: i32) -> i32;
     pub fn CreatePopupMenu() -> HMENU;
     pub fn DestroyMenu(menu: HMENU) -> i32;
@@ -285,7 +305,28 @@ unsafe extern "system" {
     pub fn SelectObject(dc: HDC, object: *mut c_void) -> *mut c_void;
     pub fn DeleteObject(object: *mut c_void) -> i32;
     pub fn SetTextAlign(dc: HDC, align: u32) -> u32;
+    pub fn CreatePen(style: i32, width: i32, color: u32) -> *mut c_void;
+    pub fn MoveToEx(dc: HDC, x: i32, y: i32, previous: *mut POINT) -> i32;
+    pub fn LineTo(dc: HDC, x: i32, y: i32) -> i32;
+    pub fn Arc(
+        dc: HDC,
+        left: i32,
+        top: i32,
+        right: i32,
+        bottom: i32,
+        start_x: i32,
+        start_y: i32,
+        end_x: i32,
+        end_y: i32,
+    ) -> i32;
+    pub fn Polygon(dc: HDC, points: *const POINT, count: i32) -> i32;
+    pub fn Polyline(dc: HDC, points: *const POINT, count: i32) -> i32;
+    pub fn Ellipse(dc: HDC, left: i32, top: i32, right: i32, bottom: i32) -> i32;
+    pub fn GetStockObject(index: i32) -> *mut c_void;
 }
+
+pub const PS_SOLID: u32 = 0;
+pub const NULL_BRUSH: i32 = 5;
 
 #[link(name = "kernel32")]
 unsafe extern "system" {
@@ -293,6 +334,14 @@ unsafe extern "system" {
     pub fn LoadLibraryW(path: *const u16) -> HINSTANCE;
     pub fn GetProcAddress(module: HINSTANCE, name: *const u8) -> *mut c_void;
     pub fn FreeLibrary(module: HINSTANCE) -> i32;
+    pub fn CreateMutexW(attributes: *mut c_void, owner: i32, name: *const u16) -> HANDLE;
+    pub fn GetLastError() -> u32;
+    pub fn CloseHandle(handle: HANDLE) -> i32;
+}
+
+#[link(name = "shell32")]
+unsafe extern "system" {
+    pub fn SetCurrentProcessExplicitAppUserModelID(app_id: *const u16) -> HRESULT;
 }
 
 #[link(name = "ole32")]

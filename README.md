@@ -1,10 +1,10 @@
 # alice
 
-**The quiet browser.** A Rust policy engine and a native Windows browser window
-that upgrades, strips and filters a request before it leaves the machine.
+**The quiet browser.** A Rust policy engine and a native browser window that
+upgrades, strips and filters a request before it leaves the machine.
 
 Live site: **the origin in [`origin.txt`](origin.txt)** — the platform URL today, `https://alice.computer` once it is registered and attached.
-Engine: `alice-core 1.0.0` · codename **Aurora** · Windows · macOS · Linux
+Engine: `alice-core 1.0.0` · codename **Aurora** · native window on Windows · portable engine and CLI on macOS, Linux and SteamOS
 
 ---
 
@@ -27,27 +27,33 @@ trust.
 
 ## Status
 
-Engine: complete, tested, benchmarked. 65 tests pass, plus 11 in-app checks and
-a four-check WebView2 traffic proof.
+Engine: complete, tested, benchmarked. 65 tests pass, plus 11 in-app checks, a
+four-check WebView2 traffic proof and a twelve-check find-in-page runtime proof.
 
-Native app: `alice-app.exe` is a Win32 browser window with a dark tab strip,
-toolbar and address bar. Tabs open with **+** or `Ctrl+T`, close with the tab's
-**×**, `Ctrl+W` or a middle-click, and switch by click, `Ctrl+Tab` or
+Native app: `alice-app.exe` is a Win32 browser window with a compact dark tab
+strip, a vector-drawn toolbar (no icon-font dependency), a rounded address bar
+and a Helium-style bookmarks strip. Tabs open with **+** or `Ctrl+T`, close with
+the tab's **×**, `Ctrl+W` or a middle-click, and switch by click, `Ctrl+Tab` or
 `Ctrl+Shift+Tab`. Each tab owns a separate WebView2 controller and page view;
 inactive views are hidden. The app opens on a local New Tab search page, and
 page-focused `Ctrl+L`, `Ctrl+R`, `Ctrl+T`, `Ctrl+W`, `Ctrl+F` and tab cycling
 reach the app through WebView2's accelerator event. `Ctrl+F` (or ⋮ → Find in
 page) opens a rounded find bar with match count, Enter/Shift+Enter stepping and
-Esc to close. It does not hand a URL to another browser and does not reuse
-another vendor's chrome.
+Esc to close. `scripts/test-find.ps1` drives that bar through its real listeners
+and asserts open, count, next, previous and Esc. The app does not hand a URL to
+another browser and does not reuse another vendor's chrome.
 
 All WebView2 traffic shares one `Session`. An installed `WebResourceRequested`
 filter sends every subresource through the engine before WebView2 fetches it;
 top-level `NavigationStarting` events run through the same funnel. The app has
-persistent **bookmarks** (☆ toolbar button or `Ctrl+D`) and **history**
+persistent **bookmarks** (☆ toolbar button or `Ctrl+D`), a **history** page
 (`Ctrl+H`), a native **⋮ menu** with protection toggles, zoom and find-in-page,
-a Settings page, and the site's arc-and-dot Alice mark as the window, shortcut
-and taskbar icon. Because this GNU toolchain
+and a Helium-style Settings page whose switches take effect in place. Every
+permission request — location, notifications, camera, microphone, clipboard,
+sensors — is denied at the WebView2 boundary. A per-user mutex makes Alice
+single-instance: a second launch restores the existing window instead of
+starting a second engine. The site's arc-and-dot Alice mark is the window,
+shortcut and taskbar icon, with no disc or plate behind it. Because this GNU toolchain
 cannot link `windows-rs` (its `raw-dylib` path needs an assembler that rustup
 does not ship), the WebView2 interfaces are declared directly in
 [`crates/alice-app/src/webview2.rs`](crates/alice-app/src/webview2.rs), with
@@ -58,7 +64,10 @@ the per-user or per-machine Edge WebView folder and says how to install it if
 missing. The runtime is not bundled; Alice's 195 KB loader is.
 
 No signed installers are published yet. Alice builds from source in about a
-minute.
+minute. `scripts/install.ps1` adds a per-user Start Menu shortcut and an App
+Paths entry, so **Alice** appears in Start and Windows search and works from
+Win+R without administrator rights. `scripts/update.ps1` pulls, rebuilds and
+reinstalls the same checkout.
 
 ## Quick start
 
@@ -68,8 +77,10 @@ cd alice
 ./scripts/build.sh test        # 65 tests
 ./scripts/build.sh release     # CLI + native app
 ./target/release/alice --self-check
-./scripts/verify.sh            # tests, build, in-app checks, benchmarks, live site
+./scripts/install.ps1          # Start Menu + Windows search, per user
+./scripts/test-find.ps1        # repeatable find-in-page runtime check
 ./scripts/test-traffic.ps1     # WebView2 traffic proof against a local page
+./scripts/update.ps1           # pull, rebuild and reinstall
 ```
 
 Run the app with the shortcut in this folder. With no destination it opens the
@@ -80,17 +91,18 @@ local **New Tab** page; the optional argument opens a URL or search directly.
 - **Alice Browser.vbs** — the same launcher; double-clicking it starts the GUI
   without a terminal window, or pass a destination:
   `wscript "Alice Browser.vbs" https://example.com`.
-- **`target\release\alice-app.exe`** — the GUI itself; use this to pin Alice to
-  the taskbar.
+- **`%LOCALAPPDATA%\Alice\App\Alice.exe`** — the per-user install created by
+  `scripts/install.ps1`; its Start Menu shortcut is what Windows search sees.
 - **Alice Browser.cmd** — a developer fallback that builds in a console window;
   the shortcut does not use it.
 
 The launcher builds `alice-app.exe` if it is missing, then starts the native window.
-The window keeps a normal local WebView2 profile at
-`%LOCALAPPDATA%\Alice\WebView2`; delete that folder to reset the browser.
-Bookmarks, history and protection settings are neighbor files in
-`%LOCALAPPDATA%\Alice` (`bookmarks.tsv`, `history.tsv`, `settings.conf`). The
-`alice` executable is still the audit/self-check CLI and does not open a window.
+The WebView2 profile lives at `%LOCALAPPDATA%\Alice\WebView2` and is erased
+before each launch while **Erase session data** is on (the default), so cookies,
+cache and storage do not survive a restart. Bookmarks, history and settings are
+neighbor files in `%LOCALAPPDATA%\Alice` (`bookmarks.tsv`, `history.tsv`,
+`settings.conf`). The `alice` executable is still the audit/self-check CLI and
+does not open a window.
 
 The earlier app-mode fallback and its seven-day profile pruning remain in the
 CLI for reference, but the native app does not launch Helium, Edge or Chrome.
@@ -113,7 +125,7 @@ securepubads.g.doubleclick.net  BLOCK (ad)       https://securepubads.g.doublecl
 www.google-analytics.com        BLOCK (tracker)  https://www.google-analytics.com/collect?v=1
 cdn.example.net                 ALLOW            https://cdn.example.net/app.js
 
-filter set   273 hosts · 12 cosmetic
+filter set   4,767 hosts · 12 cosmetic
 session      4 requests · 2 blocked · 2 trackers removed · 1 upgraded
 ```
 
@@ -134,9 +146,10 @@ black-boxed, after warm-up.
 
 Each row runs 200,000–2,000,000 iterations after a 10% warm-up; three runs at
 high process priority, median published (`scripts/bench.ps1`). The engine-only
-release binary is 430 KB (440,832 B); the native app is 909,824 B (889 KiB)
-because it embeds the WebView2 loader and the multi-size Alice logo icon. Publish the
-host with any number you quote.
+release binary and the native app embed the filter set, the WebView2 loader and
+the multi-size transparent Alice icon; publish the host with any number you
+quote. The exact sizes are printed by `ls -l target/release/alice*.exe` and
+change with the filter data.
 
 ## The request funnel
 
@@ -145,7 +158,9 @@ In the engine, every request goes through the same five steps, in this order:
 1. **HTTPS upgrade** — before any other component sees the URL.
 2. **Tracking removal** — `utm_*`, `fbclid`, `gclid`, `msclkid`, `mc_eid`,
    `_hsenc`, `igshid` and 40 more, stripped in a single pass.
-3. **Filter decision** — 273 host rules. A two-label gate answers or rejects the
+3. **Filter decision** — 4,767 host rules from uBlock Origin's filters, privacy,
+   badware and resource-abuse lists plus the hand-curated ad and telemetry set.
+   A two-label gate answers or rejects the
    request in one probe; only hosts under a subtree with deeper rules walk the
    suffix chain. No regex, no allocation. `@@||` exceptions win. Documents pass
    ad rules so a deliberate navigation still lands; telemetry is refused at
@@ -172,25 +187,28 @@ nothing.
 | Crash reports | never sent |
 | Account, sign-in, sync | does not exist |
 | Remote search suggestions | not implemented |
-| Third-party cookies | WebView2/Chromium default; not yet enforced by Alice |
+| Third-party cookies | WebView2/Chromium default within a session; profile erased before the next launch |
 | Client hints | removed by the engine for typed navigations; native request interception is partial |
 | Referrer to another site | withheld by the engine for typed navigations; native request interception is partial |
 | Ad/tracker/telemetry subresources | blocked before WebView2 fetches them |
 | Local history and bookmarks | stored only in `%LOCALAPPDATA%\Alice`; never uploaded |
 | Filter-list updates | manual, opt-in, identifier-free |
-| Local profile | `%LOCALAPPDATA%\Alice\WebView2`; delete it to reset |
+| Location, camera, microphone, notifications, clipboard, sensors | denied at the WebView2 permission boundary |
+| Local profile | `%LOCALAPPDATA%\Alice\WebView2`; erased before each launch by default |
 
 Full detail: [`docs/PRIVACY.md`](docs/PRIVACY.md).
 
 ## Design language
 
-Light blue aurora behind acrylic glass. Type is thin — 200 and 300, never bold.
-Every corner is a curve; no squares, no plate behind the mark. The interface
-is one inline document with no web fonts, no icon library and no third-party
-request.
+Deep-space ink with iris and mint light behind smoked glass. Type is thin —
+200 and 300, never bold. Every corner is a curve; no squares, no plate behind
+the mark, and every icon is a stroke or a vector rather than a letter. The
+interface is one inline document with no web fonts, no icon library and no
+third-party request.
 
-The website in [`site/`](site/) is that language applied: one file, inline CSS
-and JS, strict CSP, zero external origins.
+The website in [`site/`](site/) is that language applied: one dark file, inline
+CSS and JS, strict CSP, zero external origins, and a download chooser that reads
+the visitor's OS and architecture locally to recommend the matching target.
 
 ## Project layout
 
@@ -202,15 +220,16 @@ crates/alice-core/       engine, zero dependencies
   src/privacy.rs         de-tracking, headers, partitions
   src/cache.rs           byte-bounded LRU with secure wipe
   src/session.rs         the request funnel
-  assets/blocklist.txt   273 hosts · 12 cosmetic rules
+  assets/blocklist.txt   4,767 hosts · 12 cosmetic rules
   src/bin/alice-bench.rs measurement binary
 crates/alice-app/        native Win32 window + raw WebView2 COM
-  src/main.rs           Windows-only entry point
+  src/main.rs           native window entry point (Windows; engine/CLI portable)
   src/app.rs            window, tabs, menu, bookmarks, history, traffic policy
   src/webview2.rs       environment, per-tab controllers, events
   src/win32.rs          minimal user32/gdi32/ole32 bindings
 crates/alice-shell/      CLI, audit, legacy app-mode launcher
 tests/traffic/           fixture for the WebView2 traffic proof
+tests/find/              fixture for the repeatable find-in-page check
 runtime/                 embedded WebView2Loader.dll, Alice icon + provenance
 site/                    single-file website
 deploy/worker.js         asset worker with strict CSP
@@ -237,6 +256,12 @@ links.
 shipped filter set, so a broken list or regressed funnel fails before a window
 opens.
 
+`scripts/test-find.ps1` launches the release app with `--find-check` against
+`tests/find/index.html`. The app injects the real closed-shadow bar, drives its
+real Ctrl+F and Escape listeners, types a query, steps next twice and previous
+once, and writes the observed count and active index to an isolated profile.
+The script asserts all twelve facts and exits non-zero on a regression.
+
 `scripts/test-traffic.ps1` starts the release app against a local page and
 asserts four runtime facts in its opt-in trace log: an ad subresource, a tracker
 subresource and a telemetry subresource are refused, and a clicked `http://`
@@ -260,7 +285,8 @@ is not at parity. What is still missing:
 - Downloads UI, private windows, session restore and a full settings surface
   beyond the protection toggles.
 - Customizable shortcuts, web apps and bangs.
-- Signed installers, auto-update and default-browser registration.
+- Signed installers, a background update service and default-browser
+  registration. `scripts/update.ps1` is the current repeatable source update.
 - Cosmetic filter updates that do not restart the shell.
 - A fuzzer for `Url::parse` and the filter parser.
 - Session reports that show exactly what was refused, per site.
@@ -280,7 +306,12 @@ is not at parity. What is still missing:
 - Alice does not perform TLS interception and never will.
 - Alice removes profiling surfaces; it does not route traffic through an
   anonymity network and does not claim to defeat a global adversary.
-- The bundled filter set is a curated starter set, not a full EasyList mirror.
+- The bundled filter set is uBlock Origin's host rules compiled into the
+  engine; it is not the full uBO extension, and WebView2 cannot load extensions.
+- The native window is Windows-only in this build. `alice-core` and the `alice`
+  audit/CLI build and run on macOS, Linux and SteamOS; their native window hosts
+  are the next port. The website detects the visitor's OS and architecture and
+  says which target is available.
 - No binaries are published yet.
 
 ## Licence

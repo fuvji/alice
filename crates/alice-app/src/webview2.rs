@@ -39,6 +39,7 @@ pub const EVENT_TITLE_CHANGED: u32 = 4;
 pub const EVENT_NEW_WINDOW: u32 = 5;
 pub const EVENT_ACCELERATOR_KEY: u32 = 6;
 pub const EVENT_WEB_RESOURCE: u32 = 7;
+pub const EVENT_PERMISSION_REQUESTED: u32 = 8;
 
 #[repr(C)]
 pub struct EnvHandlerVtbl {
@@ -148,6 +149,19 @@ pub struct ControllerVtbl {
 }
 
 #[repr(C)]
+pub struct PermissionArgsVtbl {
+    pub query_interface:
+        unsafe extern "system" fn(*mut c_void, *const c_void, *mut *mut c_void) -> Hr,
+    pub add_ref: unsafe extern "system" fn(*mut c_void) -> u32,
+    pub release: unsafe extern "system" fn(*mut c_void) -> u32,
+    pub get_uri: *const c_void,
+    pub get_kind: *const c_void,
+    pub get_is_user_initiated: *const c_void,
+    pub get_state: *const c_void,
+    pub put_state: unsafe extern "system" fn(*mut c_void, i32) -> Hr,
+}
+
+#[repr(C)]
 pub struct SettingsVtbl {
     pub query_interface:
         unsafe extern "system" fn(*mut c_void, *const c_void, *mut *mut c_void) -> Hr,
@@ -205,7 +219,8 @@ pub struct CoreVtbl {
     pub _remove_frame_navigation_completed: *const c_void,
     pub _add_script_dialog_opening: *const c_void,
     pub _remove_script_dialog_opening: *const c_void,
-    pub _add_permission_requested: *const c_void,
+    pub add_permission_requested:
+        unsafe extern "system" fn(*mut c_void, *mut EventHandler, *mut Token) -> Hr,
     pub _remove_permission_requested: *const c_void,
     pub _add_process_failed: *const c_void,
     pub _remove_process_failed: *const c_void,
@@ -583,6 +598,20 @@ pub unsafe fn core_add_web_resource_filter(core: *mut c_void, pattern: &str, con
 pub unsafe fn core_add_web_resource_requested(core: *mut c_void, handler: *mut EventHandler) -> Hr {
     let mut token: Token = 0;
     unsafe { (vtbl::<CoreVtbl>(core).add_web_resource_requested)(core, handler, &mut token) }
+}
+
+pub unsafe fn core_add_permission_requested(core: *mut c_void, handler: *mut EventHandler) -> Hr {
+    let mut token: Token = 0;
+    unsafe { (vtbl::<CoreVtbl>(core).add_permission_requested)(core, handler, &mut token) }
+}
+
+/// COREWEBVIEW2_PERMISSION_STATE_DENY. Every permission prompt a page can
+/// raise — location, notifications, camera, microphone, clipboard, sensors —
+/// is refused without showing UI or asking a remote service.
+pub unsafe fn permission_deny(args: *mut c_void) {
+    unsafe {
+        (vtbl::<PermissionArgsVtbl>(args).put_state)(args, 2);
+    }
 }
 
 pub unsafe fn core_navigate(core: *mut c_void, url: &str) -> Hr {

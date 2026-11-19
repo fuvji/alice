@@ -56,10 +56,14 @@ tab. Closing removes the tab from the vector first, then closes the controller
 and releases its interfaces; the neighbouring tab is activated, and closing
 the last tab closes the window.
 
-The tab strip is painted and hit-tested by Win32, not by a web page. Each tab
-has a close hit box and the strip has a **+** control; middle-click on a tab
-closes it. Tab width shrinks from 220 px toward 64 px as tabs are added, then
-the title is ellipsised.
+The tab strip and toolbar are painted and hit-tested by Win32, not by a web
+page. Each tab has a close hit box and the strip has a **+** control;
+middle-click on a tab closes it. Tab width shrinks from 210 px toward 64 px as
+tabs are added, then the title is ellipsised. Back, forward, reload, bookmark and
+menu are vector icons drawn with GDI lines and polygons, not an icon font, so
+they cannot fall back to tofu boxes on a machine with a different symbol font.
+A compact bookmarks strip sits under the toolbar and is one more painted hit
+region, not another child window.
 
 There are two keyboard paths. Window and address-bar keys go through `WM_KEYDOWN`
 and the edit subclass. Page-focused keys go through
@@ -79,18 +83,30 @@ Find-in-page is a self-contained script injected with
 `ICoreWebView2::ExecuteScript`. It builds a closed-shadow-DOM rounded bar,
 highlights text without touching page styles, reports the match count, and
 steps matches with Enter/Shift+Enter. `Ctrl+F` and the ⋮ menu call the same
-path; Esc removes highlights and the bar.
+path; Esc removes highlights and the bar. `--find-check` injects the same
+script into `tests/find/index.html`, drives its real keyboard listeners, and
+reports the observed state through the document title; a native handler writes
+that JSON and closes the isolated run. `scripts/test-find.ps1` asserts it.
 
 The window owns one `Session`, shared by every tab. Bookmarks (☆/Ctrl+D),
-history (`Ctrl+H`), the native ⋮ menu, protection toggles and zoom are app
-state; bookmarks, history and settings are written to
+history (`Ctrl+H`), the native ⋮ menu, protection toggles, the bookmarks strip
+and zoom are app state; bookmarks, history and settings are written to
 `%LOCALAPPDATA%\Alice` and reloaded on the next launch. Internal
 `alice:bookmarks`, `alice:history` and `alice:settings` pages use the same
-controller and are rendered with `NavigateToString`.
+controller and are rendered with `NavigateToString`. Settings switches are
+`alice:settings?toggle=…` links; navigation is cancelled and the page is
+re-rendered in place, so the settings tab never becomes a failed internal load.
+
+A named per-user mutex makes the app single-instance. A second launch finds the
+existing `AliceNativeWindow`, restores and focuses it, and exits before creating
+a WebView2 environment.
 
 ## The filter engine
 
-Rules are host-anchored, derived from EasyList syntax:
+Rules are host-anchored, derived from EasyList syntax. The generated block
+comes from uBlock Origin's `filters`, `privacy`, `badware` and `resource-abuse`
+lists through `scripts/update-filters.sh`, with redundant subdomains of a
+hand-written rule removed so the first category stays stable:
 
 ```
 ||doubleclick.net^        block the host and every subdomain
@@ -139,8 +155,8 @@ GUI subsystem binary, and the normal shortcut starts it through `wscript`-hosted
 - No account system, no sync, no server component.
 - Session storage is double-keyed by the engine.
 - The native app keeps a local WebView2 profile at
-  `%LOCALAPPDATA%\Alice\WebView2`; delete that folder to reset it. Nothing in
-  that profile is uploaded by Alice.
+  `%LOCALAPPDATA%\Alice\WebView2`. With **Erase session data** on (the default)
+  it is deleted before each launch; nothing in it is uploaded by Alice.
 - Bookmarks and history are plain local files (`bookmarks.tsv`, `history.tsv`),
   written only on this machine; history can be cleared from the menu.
 - The cache overwrites bytes before dropping them.
@@ -170,8 +186,9 @@ engine. That means:
   grouping or hibernation; inactive controllers remain live.
 - There is no password manager, sync, private mode or download manager, and
   WebView2 cannot load arbitrary Chromium extensions.
-- Zoom and the three protection toggles are available; there is no full
-  settings surface for every WebView2 policy.
+- Zoom, five protection switches, ephemeral-profile control and the bookmarks
+  strip are available; there is no full settings surface for every WebView2
+  policy.
 - Alice does not perform TLS interception and never will.
 - A browser is not a sandbox boundary by itself. Alice relies on the OS
   webview's process isolation.

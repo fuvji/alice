@@ -1,38 +1,29 @@
-# Generate runtime/alice.ico from the same arc-and-dot mark used by the site.
-# A small set of 32-bit DIB entries keeps the icon compact and compatible with
-# the Windows/.NET icon decoders used by the shell.
+# Generate runtime/alice.ico from the arc-and-dot mark used across Alice.
+#
+# The mark has no plate, disc or background: every pixel outside the stroke is
+# transparent. A soft dark under-stroke keeps it legible on light taskbars, and
+# the mark itself runs from white to iris so it reads on dark ones too.
 $ErrorActionPreference = "Stop"
 Add-Type -AssemblyName System.Drawing
 
 $root = Split-Path -Parent $PSScriptRoot
 $iconPath = Join-Path $root "runtime\alice.ico"
 $previewPath = Join-Path $root "target\alice-icon-preview.png"
-$sizes = @(16, 32, 48, 256)
+$sizes = @(16, 20, 24, 32, 40, 48, 64, 128, 256)
 $entries = @()
 
 foreach ($size in $sizes) {
     $bmp = New-Object System.Drawing.Bitmap($size, $size, [System.Drawing.Imaging.PixelFormat]::Format32bppArgb)
     $g = [System.Drawing.Graphics]::FromImage($bmp)
     $g.SmoothingMode = [System.Drawing.Drawing2D.SmoothingMode]::AntiAlias
+    $g.PixelOffsetMode = [System.Drawing.Drawing2D.PixelOffsetMode]::HighQuality
     $g.Clear([System.Drawing.Color]::Transparent)
 
-    # A fully rounded dark disc with a quiet aurora edge.
-    $rect = New-Object System.Drawing.Rectangle(0, 0, $size, $size)
-    $bg = New-Object System.Drawing.Drawing2D.LinearGradientBrush(
-        $rect,
-        [System.Drawing.Color]::FromArgb(255, 22, 23, 28),
-        [System.Drawing.Color]::FromArgb(255, 37, 44, 66),
-        55.0
-    )
-    $g.FillEllipse($bg, $rect)
-    $ring = New-Object System.Drawing.Pen([System.Drawing.Color]::FromArgb(190, 111, 124, 255), [Math]::Max(1.0, $size * 0.018))
-    $inset = [Math]::Max(1.0, $size * 0.045)
-    $g.DrawEllipse($ring, [int]$inset, [int]$inset, [int]($size - 2 * $inset), [int]($size - 2 * $inset))
-
-    # Alice's mark: the open arc and satellite dot from the site logo.
-    $scale = $size / 32.0 * 0.62
+    # The 32-unit artwork is centred with a little optical padding.
+    $scale = $size / 32.0 * 0.78
     $ox = ($size - 32.0 * $scale) / 2.0
     $oy = ($size - 32.0 * $scale) / 2.0
+
     $mark = New-Object System.Drawing.Drawing2D.GraphicsPath
     $mark.StartFigure()
     $mark.AddBezier(
@@ -53,18 +44,34 @@ foreach ($size in $sizes) {
         [single]($ox + 18.9 * $scale), [single]($oy + 24.6 * $scale),
         [single]($ox + 14.0 * $scale), [single]($oy + 24.6 * $scale)
     )
-    $markPen = New-Object System.Drawing.Pen([System.Drawing.Color]::FromArgb(255, 244, 248, 255), [Math]::Max(1.1, 1.9 * $scale))
-    $markPen.StartCap = [System.Drawing.Drawing2D.LineCap]::Round
-    $markPen.EndCap = [System.Drawing.Drawing2D.LineCap]::Round
-    $markPen.LineJoin = [System.Drawing.Drawing2D.LineJoin]::Round
-    $g.DrawPath($markPen, $mark)
-    $dotBrush = New-Object System.Drawing.SolidBrush([System.Drawing.Color]::FromArgb(255, 154, 164, 255))
-    $dot = [Math]::Max(1.0, 1.9 * $scale)
+
+    $stroke = [Math]::Max(1.35, 1.95 * $scale)
+    $halo = New-Object System.Drawing.Pen([System.Drawing.Color]::FromArgb(90, 8, 10, 18), ($stroke + [Math]::Max(1.0, 0.9 * $scale)))
+    $halo.StartCap = [System.Drawing.Drawing2D.LineCap]::Round
+    $halo.EndCap = [System.Drawing.Drawing2D.LineCap]::Round
+    $halo.LineJoin = [System.Drawing.Drawing2D.LineJoin]::Round
+    $g.DrawPath($halo, $mark)
+
+    $bounds = New-Object System.Drawing.Rectangle(0, 0, $size, $size)
+    $gradient = New-Object System.Drawing.Drawing2D.LinearGradientBrush(
+        $bounds,
+        [System.Drawing.Color]::FromArgb(255, 255, 255, 255),
+        [System.Drawing.Color]::FromArgb(255, 138, 150, 255),
+        48.0
+    )
+    $pen = New-Object System.Drawing.Pen($gradient, $stroke)
+    $pen.StartCap = [System.Drawing.Drawing2D.LineCap]::Round
+    $pen.EndCap = [System.Drawing.Drawing2D.LineCap]::Round
+    $pen.LineJoin = [System.Drawing.Drawing2D.LineJoin]::Round
+    $g.DrawPath($pen, $mark)
+
+    $dot = [Math]::Max(1.15, 2.1 * $scale)
+    $dotBrush = New-Object System.Drawing.SolidBrush([System.Drawing.Color]::FromArgb(255, 170, 180, 255))
     $g.FillEllipse($dotBrush, [single]($ox + 22.6 * $scale - $dot), [single]($oy + 9.2 * $scale - $dot), [single](2 * $dot), [single](2 * $dot))
     $g.Dispose()
 
-    # Store a 32-bit DIB rather than PNG. Some Windows icon loaders (including
-    # the .NET decoder used by the shell) reject PNG-only ICO files.
+    # Store 32-bit DIB entries rather than PNG. Some Windows icon loaders
+    # (including the .NET decoder used by the shell) reject PNG-only ICO files.
     $rect = New-Object System.Drawing.Rectangle(0, 0, $size, $size)
     $data = $bmp.LockBits($rect, [System.Drawing.Imaging.ImageLockMode]::ReadOnly, [System.Drawing.Imaging.PixelFormat]::Format32bppArgb)
     $stride = $data.Stride
@@ -99,10 +106,10 @@ foreach ($size in $sizes) {
     $bw.Dispose()
     $ms.Dispose()
     $bmp.Dispose()
-    $bg.Dispose()
-    $ring.Dispose()
+    $halo.Dispose()
     $mark.Dispose()
-    $markPen.Dispose()
+    $gradient.Dispose()
+    $pen.Dispose()
     $dotBrush.Dispose()
 }
 
@@ -132,8 +139,7 @@ $bw.Flush()
 $bw.Close()
 $fs.Close()
 
-# Decode the result with the same .NET icon loader the shell uses, and write a
-# preview for a human to inspect.
+# Decode with the same .NET icon loader the shell uses and write a preview.
 New-Item -ItemType Directory -Force (Split-Path -Parent $previewPath) | Out-Null
 $icon = New-Object System.Drawing.Icon($iconPath, 256, 256)
 $preview = $icon.ToBitmap()
