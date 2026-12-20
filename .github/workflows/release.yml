@@ -1,0 +1,107 @@
+name: release
+
+# Push a version tag (for example v1.0.0) to build, test, package and publish
+# the Windows downloads. A manual dispatch builds and checks the artifacts
+# without publishing a release.
+on:
+  push:
+    tags: ["v*"]
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  windows:
+    name: Windows x64 setup and portable builds
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+
+      - name: Test
+        run: cargo test --workspace --release
+
+      - name: Build release
+        run: cargo build --release --workspace
+
+      - name: Engine self-check
+        run: .\target\release\alice.exe --self-check
+
+      - name: Install Inno Setup
+        run: choco install innosetup --no-progress -y
+
+      - name: Package downloads and checksums
+        shell: pwsh
+        run: ./scripts/package.ps1 -SkipBuild
+
+      - name: Verify downloads
+        shell: pwsh
+        run: |
+          $files = @(
+            "dist/Alice-Setup.exe",
+            "dist/Alice-Portable.exe",
+            "dist/Alice-Portable.zip",
+            "dist/alice-cli.exe",
+            "dist/SHA256SUMS.txt"
+          )
+          foreach ($file in $files) {
+            if (-not (Test-Path $file)) { throw "missing release file: $file" }
+          }
+          & .\dist\alice-cli.exe --self-check
+          if ($LASTEXITCODE -ne 0) { throw "packaged CLI self-check failed" }
+          Get-Content .\dist\SHA256SUMS.txt
+
+      - name: Smoke-test the installer
+        shell: pwsh
+        run: |
+          $dir = Join-Path $env:TEMP ("alice-setup-" + [guid]::NewGuid().ToString("N"))
+          $setup = Start-Process -FilePath "dist/Alice-Setup.exe" -ArgumentList @("/VERYSILENT", "/SUPPRESSMSGBOXES", "/NORESTART", "/DIR=$dir", "/TASKS=desktopicon") -Wait -PassThru
+          if ($setup.ExitCode -ne 0) { throw "installer exit code $($setup.ExitCode)" }
+          foreach ($name in @("Alice.exe", "alice-cli.exe", "alice.ico", "unins000.exe")) {
+            if (-not (Test-Path (Join-Path $dir $name))) { throw "installed file missing: $name" }
+          }
+          $desktop = [Environment]::GetFolderPath("Desktop")
+          if (-not (Test-Path (Join-Path $desktop "Alice.lnk"))) { throw "desktop shortcut was not created" }
+          & (Join-Path $dir "alice-cli.exe") --version
+          $uninstall = Start-Process -FilePath (Join-Path $dir "unins000.exe") -ArgumentList @("/VERYSILENT", "/SUPPRESSMSGBOXES", "/NORESTART") -Wait -PassThru
+          if ($uninstall.ExitCode -ne 0) { throw "uninstaller exit code $($uninstall.ExitCode)" }
+          Remove-Item (Join-Path $desktop "Alice.lnk") -Force -ErrorAction SilentlyContinue
+
+      - name: Upload artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: windows-x64
+          if-no-files-found: error
+          path: |
+            dist/Alice-Setup.exe
+            dist/Alice-Portable.exe
+            dist/Alice-Portable.zip
+            dist/alice-cli.exe
+            dist/SHA256SUMS.txt
+
+      - name: Publish GitHub release
+        if: startsWith(github.ref, 'refs/tags/')
+        shell: pwsh
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          $tag = "$env:GITHUB_REF_NAME"
+          $files = @(
+            "dist/Alice-Setup.exe",
+            "dist/Alice-Portable.exe",
+            "dist/Alice-Portable.zip",
+            "dist/alice-cli.exe",
+            "dist/SHA256SUMS.txt"
+          )
+          $notes = "CHANGELOG.md"
+          if (Test-Path $notes) {
+            gh release create $tag @files --title "Alice $tag" --notes-file $notes
+          } else {
+            gh release create $tag @files --title "Alice $tag" --generate-notes
+          }
+          if ($LASTEXITCODE -ne 0) { throw "gh release create failed" }

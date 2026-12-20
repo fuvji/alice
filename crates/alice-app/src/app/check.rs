@@ -213,7 +213,7 @@ pub(super) unsafe fn on_tick(app: &mut App) {
     let elapsed = now.saturating_sub(since);
     match stage {
         IdleStage::Warmup if elapsed >= IDLE_WARMUP_MS => {
-            // Simulate an expired grace period instead of waiting 90 s.
+            // Simulate an expired grace period instead of waiting 30 s.
             if let Some(index) = tab_index(app, first_id) {
                 app.tabs[index].last_active = now.saturating_sub(SLEEP_FOREGROUND_MS + 1);
             }

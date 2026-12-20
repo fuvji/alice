@@ -111,6 +111,10 @@ pub struct DRAWITEMSTRUCT {
 pub const CS_HREDRAW: u32 = 0x0002;
 pub const CS_VREDRAW: u32 = 0x0001;
 pub const WS_OVERLAPPEDWINDOW: u32 = 0x00CF_0000;
+pub const WS_POPUP: u32 = 0x8000_0000;
+pub const WS_CAPTION: u32 = 0x00C0_0000;
+pub const WS_SYSMENU: u32 = 0x0008_0000;
+pub const WS_EX_DLGMODALFRAME: u32 = 0x0000_0001;
 pub const WS_CHILD: u32 = 0x4000_0000;
 pub const WS_CLIPSIBLINGS: u32 = 0x0400_0000;
 pub const WS_VISIBLE: u32 = 0x1000_0000;
@@ -131,6 +135,7 @@ pub const WM_SETFOCUS: u32 = 0x0007;
 pub const WM_KILLFOCUS: u32 = 0x0008;
 pub const WM_PAINT: u32 = 0x000F;
 pub const WM_CLOSE: u32 = 0x0010;
+pub const WM_ERASEBKGND: u32 = 0x0014;
 pub const WM_GETMINMAXINFO: u32 = 0x0024;
 pub const WM_NULL: u32 = 0x0000;
 pub const WM_DRAWITEM: u32 = 0x002B;
@@ -139,9 +144,18 @@ pub const WM_KEYDOWN: u32 = 0x0100;
 pub const WM_CHAR: u32 = 0x0102;
 pub const WM_LBUTTONDOWN: u32 = 0x0201;
 pub const WM_LBUTTONUP: u32 = 0x0202;
+pub const WM_RBUTTONDOWN: u32 = 0x0204;
+pub const WM_RBUTTONUP: u32 = 0x0205;
 pub const WM_MOUSEMOVE: u32 = 0x0200;
 pub const WM_MOUSELEAVE: u32 = 0x02A3;
 pub const WM_MBUTTONDOWN: u32 = 0x0207;
+pub const WM_CONTEXTMENU: u32 = 0x007B;
+pub const WM_CTLCOLORSTATIC: u32 = 0x0138;
+pub const WM_CUT: u32 = 0x0300;
+pub const WM_COPY: u32 = 0x0301;
+pub const WM_PASTE: u32 = 0x0302;
+pub const WM_CLEAR: u32 = 0x0303;
+pub const WM_UNDO: u32 = 0x0304;
 pub const WM_SETFONT: u32 = 0x0030;
 pub const WM_SETICON: u32 = 0x0080;
 pub const WM_CTLCOLOREDIT: u32 = 0x0133;
@@ -163,6 +177,9 @@ pub const DT_VCENTER: u32 = 0x0004;
 pub const DT_SINGLELINE: u32 = 0x0020;
 pub const DT_LEFT: u32 = 0x0000;
 pub const DT_END_ELLIPSIS: u32 = 0x8000;
+pub const DT_NOPREFIX: u32 = 0x0800;
+pub const CF_UNICODETEXT: u32 = 13;
+pub const GMEM_MOVEABLE: u32 = 0x0002;
 
 pub const VK_LBUTTON: i32 = 0x01;
 pub const VK_RETURN: i32 = 0x0D;
@@ -267,6 +284,12 @@ unsafe extern "system" {
     pub fn GetWindowRect(hwnd: HWND, rect: *mut RECT) -> i32;
     pub fn ClientToScreen(hwnd: HWND, point: *mut POINT) -> i32;
     pub fn TrackMouseEvent(track: *mut TRACKMOUSEEVENT) -> i32;
+    pub fn AdjustWindowRectEx(rect: *mut RECT, style: u32, menu: i32, ex_style: u32) -> i32;
+    pub fn IsDialogMessageW(hwnd: HWND, msg: *mut MSG) -> i32;
+    pub fn OpenClipboard(owner: HWND) -> i32;
+    pub fn EmptyClipboard() -> i32;
+    pub fn SetClipboardData(format: u32, data: HANDLE) -> HANDLE;
+    pub fn CloseClipboard() -> i32;
     pub fn SetForegroundWindow(hwnd: HWND) -> i32;
     pub fn FindWindowW(class_name: *const u16, window_name: *const u16) -> HWND;
     pub fn SetWindowRgn(hwnd: HWND, region: HRGN, redraw: i32) -> i32;
@@ -333,6 +356,10 @@ unsafe extern "system" {
     pub fn CloseHandle(handle: HANDLE) -> i32;
     pub fn GetTickCount() -> u32;
     pub fn GetTickCount64() -> u64;
+    pub fn GlobalAlloc(flags: u32, bytes: usize) -> HANDLE;
+    pub fn GlobalLock(handle: HANDLE) -> *mut c_void;
+    pub fn GlobalUnlock(handle: HANDLE) -> i32;
+    pub fn GlobalFree(handle: HANDLE) -> HANDLE;
 }
 
 #[link(name = "shell32")]

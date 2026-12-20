@@ -1,0 +1,611 @@
+//! Native bookmark actions: right-click menu, clipboard copy and edit dialog.
+//!
+//! The bookmarks bar is painted by the main window, so the hit test uses the
+//! same `book_hits` geometry as paint. Editing opens one small dark modal
+//! window with two native EDIT controls; no web page or extra controller is
+//! created for it.
+
+use std::ffi::c_void;
+use std::ptr;
+
+use alice_core::{engine, resolve, resolve_with, Resolution};
+
+use super::*;
+
+const BMENU_OPEN: usize = 301;
+const BMENU_COPY: usize = 302;
+const BMENU_EDIT: usize = 303;
+const BMENU_DELETE: usize = 304;
+const ID_BOOKMARK_SAVE: usize = 1;
+const ID_BOOKMARK_CANCEL: usize = 2;
+const WM_APP_CLOSE_DIALOG: u32 = 0x8007;
+
+struct BookmarkDialog {
+    index: usize,
+    title_edit: HWND,
+    url_edit: HWND,
+    save: HWND,
+    cancel: HWND,
+    saved: bool,
+    result: Option<(String, String)>,
+}
+
+static mut DIALOG: *mut BookmarkDialog = ptr::null_mut();
+
+/// Return the bookmark index under a client point on the bookmarks bar, or
+/// `None` when the point is outside a chip.
+pub(super) fn bookmark_index_at(app: &App, x: i32, y: i32, width: i32) -> Option<usize> {
+    let top = scaled(app, TABS) + scaled(app, TOOLBAR);
+    if y < top || y >= top + scaled(app, BOOKS) {
+        return None;
+    }
+    book_hits(app, width)
+        .iter()
+        .position(|hit| x >= hit.rect.left && x < hit.rect.right && y >= hit.rect.top && y < hit.rect.bottom)
+}
+
+/// Normalize a user-typed bookmark address. Bare hosts become HTTPS URLs;
+/// search phrases and non-web schemes are rejected.
+pub(super) fn normalize_bookmark_url(input: &str) -> Option<String> {
+    let text = input.trim();
+    if text.is_empty() {
+        return None;
+    }
+    match resolve_with(text, engine("ddg"))? {
+        Resolution::Navigate(url) if url.scheme == "http" || url.scheme == "https" => {
+            Some(url.to_string())
+        }
+        _ => None,
+    }
+}
+
+fn delete_bookmark(app: &mut App, index: usize) {
+    if index >= app.bookmarks.len() {
+        return;
+    }
+    let removed = app.bookmarks.remove(index);
+    save_bookmarks(&app.bookmarks);
+    log(&format!("bookmark deleted · {}", removed.url));
+    unsafe {
+        update_star(app);
+        InvalidateRect(app.hwnd, ptr::null(), 0);
+    }
+}
+
+fn copy_to_clipboard(text: &str) -> bool {
+    let units: Vec<u16> = text.encode_utf16().chain(std::iter::once(0)).collect();
+    let bytes = units.len() * std::mem::size_of::<u16>();
+    unsafe {
+        if OpenClipboard(ptr::null_mut()) == 0 {
+            return false;
+        }
+        let ok = if EmptyClipboard() != 0 {
+            let memory = GlobalAlloc(GMEM_MOVEABLE, bytes);
+            if memory.is_null() {
+                false
+            } else {
+                let target = GlobalLock(memory) as *mut u16;
+                if target.is_null() {
+                    GlobalFree(memory);
+                    false
+                } else {
+                    ptr::copy_nonoverlapping(units.as_ptr(), target, units.len());
+                    GlobalUnlock(memory);
+                    if SetClipboardData(CF_UNICODETEXT, memory).is_null() {
+                        GlobalFree(memory);
+                        false
+                    } else {
+                        true
+                    }
+                }
+            }
+        } else {
+            false
+        };
+        CloseClipboard();
+        ok
+    }
+}
+
+/// Right-click menu for one bookmark chip on the always-on bookmarks bar.
+pub(super) unsafe fn show_bookmark_menu(app: &mut App, index: usize, x: i32, y: i32) {
+    let Some(bookmark) = app.bookmarks.get(index).cloned() else {
+        return;
+    };
+    unsafe {
+        let menu = CreatePopupMenu();
+        if menu.is_null() {
+            return;
+        }
+        let add = |id: usize, label: &str| {
+            let text = wide(label);
+            AppendMenuW(menu, MF_STRING, id, text.as_ptr());
+        };
+        add(BMENU_OPEN, "Open bookmark");
+        add(BMENU_COPY, "Copy link");
+        AppendMenuW(menu, MF_SEPARATOR, 0, ptr::null());
+        add(BMENU_EDIT, "Edit bookmark…");
+        add(BMENU_DELETE, "Delete bookmark");
+        SetForegroundWindow(app.hwnd);
+        let command = TrackPopupMenu(
+            menu,
+            TPM_RETURNCMD | TPM_RIGHTBUTTON,
+            x,
+            y,
+            0,
+            app.hwnd,
+            ptr::null(),
+        );
+        DestroyMenu(menu);
+        PostMessageW(app.hwnd, WM_NULL, 0, 0);
+        match command as usize {
+            BMENU_OPEN => {
+                if let Some(resolution) = resolve(&bookmark.url) {
+                    let url = match resolution {
+                        Resolution::Navigate(url) => url,
+                        Resolution::Search { url, .. } => url,
+                    };
+                    navigate_url(app, &url);
+                }
+            }
+            BMENU_COPY => {
+                log(&format!("bookmark copied · {}", bookmark.url));
+                let _ = copy_to_clipboard(&bookmark.url);
+            }
+            BMENU_EDIT => edit_bookmark_dialog(app, index, x, y),
+            BMENU_DELETE => delete_bookmark(app, index),
+            _ => {}
+        }
+    }
+}
+
+unsafe fn register_dialog_class() -> bool {
+    static mut REGISTERED: bool = false;
+    unsafe {
+        if REGISTERED {
+            return true;
+        }
+        let instance = GetModuleHandleW(ptr::null());
+        let class_name = wide("AliceBookmarkDialog");
+        let brush = CreateSolidBrush(BG);
+        let class = WNDCLASSW {
+            style: CS_HREDRAW | CS_VREDRAW,
+            lpfnWndProc: Some(dialog_proc),
+            cb_cls_extra: 0,
+            cb_wnd_extra: 0,
+            h_instance: instance,
+            h_icon: ptr::null_mut(),
+            h_cursor: LoadCursorW(ptr::null_mut(), IDC_ARROW),
+            hbr_background: brush,
+            lpsz_menu_name: ptr::null(),
+            lpsz_class_name: class_name.as_ptr(),
+        };
+        if RegisterClassW(&class) == 0 {
+            return false;
+        }
+        REGISTERED = true;
+        true
+    }
+}
+
+struct DialogLayout {
+    title: RECT,
+    url: RECT,
+    cancel: RECT,
+    save: RECT,
+    label_width: i32,
+}
+
+fn dialog_layout(dpi: u32, width: i32, height: i32) -> DialogLayout {
+    let scale = |value: i32| (value * dpi as i32 / 96).max(1);
+    let pad = scale(24);
+    let field_height = scale(30);
+    let inner_width = (width - 2 * pad).max(scale(160));
+    let title_top = scale(42);
+    let url_top = title_top + field_height + scale(36);
+    let button_height = scale(32);
+    let button_width = scale(92);
+    let gap = scale(10);
+    let save = RECT {
+        left: width - pad - button_width,
+        top: height - scale(24) - button_height,
+        right: width - pad,
+        bottom: height - scale(24),
+    };
+    let cancel = RECT {
+        left: save.left - gap - button_width,
+        top: save.top,
+        right: save.left - gap,
+        bottom: save.bottom,
+    };
+    DialogLayout {
+        title: RECT {
+            left: pad,
+            top: title_top,
+            right: pad + inner_width,
+            bottom: title_top + field_height,
+        },
+        url: RECT {
+            left: pad,
+            top: url_top,
+            right: pad + inner_width,
+            bottom: url_top + field_height,
+        },
+        cancel,
+        save,
+        label_width: inner_width,
+    }
+}
+
+fn draw_field_outline(dc: HDC, rect: &RECT, color: HBRUSH) {
+    unsafe {
+        let line = 1;
+        let top = RECT { left: rect.left - line, top: rect.top - line, right: rect.right + line, bottom: rect.top };
+        let bottom = RECT { left: rect.left - line, top: rect.bottom, right: rect.right + line, bottom: rect.bottom + line };
+        let left = RECT { left: rect.left - line, top: rect.top, right: rect.left, bottom: rect.bottom };
+        let right = RECT { left: rect.right, top: rect.top, right: rect.right + line, bottom: rect.bottom };
+        FillRect(dc, &top, color);
+        FillRect(dc, &bottom, color);
+        FillRect(dc, &left, color);
+        FillRect(dc, &right, color);
+    }
+}
+
+fn create_child(
+    class: &str,
+    text: &str,
+    style: u32,
+    rect: &RECT,
+    parent: HWND,
+    id: usize,
+    font: HFONT,
+) -> HWND {
+    unsafe {
+        let instance = GetModuleHandleW(ptr::null());
+        let class = wide(class);
+        let text = wide(text);
+        let child = CreateWindowExW(
+            0,
+            class.as_ptr(),
+            text.as_ptr(),
+            style,
+            rect.left,
+            rect.top,
+            (rect.right - rect.left).max(1),
+            (rect.bottom - rect.top).max(1),
+            parent,
+            id as HMENU,
+            instance,
+            ptr::null_mut(),
+        );
+        if !child.is_null() {
+            SendMessageW(child, WM_SETFONT, font as WPARAM, 1);
+        }
+        child
+    }
+}
+
+/// Open a dark modal window for one bookmark. Saving normalizes the address,
+/// updates the vector and rewrites `bookmarks.tsv` immediately.
+pub(super) unsafe fn edit_bookmark_dialog(app: &mut App, index: usize, x: i32, y: i32) {
+    let Some(bookmark) = app.bookmarks.get(index).cloned() else {
+        return;
+    };
+    if !unsafe { register_dialog_class() } {
+        return;
+    }
+    unsafe {
+        let dpi = app.dpi.max(96);
+        let layout = dialog_layout(dpi, scaled(app, 470), scaled(app, 218));
+        let pad = scaled(app, 24);
+        let title_label = RECT {
+            left: pad,
+            top: scaled(app, 20),
+            right: pad + layout.label_width,
+            bottom: scaled(app, 38),
+        };
+        let url_label = RECT {
+            left: pad,
+            top: title_label.bottom + scaled(app, 28),
+            right: pad + layout.label_width,
+            bottom: title_label.bottom + scaled(app, 46),
+        };
+
+        let mut client = RECT {
+            left: 0,
+            top: 0,
+            right: layout.title.right + pad,
+            bottom: layout.save.bottom + scaled(app, 24),
+        };
+        let style = WS_POPUP | WS_CAPTION | WS_SYSMENU;
+        AdjustWindowRectEx(&mut client, style, 0, 0);
+        let width = client.right - client.left;
+        let height = client.bottom - client.top;
+
+        let mut owner: RECT = std::mem::zeroed();
+        GetWindowRect(app.hwnd, &mut owner);
+        let mut left = owner.left + (owner.right - owner.left - width) / 2;
+        let mut top = owner.top + (owner.bottom - owner.top - height) / 2;
+        if x != 0 || y != 0 {
+            // Keep the dialog near the click, but fully on screen.
+            left = x - width / 2;
+            top = y - height - 12;
+        }
+        let instance = GetModuleHandleW(ptr::null());
+        let class_name = wide("AliceBookmarkDialog");
+        let title = wide("Edit bookmark");
+        let dialog = CreateWindowExW(
+            WS_EX_DLGMODALFRAME,
+            class_name.as_ptr(),
+            title.as_ptr(),
+            style | WS_VISIBLE,
+            left,
+            top,
+            width,
+            height,
+            app.hwnd,
+            ptr::null_mut(),
+            instance,
+            ptr::null_mut(),
+        );
+        if dialog.is_null() {
+            return;
+        }
+        dark_frame(dialog);
+
+        let state = Box::new(BookmarkDialog {
+            index,
+            title_edit: ptr::null_mut(),
+            url_edit: ptr::null_mut(),
+            save: ptr::null_mut(),
+            cancel: ptr::null_mut(),
+            saved: false,
+            result: None,
+        });
+        let state_ptr = Box::into_raw(state);
+        DIALOG = state_ptr;
+
+        let title_edit = create_child(
+            "EDIT",
+            &bookmark.title,
+            WS_CHILD | WS_VISIBLE | WS_TABSTOP | ES_AUTOHSCROLL,
+            &layout.title,
+            dialog,
+            11,
+            app.font_ui,
+        );
+        let url_edit = create_child(
+            "EDIT",
+            &bookmark.url,
+            WS_CHILD | WS_VISIBLE | WS_TABSTOP | ES_AUTOHSCROLL,
+            &layout.url,
+            dialog,
+            12,
+            app.font_ui,
+        );
+        let cancel = create_child(
+            "BUTTON",
+            "Cancel",
+            WS_CHILD | WS_VISIBLE | WS_TABSTOP | BS_OWNERDRAW,
+            &layout.cancel,
+            dialog,
+            ID_BOOKMARK_CANCEL,
+            app.font_ui,
+        );
+        let save = create_child(
+            "BUTTON",
+            "Save",
+            WS_CHILD | WS_VISIBLE | WS_TABSTOP | BS_OWNERDRAW,
+            &layout.save,
+            dialog,
+            ID_BOOKMARK_SAVE,
+            app.font_ui,
+        );
+        (*state_ptr).title_edit = title_edit;
+        (*state_ptr).url_edit = url_edit;
+        (*state_ptr).cancel = cancel;
+        (*state_ptr).save = save;
+        let _ = (title_label, url_label);
+
+        ShowWindow(dialog, SW_SHOW);
+        EnableWindow(app.hwnd, 0);
+        SetForegroundWindow(dialog);
+        SetFocus(title_edit);
+        SendMessageW(title_edit, EM_SETSEL, 0, -1);
+        InvalidateRect(dialog, ptr::null(), 1);
+
+        let mut msg: MSG = std::mem::zeroed();
+        while IsWindow(dialog) != 0 && GetMessageW(&mut msg, ptr::null_mut(), 0, 0) > 0 {
+            if msg.message == WM_KEYDOWN {
+                let key = msg.w_param as i32;
+                if key == VK_RETURN {
+                    save_dialog(dialog);
+                    continue;
+                }
+                if key == VK_ESCAPE {
+                    DestroyWindow(dialog);
+                    continue;
+                }
+            }
+            if IsDialogMessageW(dialog, &mut msg) == 0 {
+                TranslateMessage(&msg);
+                DispatchMessageW(&msg);
+            }
+        }
+
+        let state = Box::from_raw(DIALOG);
+        DIALOG = ptr::null_mut();
+        if IsWindow(dialog) != 0 {
+            DestroyWindow(dialog);
+        }
+        EnableWindow(app.hwnd, 1);
+        SetForegroundWindow(app.hwnd);
+        if state.saved {
+            if let Some((title, url)) = state.result {
+                if let Some(slot) = app.bookmarks.get_mut(state.index) {
+                    *slot = Bookmark {
+                        title,
+                        url: url.clone(),
+                    };
+                    save_bookmarks(&app.bookmarks);
+                    log(&format!("bookmark edited · {url}"));
+                    update_star(app);
+                    InvalidateRect(app.hwnd, ptr::null(), 0);
+                }
+            }
+        }
+    }
+}
+
+unsafe fn save_dialog(dialog: HWND) {
+    if DIALOG.is_null() {
+        return;
+    }
+    unsafe {
+        let state = &mut *DIALOG;
+        let raw_url = get_text(state.url_edit);
+        let Some(url) = normalize_bookmark_url(&raw_url) else {
+            let text = wide("Enter a valid web address, for example example.com.");
+            let title = wide("Edit bookmark");
+            MessageBoxW(dialog, text.as_ptr(), title.as_ptr(), MB_OK | MB_ICONERROR);
+            SetFocus(state.url_edit);
+            SendMessageW(state.url_edit, EM_SETSEL, 0, -1);
+            return;
+        };
+        let raw_title = get_text(state.title_edit);
+        let title = if raw_title.trim().is_empty() {
+            url.clone()
+        } else {
+            raw_title.trim().to_string()
+        };
+        state.result = Some((title, url));
+        state.saved = true;
+        DestroyWindow(dialog);
+    }
+}
+
+unsafe extern "system" fn dialog_proc(
+    hwnd: HWND,
+    msg: u32,
+    w: WPARAM,
+    l: LPARAM,
+) -> LRESULT {
+    unsafe {
+        match msg {
+            WM_PAINT => {
+                let mut paint: PAINTSTRUCT = std::mem::zeroed();
+                let dc = BeginPaint(hwnd, &mut paint);
+                if !dc.is_null() && !APP.is_null() {
+                    let app = app();
+                    let mut client: RECT = std::mem::zeroed();
+                    GetClientRect(hwnd, &mut client);
+                    FillRect(dc, &client, app.brush_bg);
+                    let layout = dialog_layout(app.dpi.max(96), client.right, client.bottom);
+                    let pad = scaled(app, 24);
+                    draw_field_outline(dc, &layout.title, app.brush_line);
+                    draw_field_outline(dc, &layout.url, app.brush_line);
+                    let old = SelectObject(dc, app.font_ui as *mut c_void);
+                    SetBkMode(dc, 1);
+                    SetTextColor(dc, TEXT_DIM);
+                    let title_label = wide("Title");
+                    let url_label = wide("Address");
+                    let field_h = scaled(app, 18);
+                    let mut title_rect = RECT {
+                        left: pad,
+                        top: scaled(app, 18),
+                        right: client.right - pad,
+                        bottom: scaled(app, 18) + field_h,
+                    };
+                    let mut url_rect = RECT {
+                        left: pad,
+                        top: layout.url.top - field_h - scaled(app, 8),
+                        right: client.right - pad,
+                        bottom: layout.url.top - scaled(app, 8),
+                    };
+                    DrawTextW(
+                        dc,
+                        title_label.as_ptr(),
+                        -1,
+                        &mut title_rect,
+                        DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX,
+                    );
+                    DrawTextW(
+                        dc,
+                        url_label.as_ptr(),
+                        -1,
+                        &mut url_rect,
+                        DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX,
+                    );
+                    SelectObject(dc, old);
+                    EndPaint(hwnd, &paint);
+                }
+                0
+            }
+            WM_ERASEBKGND => 1,
+            WM_CTLCOLOREDIT => {
+                if APP.is_null() {
+                    return DefWindowProcW(hwnd, msg, w, l);
+                }
+                let dc = w as HDC;
+                SetTextColor(dc, TEXT);
+                SetBkColor(dc, FIELD_BG);
+                app().brush_field as LRESULT
+            }
+            WM_DRAWITEM => {
+                if l == 0 || APP.is_null() {
+                    return 0;
+                }
+                let draw = &*(l as *const DRAWITEMSTRUCT);
+                let app = app();
+                let save = draw.ctl_id as usize == ID_BOOKMARK_SAVE;
+                let pressed = draw.item_state & ODS_SELECTED != 0;
+                let brush = if save {
+                    app.brush_accent
+                } else if pressed {
+                    app.brush_hot
+                } else {
+                    app.brush_button
+                };
+                fill_round(draw.hdc, &draw.rc_item, brush, scaled(app, 10));
+                let old = SelectObject(draw.hdc, app.font_ui as *mut c_void);
+                SetBkMode(draw.hdc, 1);
+                SetTextColor(
+                    draw.hdc,
+                    if save { rgb(0x0e, 0x0f, 0x14) } else { TEXT },
+                );
+                let label = if save { wide("Save") } else { wide("Cancel") };
+                let mut rect = draw.rc_item;
+                DrawTextW(
+                    draw.hdc,
+                    label.as_ptr(),
+                    -1,
+                    &mut rect,
+                    DT_CENTER | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX,
+                );
+                SelectObject(draw.hdc, old);
+                1
+            }
+            WM_COMMAND => {
+                let id = (w & 0xffff) as usize;
+                let code = ((l >> 16) & 0xffff) as u16;
+                if code == BN_CLICKED {
+                    if id == ID_BOOKMARK_SAVE {
+                        save_dialog(hwnd);
+                    } else if id == ID_BOOKMARK_CANCEL {
+                        DestroyWindow(hwnd);
+                    }
+                }
+                0
+            }
+            WM_CLOSE => {
+                DestroyWindow(hwnd);
+                0
+            }
+            WM_APP_CLOSE_DIALOG => {
+                DestroyWindow(hwnd);
+                0
+            }
+            _ => DefWindowProcW(hwnd, msg, w, l),
+        }
+    }
+}

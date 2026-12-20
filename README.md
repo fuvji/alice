@@ -27,27 +27,36 @@ trust.
 
 ## Status
 
-Engine: complete, tested, benchmarked. 85 workspace tests pass, plus 14 in-app
+Engine: complete, tested, benchmarked. 87 workspace tests pass, plus 14 in-app
 checks and five live WebView2 proofs: header shaping (13 checks), traffic
 filtering (4 checks), find-in-page (12 checks), tab suspend and resume (13
 checks) and cosmetic-rule hiding (8 checks).
 
-Native app: `alice-app.exe` is a Win32 browser window with a compact dark tab
-strip, anti-aliased thin-line icons (no icon-font dependency), a rounded address
-bar that highlights on focus and hands focus back to the page after a search,
-rounded window corners and an always-on bookmarks bar. Tabs open with **+** or `Ctrl+T`, close with
-the tab's **×**, `Ctrl+W` or a middle-click, and switch by click, `Ctrl+Tab` or
-`Ctrl+Shift+Tab`. Each tab owns a separate WebView2 controller and page view;
-inactive views are hidden, placed on WebView2's low memory target and, after a
-short grace period, suspended with `TrySuspend` so their scripts stop and
-their renderer memory is released. Suspension starts after 15 s while Alice is
-minimized, in the background or the user has been idle for a minute, and after
-90 s for a background tab in a foreground window; activating a tab resumes it
-in place. `Ctrl+Shift+T` reopens the last closed tab. The app opens on a local
-New Tab search page served by the selected engine — DuckDuckGo by default,
-switchable in Settings to Brave, Startpage, Google or Bing — and `!bangs`
-(`!gh`, `!w`, `!yt`, `!so`, `!npm`, `!crates`, `!mdn`, `!aw`, `!osm`, `!g`,
-`!ddg`, `!b`, `!sp`, `!bing`) resolve locally with no search round-trip.
+Native app: `alice-app.exe` is a Win32 browser window with a compact dark-only
+tab strip, anti-aliased thin-line icons (no icon-font dependency), a rounded
+address bar that highlights on focus and hands focus back to the page after a
+search, rounded window corners, dark native popup menus and an always-on
+bookmarks bar. Tabs open with **+** or `Ctrl+T`, close with the tab's **×**,
+`Ctrl+W` or a middle-click, and switch by click, `Ctrl+Tab` or `Ctrl+Shift+Tab`.
+Each tab owns a separate WebView2 controller and page view; inactive views are
+hidden, placed on WebView2's low memory target and, after a short grace period,
+suspended with `TrySuspend` so their scripts stop and their renderer memory is
+released. A hidden tab sleeps after 30 s in a foreground window and 3 s in the
+background. After 3 s minimized or in the background, or 30 s of user idle,
+Alice enters full rest: every controller, including the active one, is hidden
+and suspended, then resumed in place when the window is activated or input
+returns. `Ctrl+Shift+T` reopens the last closed tab.
+
+Right-click a bookmark chip to open it, copy its link, edit its title and
+address in a dark dialog, or delete it; the edit is saved immediately. Right-click
+the address bar for Undo, Cut, Copy, Paste, Delete and Select all. `Ctrl+A`
+selects all, `Ctrl+L` or `Ctrl+K` focuses the bar, and Esc restores the current
+address. The app opens on a local New Tab search page served by the selected
+engine — DuckDuckGo by default, switchable with direct engine chips in Settings
+to Brave, Startpage, Google or Bing. New Tab has no quick links; its search box
+and the address bar resolve URLs, bare hosts, localhost, search queries and
+local `!bangs` (`!gh`, `!w`, `!yt`, `!so`, `!npm`, `!crates`, `!mdn`, `!aw`,
+`!osm`, `!g`, `!ddg`, `!b`, `!sp`, `!bing`) without a search round-trip.
 Page-focused `Ctrl+L`, `Ctrl+R`, `Ctrl+T`, `Ctrl+Shift+T`, `Ctrl+W`, `Ctrl+F`
 and tab cycling reach the app through WebView2's accelerator event. `Ctrl+F` (or ⋮ → Find in
 page) opens a rounded find bar with match count, Enter/Shift+Enter stepping and
@@ -63,15 +72,20 @@ requests — and injects the generic plus site-scoped cosmetic rules after each
 document commits, so cookie notices and overlays are hidden on the sites whose
 lists define them. Top-level `NavigationStarting` events run through the same
 funnel. The WebView2 environment is created with hardened Chromium switches
-that disable background networking, component updates, crash upload, pings,
-field trials, sync, domain reliability, client-side phishing detection and
-Edge's identity, shopping and on-ramp features, and it refuses OS single
-sign-on. Runtime settings turn off web messages, script dialogs, host objects,
-password autofill and SmartScreen reputation lookups. The app has
-persistent **bookmarks** (☆ toolbar button or `Ctrl+D`) shown on the
-always-on bookmarks bar under the toolbar, a **history** page
-(`Ctrl+H`), a native **⋮ menu** with protection toggles, zoom and find-in-page,
-and a Helium-style Settings page whose switches take effect in place. Every
+that disable background networking and background mode, component updates and
+background component extensions, crash upload, pings, field trials, sync,
+domain reliability, client-side phishing detection, Privacy Sandbox APIs and
+ad topics, attribution reporting, Edge's identity, shopping and on-ramp
+features, and it refuses OS single sign-on. It also runs WebView2 in dark mode
+and requests `en-US` language and accept headers. Runtime settings turn off web
+messages, script dialogs, host objects, password autofill and SmartScreen
+reputation lookups. The app has persistent **bookmarks** (☆ toolbar button or
+`Ctrl+D`) shown on the always-on bookmarks bar under the toolbar — right-click a
+chip to edit or delete it — a **history** page (`Ctrl+H`) with a Clear history
+action, a native **⋮ menu** with protection toggles, zoom and find-in-page, and
+a Helium-style Settings page with direct search-engine chips and switches for
+ad blocking, HTTPS upgrade, tracking removal, referrer policy, cookie-notice
+hiding (cosmetic CSS), session erase, history/cache clearing and zoom. Every
 permission request — location, notifications, camera, microphone, clipboard,
 sensors — is denied at the WebView2 boundary. A per-user mutex makes Alice
 single-instance: a second launch restores the existing window instead of
@@ -86,21 +100,30 @@ Alice needs a complete **Microsoft Edge WebView2 Runtime**. The app finds it in
 the per-user or per-machine Edge WebView folder and says how to install it if
 missing. The runtime is not bundled; Alice's 195 KB loader is.
 
-No signed installers are published yet. Alice builds from source in about a
-minute. `scripts/install.ps1` adds a per-user Start Menu shortcut and an App
-Paths entry, so **Alice** appears in Start and Windows search and works from
-Win+R without administrator rights. `scripts/update.ps1` pulls, rebuilds and
-reinstalls the same checkout.
+Windows downloads are published on the [latest release](https://github.com/fuvji/alice/releases/latest):
+**Alice-Setup.exe** (per-user installer with a Desktop shortcut, Start Menu
+shortcut, uninstaller and App Paths entry), **Alice-Portable.exe**,
+**Alice-Portable.zip** (app, CLI, icon, licence and README), **alice-cli.exe**
+and **SHA256SUMS.txt**. Alice also builds from source in about a minute.
+`scripts/install.ps1` adds the per-user Start Menu shortcut, Desktop shortcut
+and App Paths entry, so **Alice** appears in Start and Windows search and works
+from Win+R without administrator rights (`-NoDesktop` skips the Desktop
+shortcut). `scripts/package.ps1` stages the downloads under `dist/` and needs
+Inno Setup 6 for the setup program; the tag-triggered `release` workflow runs
+the tests, builds, packages, smoke-tests the installer and publishes the
+release. The downloads are not code-signed yet, so Windows SmartScreen can warn
+on first launch.
 
 ## Quick start
 
 ```bash
 git clone https://github.com/fuvji/alice
 cd alice
-./scripts/build.sh test        # 85 tests
+./scripts/build.sh test        # 87 tests
 ./scripts/build.sh release     # CLI + native app
 ./target/release/alice --self-check
-./scripts/install.ps1          # Start Menu + Windows search, per user
+./scripts/package.ps1          # dist/ downloads (Inno Setup 6 for setup .exe)
+./scripts/install.ps1          # Start Menu + Desktop shortcut + search, per user
 ./scripts/test-find.ps1        # repeatable find-in-page runtime check
 ./scripts/test-traffic.ps1     # WebView2 traffic proof against a local page
 ./scripts/test-headers.ps1     # live header-shaping proof against a raw socket
@@ -277,7 +300,9 @@ crates/alice-shell/      CLI, audit, legacy app-mode launcher
 tests/traffic/           fixture for the WebView2 traffic proof
 tests/find/              fixture for the repeatable find-in-page check
 runtime/                 embedded WebView2Loader.dll, Alice icon + provenance
-site/                    single-file website
+installer/               Inno Setup per-user installer script
+site/                    single-file website with Windows download links
+.github/workflows/       CI, filter refresh and tagged release packaging
 deploy/worker.js         asset worker with strict CSP
 docs/                    architecture, privacy, building
 scripts/                 build and filter-update wrappers
@@ -290,7 +315,7 @@ scripts/                 build and filter-update wrappers
 cargo test --workspace --release
 ```
 
-85 automated tests: 65 unit tests in `alice-core` (URL edge cases, omnibox
+87 automated tests: 65 unit tests in `alice-core` (URL edge cases, omnibox
 engines and bangs, tracker stripping, header policy and the referrer switch,
 partition keys, filter exceptions, gate/category agreement under duplicate
 rules, site-scoped cosmetic rules and selector safety, LRU eviction, cache
@@ -298,9 +323,10 @@ wipe, arena slot recycling, shared URL components, one owned target buffer for
 path and query, in-place query filtering, a fresh profile directory per launch,
 lock-safe profile pruning and command-line profile matching), 10 integration tests in
 `tests/engine.rs` (deterministic fuzzers for the URL and filter parsers,
-bundled-data assertions, engine and bang behaviour), 6 native app tests (idle
-policy, New Tab engine form, blocked subresources, rewritten clicked links,
-shaped subresource headers), 3 shell tests and 1 documentation test.
+bundled-data assertions, engine and bang behaviour), 8 native app tests (two
+idle-rest policy tests, bookmark address normalisation, New Tab engine form,
+blocked subresources, rewritten clicked links, shaped subresource headers),
+3 shell tests and 1 documentation test.
 
 `alice --self-check` runs 14 more checks inside the shipped binary against the
 shipped filter set, so a broken list or regressed funnel fails before a window
@@ -372,21 +398,30 @@ not at parity yet. What is still missing:
 - Downloads UI, private windows, session restore and a full settings surface
   beyond the protection, search and interface sections.
 - Customizable shortcuts, web apps and session reports per site.
-- Signed installers, a background update service and default-browser
-  registration. `scripts/update.ps1` is the current repeatable source update.
+- Code signing for the Windows installer, a background update service and
+  default-browser registration. `scripts/update.ps1` is the current repeatable
+  source update from a checkout.
 - Cosmetic filter updates that do not restart the shell.
 
-Done since the first comparison: local bangs, selectable search engines,
-sleeping tabs with low memory targets, an idle governor, header shaping on
-subresources and documents, environment hardening switches, settings
-hardening, site-scoped cosmetic rules, deterministic parser fuzzers, and
-runtime proofs for headers, traffic, find-in-page, tab suspend/resume and
-cosmetic-rule hiding.
+Done since the first comparison: local bangs, selectable search engines with
+direct Settings chips, right-click bookmark editing and deletion, an
+address-bar edit menu with select-all/copy/paste, a dark-only interface with
+dark native menus, a cleaner New Tab without quick links, sleeping tabs with
+low memory targets, a full-rest idle governor (30 s foreground / 3 s
+background, every tab suspended when idle or in the background), header shaping
+on subresources and documents, environment hardening switches, a cookie-notice
+toggle, settings hardening, site-scoped cosmetic rules, deterministic parser
+fuzzers, runtime proofs for headers, traffic, find-in-page, tab suspend/resume
+and cosmetic-rule hiding, and a release pipeline with a Windows setup program,
+portable builds and checksums.
 
 ## Honest limits
 
 - Alice is a native shell over the platform WebView2 engine, not a new
-  rendering engine. It is not a Helium replacement yet.
+  rendering engine. It is not at Helium parity yet: Helium's Chromium-level
+uBlock Origin with scriptlets and CNAME uncloaking, fingerprint noise,
+vertical tabs, split view, tab groups, containers, private sync, onboarding and
+auto-update are not present in Alice.
 - The native window has horizontal tabs only; there is no vertical strip,
   split view or tab groups. Inactive tabs are kept on WebView2's low memory
   target and suspended after the idle grace period; a suspended tab resumes in
@@ -408,8 +443,9 @@ cosmetic-rule hiding.
 - The native window is Windows-only in this build. `alice-core` and the `alice`
   audit/CLI build and run on macOS, Linux and SteamOS; their native window hosts
   are the next port. The website detects the visitor's OS and architecture and
-  says which target is available.
-- No binaries are published yet.
+  offers prebuilt downloads on Windows x64, with source build steps elsewhere.
+- The Windows setup and portable downloads are not code-signed yet; SmartScreen
+  can warn on first launch.
 
 ## Licence
 

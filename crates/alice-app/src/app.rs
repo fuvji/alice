@@ -22,6 +22,7 @@ use crate::win32::*;
 
 mod check;
 use check::Check;
+mod bookmark_ui;
 mod pages;
 use pages::{blocked_html, cosmetic_script, internal_page_html, new_tab_html, FIND_SCRIPT};
 
@@ -36,15 +37,18 @@ const GAP: i32 = 6;
 const PAD: i32 = 8;
 const FIELD: i32 = 26;
 
-/// Idle governor: a hidden tab lowers its memory target at once and is
-/// suspended after a short grace period. In a foreground window it sleeps
-/// after 90 s; when Alice is minimized, in the background or the user has
-/// been idle for a minute, the grace period drops to 15 s.
+/// Idle governor: a hidden tab lowers its memory target at once and sleeps
+/// after 30 s in a foreground window. When Alice is minimized, in the
+/// background, or the user has been idle for 30 s, every controller is hidden
+/// and suspended after 3 s (full rest). A light wake timer restores the active
+/// tab as soon as input returns.
 const TIMER_IDLE: usize = 1;
-const IDLE_TICK_MS: u32 = 5_000;
-const USER_IDLE_MS: u32 = 60_000;
-const SLEEP_FOREGROUND_MS: u64 = 90_000;
-const SLEEP_BACKGROUND_MS: u64 = 15_000;
+const TIMER_WAKE: usize = 3;
+const IDLE_TICK_MS: u32 = 2_000;
+const WAKE_TICK_MS: u32 = 250;
+const USER_IDLE_MS: u32 = 30_000;
+const SLEEP_FOREGROUND_MS: u64 = 30_000;
+const SLEEP_BACKGROUND_MS: u64 = 3_000;
 const SIZE_MINIMIZED: usize = 1;
 
 const ADDRESS_HINT: &str = "Search or enter address";
@@ -81,7 +85,6 @@ const MENU_TOGGLE_ADS: usize = 108;
 const MENU_TOGGLE_HTTPS: usize = 109;
 const MENU_TOGGLE_TRACKERS: usize = 110;
 const MENU_SETTINGS: usize = 111;
-const MENU_CLEAR_HISTORY: usize = 112;
 const MENU_ABOUT: usize = 113;
 const MENU_FIND: usize = 114;
 const MENU_UPDATE: usize = 116;
@@ -148,6 +151,11 @@ struct App {
     edit_focused: bool,
     engine_key: String,
     closed: Vec<String>,
+    /// All controllers are hidden and suspended while Alice is in the
+    /// background or the user is idle. The active tab wakes on input.
+    resting: bool,
+    /// Tick when Alice last became background or idle.
+    background_since: Option<u64>,
     check: check::Runtime,
 }
 
@@ -242,6 +250,29 @@ fn active_core(app: &App) -> *mut c_void {
         .unwrap_or(ptr::null_mut())
 }
 
+/// Ask Windows to use dark native popup menus and context menus. The uxtheme
+/// entry points are undocumented ordinals; if the call fails the menus simply
+/// keep the system default and nothing else changes.
+fn enable_dark_menus() {
+    unsafe {
+        let name = wide("uxtheme.dll");
+        let module = LoadLibraryW(name.as_ptr());
+        if module.is_null() {
+            return;
+        }
+        let set = GetProcAddress(module, 135usize as *const u8);
+        if !set.is_null() {
+            let apply: unsafe extern "system" fn(i32) -> i32 = std::mem::transmute(set);
+            let _ = apply(2);
+        }
+        let flush = GetProcAddress(module, 136usize as *const u8);
+        if !flush.is_null() {
+            let apply: unsafe extern "system" fn() = std::mem::transmute(flush);
+            apply();
+        }
+    }
+}
+
 pub fn run() {
     let args: Vec<String> = std::env::args().skip(1).collect();
     let (check, targets) = check::parse_flags(&args);
@@ -254,6 +285,7 @@ pub fn run() {
     unsafe {
         SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
         let _ = CoInitializeEx(ptr::null_mut(), COINIT_APARTMENTTHREADED);
+        enable_dark_menus();
         reset_log();
         set_app_id();
 
@@ -378,6 +410,8 @@ pub fn run() {
             edit_focused: false,
             engine_key: prefs.engine_key,
             closed: Vec::new(),
+            resting: false,
+            background_since: None,
             check: runtime,
         });
 
@@ -513,6 +547,7 @@ fn load_preferences() -> Preferences {
             "https_upgrade" => prefs.settings.https_upgrade = on,
             "strict_referrer" => prefs.settings.strict_referrer = on,
             "ephemeral" => prefs.settings.ephemeral = on,
+            "cosmetic_css" => prefs.settings.cosmetic_css = on,
             "search_engine" => prefs.engine_key = value.to_ascii_lowercase(),
             _ => {}
         }
@@ -525,12 +560,13 @@ fn save_preferences(settings: Settings, engine_key: &str) {
     let _ = fs::write(
         settings_path(),
         format!(
-            "block_ads={}\nstrip_trackers={}\nhttps_upgrade={}\nstrict_referrer={}\nephemeral={}\nsearch_engine={}\n",
+            "block_ads={}\nstrip_trackers={}\nhttps_upgrade={}\nstrict_referrer={}\nephemeral={}\ncosmetic_css={}\nsearch_engine={}\n",
             settings.block_ads as u8,
             settings.strip_trackers as u8,
             settings.https_upgrade as u8,
             settings.strict_referrer as u8,
             settings.ephemeral as u8,
+            settings.cosmetic_css as u8,
             engine_key,
         ),
     );
@@ -732,8 +768,16 @@ unsafe fn apply_settings_command(app: &mut App, index: usize, uri: &str) {
             app.settings.strict_referrer = !app.settings.strict_referrer
         }
         ("toggle", "ephemeral") => app.settings.ephemeral = !app.settings.ephemeral,
+        ("toggle", "cosmetic_css") => app.settings.cosmetic_css = !app.settings.cosmetic_css,
         ("engine", "next") => {
             app.engine_key = next_engine(&app.engine_key).key.to_string();
+        }
+        ("engine", key) => {
+            if alice_core::ENGINES.iter().any(|option| option.key == key) {
+                app.engine_key = key.to_string();
+            } else {
+                return;
+            }
         }
         ("clear", "history") => {
             app.history.clear();
@@ -794,31 +838,30 @@ unsafe fn show_app_menu(app: &mut App) {
             AppendMenuW(menu, MF_STRING, id, text.as_ptr());
         }
     };
-    add(MENU_NEW_TAB, "New tab");
-    add(MENU_FIND, "Find in page");
+    add(MENU_NEW_TAB, "New tab\tCtrl+T");
+    add(MENU_FIND, "Find in page\tCtrl+F");
     unsafe { AppendMenuW(menu, MF_SEPARATOR, 0, ptr::null()) };
     add(
         MENU_BOOKMARK,
         if page_is_bookmarked(app) {
-            "Remove bookmark"
+            "Remove bookmark\tCtrl+D"
         } else {
-            "Bookmark this page"
+            "Bookmark this page\tCtrl+D"
         },
     );
-    add(MENU_BOOKMARKS, "Bookmarks");
-    add(MENU_HISTORY, "History");
+    add(MENU_BOOKMARKS, "Bookmarks\tCtrl+Shift+O");
+    add(MENU_HISTORY, "History\tCtrl+H");
     unsafe { AppendMenuW(menu, MF_SEPARATOR, 0, ptr::null()) };
-    add(MENU_ZOOM_IN, "Zoom in");
-    add(MENU_ZOOM_OUT, "Zoom out");
-    add(MENU_ZOOM_RESET, "Reset zoom");
+    add(MENU_ZOOM_IN, "Zoom in\tCtrl++");
+    add(MENU_ZOOM_OUT, "Zoom out\tCtrl+-");
+    add(MENU_ZOOM_RESET, "Reset zoom\tCtrl+0");
     unsafe { AppendMenuW(menu, MF_SEPARATOR, 0, ptr::null()) };
     add(MENU_TOGGLE_ADS, "Block ads & trackers");
     add(MENU_TOGGLE_HTTPS, "Upgrade links to HTTPS");
     add(MENU_TOGGLE_TRACKERS, "Remove tracking parameters");
     unsafe { AppendMenuW(menu, MF_SEPARATOR, 0, ptr::null()) };
     add(MENU_SETTINGS, "Settings");
-    add(MENU_UPDATE, "Check for updates");
-    add(MENU_CLEAR_HISTORY, "Clear history");
+    add(MENU_UPDATE, "Downloads & releases");
     add(MENU_ABOUT, "About Alice");
     unsafe {
         if app.settings.block_ads {
@@ -893,11 +936,6 @@ unsafe fn handle_menu_command(app: &mut App, command: usize) {
             save_settings_action(app);
         }
         MENU_SETTINGS => open_internal(app, "alice:settings"),
-        MENU_CLEAR_HISTORY => {
-            app.history.clear();
-            save_history(&app.history);
-            log("history cleared");
-        }
         MENU_ABOUT => show_about(app),
         MENU_FIND => find_in_page(app),
         _ => {}
@@ -1288,7 +1326,7 @@ unsafe fn paint(hwnd: HWND) {
     let old_font = SelectObject(dc, app.font_ui as *mut c_void);
     SetBkMode(dc, 1);
     if books.is_empty() {
-        let hint = wide("Bookmark a page with Ctrl+D to pin it here");
+        let hint = wide("Bookmark a page with Ctrl+D · right-click a bookmark to edit or delete");
         let mut hint_rect = RECT {
             left: scaled(app, PAD) + 10,
             top: books_bar.top,
@@ -1301,7 +1339,7 @@ unsafe fn paint(hwnd: HWND) {
             hint.as_ptr(),
             -1,
             &mut hint_rect,
-            DT_LEFT | DT_VCENTER | DT_SINGLELINE,
+            DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX,
         );
     } else {
         for hit in &books {
@@ -1328,7 +1366,7 @@ unsafe fn paint(hwnd: HWND) {
                 text.as_ptr(),
                 -1,
                 &mut text_rect,
-                DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS,
+                DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS | DT_NOPREFIX,
             );
         }
     }
@@ -1383,7 +1421,7 @@ unsafe fn paint(hwnd: HWND) {
             text.as_ptr(),
             -1,
             &mut text_rect,
-            DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS,
+            DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS | DT_NOPREFIX,
         );
 
         icons::draw(dc, Icon::Close, &hit.close, TEXT_DIM);
@@ -1453,6 +1491,9 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, w: WPARAM, l: LPARAM) ->
             WM_SIZE => {
                 if !APP.is_null() {
                     let app = app();
+                    if w != SIZE_MINIMIZED && app.resting {
+                        wake_rest(app);
+                    }
                     layout(app);
                     if w == SIZE_MINIMIZED {
                         idle_tick(app);
@@ -1465,6 +1506,12 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, w: WPARAM, l: LPARAM) ->
                     let app = app();
                     if w == TIMER_IDLE {
                         idle_tick(app);
+                    } else if w == TIMER_WAKE {
+                        if app.resting && user_idle_ms() < 1_000 {
+                            wake_rest(app);
+                            idle_tick(app);
+                            InvalidateRect(app.hwnd, ptr::null(), 1);
+                        }
                     } else if w == check::TIMER_CHECK {
                         check::on_tick(app);
                     }
@@ -1474,7 +1521,11 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, w: WPARAM, l: LPARAM) ->
             WM_ACTIVATE => {
                 let result = DefWindowProcW(hwnd, msg, w, l);
                 if !APP.is_null() {
-                    idle_tick(app());
+                    let app = app();
+                    if w != WA_INACTIVE && app.resting {
+                        wake_rest(app);
+                    }
+                    idle_tick(app);
                 }
                 result
             }
@@ -1503,6 +1554,9 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, w: WPARAM, l: LPARAM) ->
                     let x = (l as u32 & 0xffff) as i16 as i32;
                     let y = ((l as u32 >> 16) & 0xffff) as i16 as i32;
                     let app = app();
+                    if app.resting {
+                        wake_rest(app);
+                    }
                     let mut client: RECT = std::mem::zeroed();
                     GetClientRect(app.hwnd, &mut client);
                     let bar = toolbar_layout(app, client.right);
@@ -1537,6 +1591,9 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, w: WPARAM, l: LPARAM) ->
                     let x = (l as u32 & 0xffff) as i16 as i32;
                     let y = ((l as u32 >> 16) & 0xffff) as i16 as i32;
                     let app = app();
+                    if app.resting {
+                        wake_rest(app);
+                    }
                     let mut client: RECT = std::mem::zeroed();
                     GetClientRect(app.hwnd, &mut client);
                     let tool = if y >= scaled(app, TABS) && y < scaled(app, TABS + TOOLBAR) {
@@ -1570,15 +1627,40 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, w: WPARAM, l: LPARAM) ->
             }
             WM_MBUTTONDOWN => {
                 if !APP.is_null() {
+                    if app().resting {
+                        wake_rest(app());
+                    }
                     let x = (l as u32 & 0xffff) as i16 as i32;
                     let y = ((l as u32 >> 16) & 0xffff) as i16 as i32;
                     middle_click(x, y);
                 }
                 0
             }
+            WM_RBUTTONUP => {
+                if !APP.is_null() {
+                    let x = (l as u32 & 0xffff) as i16 as i32;
+                    let y = ((l as u32 >> 16) & 0xffff) as i16 as i32;
+                    let app = app();
+                    if app.resting {
+                        wake_rest(app);
+                    }
+                    let mut client: RECT = std::mem::zeroed();
+                    GetClientRect(app.hwnd, &mut client);
+                    if let Some(index) = bookmark_ui::bookmark_index_at(app, x, y, client.right) {
+                        let mut point = POINT { x, y };
+                        ClientToScreen(app.hwnd, &mut point);
+                        bookmark_ui::show_bookmark_menu(app, index, point.x, point.y);
+                    }
+                }
+                0
+            }
             WM_KEYDOWN => {
                 if !APP.is_null() {
-                    handle_shortcut(app(), w as i32, false);
+                    let app = app();
+                    if app.resting {
+                        wake_rest(app);
+                    }
+                    handle_shortcut(app, w as i32, false);
                 }
                 0
             }
@@ -1731,6 +1813,10 @@ unsafe fn activate_tab(app: &mut App, id: usize) {
     let Some(index) = tab_index(app, id) else {
         return;
     };
+    if app.resting {
+        wake_rest(app);
+    }
+    app.background_since = None;
     let now = GetTickCount64();
     let previous = app.active;
     app.active = index;
@@ -1835,7 +1921,7 @@ unsafe fn reopen_closed_tab(app: &mut App) {
 }
 
 /// True when Alice is minimized, in the background, or the user has been idle
-/// for a minute. Thresholds are pure so the policy is unit-testable.
+/// for 30 seconds. Thresholds are pure so the policy is unit-testable.
 fn is_background(minimized: bool, foreground: bool, idle_ms: u32) -> bool {
     minimized || !foreground || idle_ms >= USER_IDLE_MS
 }
@@ -1859,47 +1945,136 @@ unsafe fn user_idle_ms() -> u32 {
     GetTickCount().wrapping_sub(info.tick_count)
 }
 
+/// Enter full rest: hide every controller and ask each renderer for its low
+/// memory target. The caller then suspends each tab through TrySuspend.
+unsafe fn enter_rest(app: &mut App) {
+    if app.resting {
+        return;
+    }
+    app.resting = true;
+    for tab in &mut app.tabs {
+        if tab.controller.is_null() {
+            continue;
+        }
+        webview2::controller_put_visible(tab.controller, false);
+        set_tab_memory_low(tab, true);
+    }
+    log("session resting");
+}
+
+/// Leave rest and restore only the active tab. Hidden tabs stay suspended
+/// until the user activates them; page state and history are kept.
+unsafe fn wake_rest(app: &mut App) {
+    if !app.resting {
+        return;
+    }
+    app.resting = false;
+    app.background_since = None;
+    KillTimer(app.hwnd, TIMER_WAKE);
+    let now = GetTickCount64();
+    let active = active_index(app);
+    for index in 0..app.tabs.len() {
+        if active != Some(index) {
+            continue;
+        }
+        let tab = &mut app.tabs[index];
+        if tab.controller.is_null() {
+            continue;
+        }
+        if tab.suspended || tab.suspend_pending {
+            if webview2::core_resume(tab.core) {
+                if tab.suspended {
+                    log(&format!("tab {} resumed", tab.id));
+                }
+                tab.suspended = false;
+                tab.suspend_pending = false;
+            }
+        }
+        webview2::controller_put_visible(tab.controller, true);
+        set_tab_memory_low(tab, false);
+        tab.last_active = now;
+    }
+    log("session awake");
+    InvalidateRect(app.hwnd, ptr::null(), 1);
+}
+
 /// The idle governor. Every tick it:
-/// - asks the active renderer for its normal memory target only while Alice is
-///   in the foreground and the user is present,
-/// - keeps every hidden tab on the low memory target, and
-/// - suspends hidden tabs that have been inactive past the grace period, so
-///   their scripts stop and their renderer resources are released.
-/// A suspended tab resumes in place the moment it is activated again; its
-/// page state, history and URL are kept.
+/// - keeps hidden tabs on the low memory target and suspends them after the
+///   grace period (30 s foreground, 3 s background),
+/// - enters full rest after 3 s in the background or 30 s of user idle: every
+///   controller is hidden and suspended, including the active one, so scripts
+///   stop and renderer resources are released,
+/// - resumes the active tab in place as soon as Alice is foreground again or
+///   input returns (a 250 ms wake timer plus native input messages).
 unsafe fn idle_tick(app: &mut App) {
     let now = GetTickCount64();
     let minimized = IsIconic(app.hwnd) != 0;
     let foreground = GetForegroundWindow() == app.hwnd;
-    let background = is_background(minimized, foreground, user_idle_ms());
+    let idle = user_idle_ms();
+    let background = is_background(minimized, foreground, idle);
     let threshold = sleep_threshold_ms(background);
     let active = active_index(app);
     let app_ptr = app as *mut App as *mut c_void;
 
+    if !background {
+        if app.resting {
+            wake_rest(app);
+        }
+        app.background_since = None;
+        KillTimer(app.hwnd, TIMER_WAKE);
+    } else {
+        if app.background_since.is_none() {
+            app.background_since = Some(now);
+        }
+        let elapsed = now.saturating_sub(app.background_since.unwrap_or(now));
+        if !app.resting && elapsed >= threshold && active.is_some() {
+            enter_rest(app);
+        }
+        // Only a foreground idle rest needs the fast wake timer. Window
+        // activation wakes a background rest immediately.
+        if app.resting && foreground && idle >= USER_IDLE_MS {
+            SetTimer(app.hwnd, TIMER_WAKE, WAKE_TICK_MS, ptr::null_mut());
+        } else {
+            KillTimer(app.hwnd, TIMER_WAKE);
+        }
+    }
+
+    let resting = app.resting;
     for index in 0..app.tabs.len() {
         let core = app.tabs[index].core;
-        if core.is_null() {
+        if core.is_null() || app.tabs[index].controller.is_null() {
             continue;
         }
         let is_active = Some(index) == active;
-        set_tab_memory_low(&mut app.tabs[index], !is_active || background);
-        let tab = &mut app.tabs[index];
-        if !is_active
-            && !tab.suspended
-            && !tab.suspend_pending
-            && !tab.controller.is_null()
-            && now.saturating_sub(tab.last_active) >= threshold
-        {
-            let tag = tab.id;
-            if webview2::core_try_suspend(core, app_ptr, tag, on_suspend_result) {
-                tab.suspend_pending = true;
+        if resting {
+            webview2::controller_put_visible(app.tabs[index].controller, false);
+            set_tab_memory_low(&mut app.tabs[index], true);
+            let tab = &mut app.tabs[index];
+            if !tab.suspended && !tab.suspend_pending {
+                let tag = tab.id;
+                if webview2::core_try_suspend(core, app_ptr, tag, on_suspend_result) {
+                    tab.suspend_pending = true;
+                }
+            }
+        } else {
+            set_tab_memory_low(&mut app.tabs[index], !is_active || background);
+            let tab = &mut app.tabs[index];
+            if !is_active
+                && !tab.suspended
+                && !tab.suspend_pending
+                && now.saturating_sub(tab.last_active) >= threshold
+            {
+                let tag = tab.id;
+                if webview2::core_try_suspend(core, app_ptr, tag, on_suspend_result) {
+                    tab.suspend_pending = true;
+                }
             }
         }
     }
 }
 
-/// Completion handler for `TrySuspend`. A tab that became visible again while
-/// the request was in flight is resumed at once.
+/// Completion handler for `TrySuspend`. A tab that became active while the
+/// request was in flight is resumed at once, unless Alice is in full rest.
 unsafe extern "system" fn on_suspend_result(app_ptr: *mut c_void, tag: usize, ok: bool) {
     if app_ptr.is_null() {
         return;
@@ -1914,18 +2089,22 @@ unsafe extern "system" fn on_suspend_result(app_ptr: *mut c_void, tag: usize, ok
             log(&format!("tab {tag} suspend failed"));
             return;
         }
-        if active_id(app) == Some(tag) {
-            if webview2::core_resume(app.tabs[index].core) {
-                log(&format!("tab {tag} resumed"));
-                app.tabs[index].suspended = false;
+        let resume_now = active_id(app) == Some(tag) && !app.resting;
+        let tab = &mut app.tabs[index];
+        if resume_now {
+            if webview2::core_resume(tab.core) {
+                if tab.suspended {
+                    log(&format!("tab {tag} resumed"));
+                }
+                tab.suspended = false;
             } else {
                 // The view is still suspended; keep the state so the next
                 // activation retries Resume.
-                app.tabs[index].suspended = true;
+                tab.suspended = true;
             }
             return;
         }
-        app.tabs[index].suspended = true;
+        tab.suspended = true;
         log(&format!("tab {tag} sleeping"));
     }
 }
@@ -2004,7 +2183,7 @@ unsafe fn handle_shortcut(app: &mut App, key: i32, page_focus: bool) -> bool {
     let alt = unsafe { GetKeyState(VK_MENU) } < 0;
     let shift = unsafe { GetKeyState(VK_SHIFT) } < 0;
 
-    if ctrl && key == VK_L {
+    if ctrl && (key == VK_L || key == 0x4B) {
         focus_address(app);
         return true;
     }
@@ -2118,8 +2297,78 @@ unsafe fn activate_tool(app: &mut App, tool: Tool) {
     }
 }
 
+/// Right-click menu for the address bar: undo, cut, copy, paste, delete and
+/// select all. Clipboard actions go through the native EDIT control, so they
+/// behave exactly like its keyboard shortcuts.
+unsafe fn show_edit_context_menu(app: &App, edit: HWND, x: i32, y: i32) {
+    const EDIT_UNDO: usize = 201;
+    const EDIT_CUT: usize = 202;
+    const EDIT_COPY: usize = 203;
+    const EDIT_PASTE: usize = 204;
+    const EDIT_DELETE: usize = 205;
+    const EDIT_SELECT_ALL: usize = 206;
+    unsafe {
+        let menu = CreatePopupMenu();
+        if menu.is_null() {
+            return;
+        }
+        let add = |id: usize, label: &str| {
+            let text = wide(label);
+            AppendMenuW(menu, MF_STRING, id, text.as_ptr());
+        };
+        add(EDIT_UNDO, "Undo\tCtrl+Z");
+        AppendMenuW(menu, MF_SEPARATOR, 0, ptr::null());
+        add(EDIT_CUT, "Cut\tCtrl+X");
+        add(EDIT_COPY, "Copy\tCtrl+C");
+        add(EDIT_PASTE, "Paste\tCtrl+V");
+        add(EDIT_DELETE, "Delete\tDel");
+        AppendMenuW(menu, MF_SEPARATOR, 0, ptr::null());
+        add(EDIT_SELECT_ALL, "Select all\tCtrl+A");
+        SetForegroundWindow(app.hwnd);
+        let command = TrackPopupMenu(
+            menu,
+            TPM_RETURNCMD | TPM_RIGHTBUTTON,
+            x,
+            y,
+            0,
+            app.hwnd,
+            ptr::null(),
+        );
+        DestroyMenu(menu);
+        PostMessageW(app.hwnd, WM_NULL, 0, 0);
+        match command as usize {
+            EDIT_UNDO => {
+                SendMessageW(edit, WM_UNDO, 0, 0);
+            }
+            EDIT_CUT => {
+                SendMessageW(edit, WM_CUT, 0, 0);
+            }
+            EDIT_COPY => {
+                SendMessageW(edit, WM_COPY, 0, 0);
+            }
+            EDIT_PASTE => {
+                SendMessageW(edit, WM_PASTE, 0, 0);
+            }
+            EDIT_DELETE => {
+                SendMessageW(edit, WM_CLEAR, 0, 0);
+            }
+            EDIT_SELECT_ALL => {
+                SendMessageW(edit, EM_SETSEL, 0, -1);
+            }
+            _ => return,
+        }
+        SetFocus(edit);
+    }
+}
+
 unsafe extern "system" fn edit_proc(hwnd: HWND, msg: u32, w: WPARAM, l: LPARAM) -> LRESULT {
     unsafe {
+        if !APP.is_null()
+            && app().resting
+            && matches!(msg, WM_KEYDOWN | WM_LBUTTONDOWN | WM_RBUTTONDOWN)
+        {
+            wake_rest(app());
+        }
         if msg == WM_KEYDOWN {
             let key = w as i32;
             if key == VK_RETURN {
@@ -2128,9 +2377,31 @@ unsafe extern "system" fn edit_proc(hwnd: HWND, msg: u32, w: WPARAM, l: LPARAM) 
                 }
                 return 0;
             }
+            let ctrl = GetKeyState(VK_CONTROL) < 0;
+            if ctrl && key == 0x41 {
+                SendMessageW(hwnd, EM_SETSEL, 0, -1);
+                return 0;
+            }
             if !APP.is_null() && handle_shortcut(app(), key, false) {
                 return 0;
             }
+        }
+        if msg == WM_RBUTTONUP || msg == WM_CONTEXTMENU {
+            if !APP.is_null() {
+                let mut point = POINT { x: 0, y: 0 };
+                if msg == WM_CONTEXTMENU && l != -1 {
+                    point.x = (l as u32 & 0xffff) as i16 as i32;
+                    point.y = ((l as u32 >> 16) & 0xffff) as i16 as i32;
+                } else if msg == WM_RBUTTONUP {
+                    point.x = (l as u32 & 0xffff) as i16 as i32;
+                    point.y = ((l as u32 >> 16) & 0xffff) as i16 as i32;
+                    ClientToScreen(hwnd, &mut point);
+                } else {
+                    GetCursorPos(&mut point);
+                }
+                show_edit_context_menu(app(), hwnd, point.x, point.y);
+            }
+            return 0;
         }
         let result = CallWindowProcW(OLD_EDIT_PROC, hwnd, msg, w, l);
         if msg == WM_SETFOCUS {
@@ -2816,6 +3087,35 @@ mod tests {
         assert!(startpage.contains("action=\"https://www.startpage.com/sp/search\""));
         assert!(startpage.contains("name=\"query\""));
         assert!(!brave.contains("<b>"));
+        assert!(brave.contains("Search, enter an address, or type a !bang"));
+        assert!(!brave.contains("class=\"links\""));
+        assert!(!brave.contains("https://github.com/fuvji/alice\""));
+    }
+
+    #[test]
+    fn bookmark_addresses_are_normalized_for_editing() {
+        assert_eq!(
+            bookmark_ui::normalize_bookmark_url("example.com/docs"),
+            Some("https://example.com/docs".to_string())
+        );
+        assert_eq!(
+            bookmark_ui::normalize_bookmark_url("  https://example.com/a  ").as_deref(),
+            Some("https://example.com/a")
+        );
+        assert_eq!(bookmark_ui::normalize_bookmark_url("two words"), None);
+        assert_eq!(bookmark_ui::normalize_bookmark_url("javascript:alert(1)"), None);
+        assert_eq!(bookmark_ui::normalize_bookmark_url(""), None);
+        let _ = resolve("example.com");
+    }
+
+    #[test]
+    fn idle_policy_rests_aggressively_without_spinning() {
+        assert_eq!(TIMER_WAKE, 3);
+        assert!(WAKE_TICK_MS <= 500);
+        assert!(USER_IDLE_MS <= 30_000);
+        assert!(SLEEP_FOREGROUND_MS <= 30_000);
+        assert!(SLEEP_BACKGROUND_MS <= 5_000);
+        assert!(IDLE_TICK_MS <= 5_000);
     }
 
     #[test]

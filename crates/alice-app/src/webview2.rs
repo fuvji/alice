@@ -25,11 +25,13 @@ const E_OUTOFMEMORY: Hr = 0x8007_000Eu32 as i32;
 /// phishing lookups and Edge's shopping/identity/on-ramp features. Network
 /// traffic that remains is the page the user asked for.
 pub const ENGINE_ARGUMENTS: &str = "--disable-background-networking \
---disable-component-update --disable-sync --disable-domain-reliability \
---disable-client-side-phishing-detection --disable-default-apps \
---disable-breakpad --disable-crash-reporter --no-pings --no-first-run \
---no-default-browser-check --disable-field-trial-config \
---disable-features=msEdgeOnRamp,msEdgeIdentityFeature,msEdgeFRE,msEdgeSync,msEdgeCollections,msEdgeShopping,msSmartScreenProtection,Translate,OptimizationHints,MediaRouter,InterestFeedContentSuggestions,AutofillServerCommunication,PrivacySandboxSettings4,TopicsAPI,AttributionReportingCrossAppWeb,SegmentationPlatform,NetworkTimeServiceQuerying";
+--disable-background-mode --disable-component-update --disable-sync \
+--disable-domain-reliability --disable-client-side-phishing-detection \
+--disable-default-apps --disable-breakpad --disable-crash-reporter \
+--disable-component-extensions-with-background-pages --no-pings \
+--no-first-run --no-default-browser-check --disable-field-trial-config \
+--accept-lang=en-US,en --lang=en-US --force-dark-mode \
+--disable-features=msEdgeOnRamp,msEdgeIdentityFeature,msEdgeFRE,msEdgeSync,msEdgeCollections,msEdgeShopping,msSmartScreenProtection,Translate,OptimizationHints,MediaRouter,InterestFeedContentSuggestions,AutofillServerCommunication,PrivacySandboxSettings4,PrivacySandboxAdsAPIs,TopicsAPI,AttributionReporting,AttributionReportingCrossAppWeb,InterestGroupStorage,PrivateAggregationApi,SharedStorageAPI,TrustTokens,FirstPartySets,RelatedWebsiteSets,SegmentationPlatform,NetworkTimeServiceQuerying";
 
 const fn guid(data1: u32, data2: u16, data3: u16, data4: [u8; 8]) -> GUID {
     GUID {

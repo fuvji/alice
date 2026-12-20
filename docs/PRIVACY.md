@@ -15,10 +15,10 @@ short, because Alice collects nothing.
 | Remote font or asset loading in chrome | none; the UI ships inline |
 | Ad, tracker or telemetry requests | refused by the engine for top-level documents and every WebView2 subresource |
 | Third-party cookies | platform WebView2 default within a session; the profile is erased before the next launch |
-| Location, camera, microphone, notifications, clipboard, sensors | every WebView2 permission request is denied |
+| Location, camera, microphone, notifications, clipboard, sensors | every WebView2 permission request is denied; clipboard copy/paste happens only on explicit user actions in the chrome |
 | Fingerprint-enriching client hints | `Sec-CH-*` and `x-client-data` stripped from every document and subresource before it leaves the app |
 | Referrer to another site | withheld on every cross-site request; same-site referrers are kept |
-| Background engine services | disabled by launch switches: background networking, component updates, crash upload, pings, field trials, sync, domain reliability, client-side phishing lookups, Edge identity/shopping/on-ramp features; OS single sign-on refused |
+| Background engine services | disabled by launch switches: background networking and background mode, component updates and background component extensions, crash upload, pings, field trials, sync, domain reliability, client-side phishing lookups, Privacy Sandbox APIs, ad topics, attribution reporting, Edge identity/shopping/on-ramp features; OS single sign-on refused; forced dark mode and `en-US` language preference |
 | Bookmarks and history | local files only; never uploaded |
 | Background update check | none in the binary |
 
@@ -57,11 +57,15 @@ and carry no identifier. The resulting host rules are compiled into
 ## What the operating system still does
 
 Alice uses the platform webview. Alice creates it with switches that turn off
-background networking, component updates, crash upload, pings, field trials,
-sync, domain reliability, client-side phishing detection and Edge's identity,
-shopping and on-ramp features, refuses OS single sign-on, and turns off web
-messages, script dialogs, host objects, password autofill and SmartScreen
-reputation lookups in its settings. The OS can still update the runtime on its
+background networking and background mode, component updates and background
+component extensions, crash upload, pings, field trials, sync, domain
+reliability, client-side phishing detection, Privacy Sandbox APIs, ad topics,
+attribution reporting and Edge's identity, shopping and on-ramp features;
+forces dark mode and an `en-US` language preference; refuses OS single sign-on;
+and turns off web messages, script dialogs, host objects, password autofill and
+SmartScreen reputation lookups in its settings. The separate **Hide cookie
+notices & overlays** switch (`cosmetic_css`) can turn cosmetic CSS injection off
+at any time. The OS can still update the runtime on its
 own schedule, and OS-level services are outside Alice's control; Alice does
 not pretend to contain the operating system.
 
@@ -90,9 +94,14 @@ Tor Browser-style uniformity across all users; Alice does not claim it.
   rewritten links. The trace is never uploaded and is removed by the next
   normal launch.
 - Bookmarks and history: plain local files (`bookmarks.tsv`, `history.tsv`) in
-  `%LOCALAPPDATA%\Alice`, written only by the native app. History can be cleared
-  from the ⋮ menu; both files can be deleted at any time. There is no sync and
+  `%LOCALAPPDATA%\Alice`, written only by the native app. A bookmark can be
+  edited or deleted from its right-click menu in the always-on bar and the file
+  is saved immediately. History can be cleared from the history page
+  (`alice:history`); both files can be deleted at any time. There is no sync and
   no account.
+- Clipboard: **Copy link** writes a bookmark URL only when you click it, and
+  paste reads the clipboard only when you paste into the address bar. Web pages
+  cannot request clipboard access; that permission is denied.
 
 ## Verifying these claims
 
@@ -107,5 +116,7 @@ The engine has no dependencies, so there is nothing else to audit. The native
 app is a separate, small Win32/WebView2 shell in `crates/alice-app`; its
 `WebResourceRequested` path and navigation rewrite are covered by
 `scripts/test-traffic.ps1`, and the headers that reach a live socket are
-covered by `scripts/test-headers.ps1`. Where it does not yet wire an engine
+covered by `scripts/test-headers.ps1`. The release workflow runs the workspace
+tests and `alice --self-check` before publishing the unsigned Windows setup,
+portable builds and `SHA256SUMS.txt`. Where it does not yet wire an engine
 feature, this document says so explicitly.

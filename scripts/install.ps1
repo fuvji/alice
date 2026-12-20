@@ -4,6 +4,7 @@
 # shortcut (so Alice appears in Start and Windows search) and registers the
 # executable under App Paths (so Win+R "Alice" works). Everything is per-user;
 # no administrator rights are needed.
+param([switch]$NoDesktop)
 $ErrorActionPreference = "Stop"
 
 $root = Split-Path -Parent $PSScriptRoot
@@ -18,8 +19,16 @@ $appDir = Join-Path $env:LOCALAPPDATA "Alice\App"
 New-Item -ItemType Directory -Force -Path $appDir | Out-Null
 $installed = Join-Path $appDir "Alice.exe"
 Copy-Item $exe $installed -Force
+$cli = Join-Path $root "target\release\alice.exe"
+if (Test-Path $cli) {
+    Copy-Item $cli (Join-Path $appDir "alice-cli.exe") -Force
+}
 if (Test-Path $icon) {
     Copy-Item $icon (Join-Path $appDir "alice.ico") -Force
+}
+foreach ($doc in @("LICENSE", "README.md")) {
+    $source = Join-Path $root $doc
+    if (Test-Path $source) { Copy-Item $source (Join-Path $appDir $doc) -Force }
 }
 
 $programs = Join-Path $env:APPDATA "Microsoft\Windows\Start Menu\Programs"
@@ -33,6 +42,22 @@ $shortcut.WorkingDirectory = $appDir
 $shortcut.Description = "Alice - the quiet browser"
 $shortcut.IconLocation = (Join-Path $appDir "alice.ico") + ",0"
 $shortcut.Save()
+
+# Desktop shortcut, so Alice starts from the desktop without a terminal.
+$desktopShortcut = $null
+if (-not $NoDesktop) {
+    $desktop = [Environment]::GetFolderPath("Desktop")
+    if ($desktop) {
+        New-Item -ItemType Directory -Force -Path $desktop | Out-Null
+        $desktopShortcut = Join-Path $desktop "Alice.lnk"
+        $link = $shell.CreateShortcut($desktopShortcut)
+        $link.TargetPath = $installed
+        $link.WorkingDirectory = $appDir
+        $link.Description = "Alice - the quiet browser"
+        $link.IconLocation = (Join-Path $appDir "alice.ico") + ",0"
+        $link.Save()
+    }
+}
 
 # App Paths makes the executable discoverable by Win+R, Explorer and search.
 $appPaths = "HKCU:\Software\Microsoft\Windows\CurrentVersion\App Paths\Alice.exe"
@@ -49,4 +74,5 @@ public static extern void SHChangeNotify(int eventId, int flags, System.IntPtr i
 
 Write-Output "installed  $installed"
 Write-Output "shortcut   $shortcutPath"
+if ($desktopShortcut) { Write-Output "desktop    $desktopShortcut" }
 Write-Output "search     Start -> type Alice, or Win+R -> Alice"

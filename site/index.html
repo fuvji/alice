@@ -266,6 +266,15 @@
   .cmd b{display:block;font-weight:300;font-size:9px;letter-spacing:.15em;text-transform:uppercase;color:var(--ink-3);margin-bottom:7px}
   .cmd .copy{margin-top:10px;font-size:10px;color:#c7ceff;background:rgba(139,150,255,.1);border:1px solid rgba(139,150,255,.2);padding:5px 11px;border-radius:var(--pill)}
   .cmd .copy:hover{background:rgba(139,150,255,.18)}
+  .cmd .copy:focus-visible{outline:1.5px solid rgba(160,170,255,.8);outline-offset:3px}
+  .cmd a{display:flex;justify-content:space-between;align-items:center;gap:12px;color:#c7ceff;text-decoration:none;padding:5px 0;border-bottom:1px dashed rgba(255,255,255,.07)}
+  .cmd a:last-child{border-bottom:0}
+  .cmd a:hover{color:#fff}
+  .cmd a span{color:var(--ink-3);font-size:9.5px;letter-spacing:.08em;text-transform:uppercase;white-space:nowrap}
+  .dl-links{display:flex;flex-wrap:wrap;gap:7px;margin-top:14px;position:relative;z-index:1}
+  .dl-links a{font-family:var(--mono);font-size:10px;color:var(--ink-2);padding:6px 10px;border-radius:var(--pill);border:1px solid var(--line);background:rgba(255,255,255,.03);transition:background .3s,border-color .3s,color .3s}
+  .dl-links a:hover{color:var(--ink);border-color:rgba(139,150,255,.3);background:rgba(139,150,255,.08)}
+  .dl-links a span{color:var(--ink-3);margin-left:4px}
 
   footer{padding:52px 0 42px;border-top:1px solid rgba(255,255,255,.06);margin-top:38px}
   .foot{display:flex;align-items:center;gap:18px;flex-wrap:wrap}
@@ -612,9 +621,9 @@
             <div class="icon" style="width:30px;height:30px"><svg viewBox="0 0 20 20" fill="none" stroke="currentColor" stroke-width="1.3" aria-hidden="true"><path d="M3 5.2 9.2 4v5.4H3V5.2Zm7.3-1.4L17 2.5v6.9h-6.7V3.8ZM3 10.6h6.2V16L3 14.8v-4.2Zm7.3 0H17v6.9l-6.7-1.3v-5.6Z" stroke-linejoin="round"/></svg></div>
             <h4>Windows</h4><span class="os" data-arch>10 · 11</span>
           </div>
-          <p>Native Win32 window with the system WebView2 runtime. Start Menu install, single instance, zero console.</p>
-          <code data-cmd>scripts\build.sh release</code>
-          <span class="state">native app · available from source</span>
+          <p>Native Win32 window with the system WebView2 runtime. Per-user setup with Desktop and Start Menu shortcuts, or one portable executable.</p>
+          <code data-cmd>Alice-Setup.exe · Alice-Portable.exe</code>
+          <span class="state">Windows 10 / 11 x64 · v1.0.0</span>
         </div>
 
         <div class="plat glass reveal" data-os="macos">
@@ -623,9 +632,9 @@
             <div class="icon" style="width:30px;height:30px"><svg viewBox="0 0 20 20" fill="none" stroke="currentColor" stroke-width="1.3" aria-hidden="true"><path d="M12.8 2.5c.2 1.3-.4 2.5-1.2 3.3-.8.8-2 1.3-3 1.2-.2-1.2.5-2.5 1.2-3.2.8-.8 2-1.2 3-1.3Z"/><path d="M15 14.3c-.6 1.4-1.4 2.6-2.6 2.6-1 0-1.4-.6-2.6-.6s-1.7.6-2.6.6c-1.2 0-2.4-1.6-3-3-1.2-2.8-.6-6 1.8-6.9 1-.4 1.9.3 2.6.3.7 0 1.8-.8 3-.5 1.2.2 2.1.8 2.7 1.6-2.4 1.3-2 4.6.7 5.9Z"/></svg></div>
             <h4>macOS</h4><span class="os" data-arch>11+</span>
           </div>
-          <p>The engine and audit CLI build with the Xcode toolchain. The native window is the next platform port.</p>
+          <p>The engine and audit CLI build with the Xcode toolchain. Prebuilt downloads are Windows x64 today.</p>
           <code data-cmd>./scripts/build.sh release</code>
-          <span class="state soon">engine + CLI available</span>
+          <span class="state soon">engine + CLI from source</span>
         </div>
 
         <div class="plat glass reveal" data-os="linux">
@@ -636,7 +645,7 @@
           </div>
           <p>Engine + CLI on glibc or musl. The window host will use WebKitGTK on Wayland or X11.</p>
           <code data-cmd>./scripts/build.sh release</code>
-          <span class="state soon">engine + CLI available</span>
+          <span class="state soon">engine + CLI from source</span>
         </div>
 
         <div class="plat glass reveal" data-os="steamos">
@@ -647,7 +656,7 @@
           </div>
           <p>Same portable engine and CLI, built in a SteamOS toolbox. Game Mode integration follows the Linux shell.</p>
           <code data-cmd>./scripts/build.sh release</code>
-          <span class="state soon">engine + CLI available</span>
+          <span class="state soon">engine + CLI from source</span>
         </div>
       </div>
     </div>
@@ -660,17 +669,25 @@
           <div class="detected-line"><i></i><span id="detected-copy">Scanning this device…</span></div>
           <div class="kicker">Download</div>
           <h2 id="download-title">Take the quiet<br>with you.</h2>
-          <p id="download-copy">Alice builds from source in about a minute. The site picks the matching target for your operating system and architecture; the repository holds the same commits either way.</p>
+          <p id="download-copy">Download the Windows x64 release: a per-user setup, a single-file portable app, a zip with the CLI, and SHA-256 checksums.</p>
           <div class="row">
-            <a class="btn btn-primary" id="download-button" href="https://github.com/fuvji/alice" rel="noopener">Open the repository</a>
+            <a class="btn btn-primary" id="download-button" href="https://github.com/fuvji/alice/releases/latest/download/Alice-Setup.exe" rel="noopener">Download Alice-Setup.exe</a>
+            <a class="btn btn-quiet" id="download-releases" href="https://github.com/fuvji/alice/releases/latest" rel="noopener">All releases</a>
             <a class="btn btn-quiet" href="https://github.com/fuvji/alice/blob/main/docs/BUILDING.md" rel="noopener">Build instructions</a>
           </div>
-          <p class="fineprint">No bundled engine, no third-party runtime, no licence server. Windows is the native build today; macOS, Linux and SteamOS run the portable engine and CLI while their window hosts land.</p>
+          <div class="dl-links" id="dl-links" aria-label="Release files">
+            <a href="https://github.com/fuvji/alice/releases/latest/download/Alice-Setup.exe" rel="noopener">Alice-Setup.exe<span>setup</span></a>
+            <a href="https://github.com/fuvji/alice/releases/latest/download/Alice-Portable.exe" rel="noopener">Alice-Portable.exe<span>portable</span></a>
+            <a href="https://github.com/fuvji/alice/releases/latest/download/Alice-Portable.zip" rel="noopener">Alice-Portable.zip<span>zip + CLI</span></a>
+            <a href="https://github.com/fuvji/alice/releases/latest/download/alice-cli.exe" rel="noopener">alice-cli.exe<span>audit CLI</span></a>
+            <a href="https://github.com/fuvji/alice/releases/latest/download/SHA256SUMS.txt" rel="noopener">SHA256SUMS.txt<span>checksums</span></a>
+          </div>
+          <p class="fineprint" id="fineprint">Needs the Microsoft Edge WebView2 Runtime (included with Windows 10 and 11). Per-user install, no administrator rights, no bundled engine, no account. Windows downloads are not code-signed yet. macOS, Linux and SteamOS run the portable engine and CLI from source while their window hosts land.</p>
         </div>
         <div class="cmd">
-          <b id="cmd-label">detected build</b>
-          <span id="cmd-body">git clone https://github.com/fuvji/alice<br>cd alice<br>./scripts/build.sh release</span>
-          <button class="copy" id="copy-command" type="button">Copy command</button>
+          <b id="cmd-label">windows x64 · release files</b>
+          <div id="cmd-body"></div>
+          <button class="copy" id="copy-command" type="button">Copy build command</button>
         </div>
       </div>
     </div>
@@ -758,6 +775,15 @@
 
   /* ---------- platform detection ---------- */
   var BUILD_LINES = ['git clone https://github.com/fuvji/alice', 'cd alice', './scripts/build.sh release'];
+  var RELEASE_BASE = 'https://github.com/fuvji/alice/releases/latest/download/';
+  var RELEASE_PAGE = 'https://github.com/fuvji/alice/releases/latest';
+  var RELEASE_FILES = [
+    { name: 'Alice-Setup.exe', note: 'setup' },
+    { name: 'Alice-Portable.exe', note: 'portable' },
+    { name: 'Alice-Portable.zip', note: 'zip + CLI' },
+    { name: 'alice-cli.exe', note: 'audit CLI' },
+    { name: 'SHA256SUMS.txt', note: 'checksums' }
+  ];
   var NAMES = {
     windows: { name: 'Windows', lines: BUILD_LINES },
     macos:   { name: 'macOS',   lines: BUILD_LINES },
@@ -766,6 +792,28 @@
   };
   var current = 'windows';
   var arch = 'x86_64';
+
+  function appendLines(body, lines){
+    body.textContent = '';
+    lines.forEach(function(line, index){
+      if (index) body.appendChild(document.createElement('br'));
+      body.appendChild(document.createTextNode(line));
+    });
+  }
+
+  function appendDownloads(body){
+    body.textContent = '';
+    RELEASE_FILES.forEach(function(file){
+      var link = document.createElement('a');
+      link.href = RELEASE_BASE + file.name;
+      link.rel = 'noopener';
+      link.appendChild(document.createTextNode(file.name));
+      var note = document.createElement('span');
+      note.textContent = file.note;
+      link.appendChild(note);
+      body.appendChild(link);
+    });
+  }
 
   function applyPlatform(os, source){
     current = NAMES[os] ? os : 'windows';
@@ -780,22 +828,33 @@
     var body = document.getElementById('cmd-body');
     var label = document.getElementById('cmd-label');
     var hero = document.getElementById('hero-download');
+    var links = document.getElementById('dl-links');
+    var copyBuild = document.getElementById('copy-command');
+    var isWindows = current === 'windows';
+    var canInstall = isWindows && arch === 'x86_64';
     if (detected) detected.textContent = name + ' · ' + arch + ' detected' + (source ? ' · ' + source : '');
-    if (button) button.textContent = 'Get Alice for ' + name;
-    if (hero) hero.textContent = 'Get alice for ' + name;
-    if (title) title.innerHTML = 'Take the quiet<br>with you.';
-    if (body) {
-      body.textContent = '';
-      NAMES[current].lines.forEach(function(line, index){
-        if (index) body.appendChild(document.createElement('br'));
-        body.appendChild(document.createTextNode(line));
-      });
+    if (button) {
+      button.textContent = canInstall ? 'Download Alice-Setup.exe' : (isWindows ? 'Windows x64 release' : 'Windows release · GitHub');
+      button.href = canInstall ? RELEASE_BASE + 'Alice-Setup.exe' : RELEASE_PAGE;
     }
-    if (label) label.textContent = 'build for ' + name.toLowerCase() + ' · ' + arch;
+    if (hero) {
+      hero.textContent = canInstall ? 'Get alice for Windows' : 'Get alice for ' + name;
+      hero.href = canInstall ? RELEASE_BASE + 'Alice-Setup.exe' : '#download';
+    }
+    if (title) title.innerHTML = 'Take the quiet<br>with you.';
+    if (links) links.style.display = canInstall ? '' : 'none';
+    if (label) label.textContent = canInstall ? 'windows x64 · release files' : 'build for ' + name.toLowerCase() + ' · ' + arch;
+    if (body) {
+      if (canInstall) appendDownloads(body);
+      else appendLines(body, NAMES[current].lines);
+    }
+    if (copyBuild) copyBuild.textContent = canInstall ? 'Copy build command' : 'Copy command';
     if (copy) {
-      copy.textContent = current === 'windows'
-        ? 'Windows runs the native window today. The command builds the same release the installer uses; scripts\\install.ps1 adds it to Start and search.'
-        : 'The portable engine and CLI build with this command. The native window for this platform is the next port; the repository is the only download source.';
+      copy.textContent = canInstall
+        ? 'Download the per-user setup (Start Menu and Desktop shortcuts, uninstaller) or the single-file portable app. Every release also ships the CLI and SHA-256 checksums; Alice needs the Microsoft Edge WebView2 Runtime that ships with Windows 10 and 11.'
+        : (isWindows
+          ? 'Prebuilt downloads are Windows x64 today; this device reports ' + arch + '. The portable engine and CLI build from source with the command shown.'
+          : 'Prebuilt downloads are Windows x64 today. The portable engine and CLI build with this command on this platform; releases hold the Windows setup, portable app, CLI and checksums.');
     }
   }
 
@@ -818,7 +877,7 @@
       applyPlatform(current, 'user agent');
     }).catch(function(){});
   }
-  document.querySelectorAll('.plat code').forEach(function(code){
+  document.querySelectorAll('.plat:not([data-os="windows"]) code').forEach(function(code){
     var os = code.closest('.plat').dataset.os;
     code.textContent = NAMES[os].lines[NAMES[os].lines.length - 1];
   });

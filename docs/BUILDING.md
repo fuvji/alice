@@ -25,7 +25,8 @@
 On Windows, after a release build:
 
 ```powershell
-./scripts/install.ps1         # per-user Start Menu + App Paths + Windows search
+./scripts/package.ps1         # dist/: Setup, Portable EXE, ZIP, CLI, SHA256SUMS
+./scripts/install.ps1         # per-user Start Menu + Desktop + App Paths + search
 ./scripts/test-find.ps1       # repeatable find-in-page runtime proof
 ./scripts/test-traffic.ps1    # ad/tracker/telemetry + rewrite proof
 ./scripts/test-headers.ps1    # header-shaping proof against a raw socket
@@ -35,9 +36,31 @@ On Windows, after a release build:
 ```
 
 `install.ps1` copies `alice-app.exe` to `%LOCALAPPDATA%\Alice\App\Alice.exe`,
-writes an `Alice.lnk` shortcut under the current user's Start Menu and registers
-`Alice.exe` under `HKCU:\Software\Microsoft\Windows\CurrentVersion\App Paths`.
-It needs no administrator rights. Windows search indexes the shortcut.
+adds the CLI, icon and documents, writes `Alice.lnk` shortcuts under the current
+user's Start Menu and Desktop (pass `-NoDesktop` to skip the Desktop shortcut)
+and registers `Alice.exe` under
+`HKCU:\Software\Microsoft\Windows\CurrentVersion\App Paths`. It needs no
+administrator rights. Windows search indexes the shortcut.
+
+## Downloads and releases
+
+`scripts/package.ps1` builds `dist/Alice-Portable.exe`, `dist/Alice-Portable.zip`,
+`dist/alice-cli.exe` and `dist/SHA256SUMS.txt`, and builds
+`dist/Alice-Setup.exe` from `installer/alice.iss` when Inno Setup 6 is
+installed (`ISCC.exe` on PATH, in `Program Files`, or set in `ISCC`). Use
+`-SkipBuild` to reuse existing release binaries and `-NoInstaller` on a machine
+without Inno Setup. The setup program is per-user, installs to
+`%LOCALAPPDATA%\Alice\App`, and creates Start Menu, Desktop and App Paths
+entries plus an uninstaller.
+
+Pushing a `v*` tag runs `.github/workflows/release.yml`: workspace tests in
+release mode, release build, `alice --self-check`, Inno Setup install, packaging,
+artifact verification, a silent install/uninstall smoke test, artifact upload
+and a GitHub release with the five files. Running the workflow manually builds
+and checks the artifacts without publishing. The website links to
+`https://github.com/fuvji/alice/releases/latest/download/<file>`.
+
+The downloads are not code-signed yet; SmartScreen can warn on first launch.
 
 `test-find.ps1` runs the app with an isolated `ALICE_DATA_DIR` and the
 `--find-check` flag, so it never touches the real profile and skips the
@@ -55,8 +78,8 @@ The native window is Win32 + WebView2 and therefore Windows-only in this build.
 The `alice-core` engine and the `alice` audit/CLI are portable and build on
 macOS, Linux and SteamOS with the same `scripts/build.sh release`; those
 platforms currently use `open` or `xdg-open` for the window handoff. The website
-detects the visitor's OS and architecture locally and recommends the matching
-target.
+detects the visitor's OS and architecture locally and offers the Windows x64
+setup and portable downloads first, with source build steps elsewhere.
 
 Or directly:
 

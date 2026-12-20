@@ -76,12 +76,36 @@ typed text when a page changes source meanwhile, and moves focus back to the
 page after a search or address jump.
 
 The window code is split by concern: `crates/alice-app/src/app.rs` owns the
-frame, tabs and events; `app/check.rs` holds the isolated runtime check modes
+frame, tabs and events; `app/bookmark_ui.rs` owns bookmark hit-testing, the
+bookmark right-click menu, clipboard copy, address normalisation and the dark
+modal bookmark editor; `app/check.rs` holds the isolated runtime check modes
 (`--find-check`, `--cosmetic-check`, `--idle-check`); `app/pages.rs` holds the
 embedded HTML/CSS/JS templates for the find bar, New Tab, the internal
 `alice:` pages and the blocked page; `icons.rs` draws the toolbar glyphs. The
 check modes share the normal window and event path and add only their scripts,
 timers and result files.
+
+## Chrome, bookmarks and edit menus
+
+The interface is dark only: the window, tabs, toolbar, bookmarks bar, menus,
+dialogs and internal pages use the same ink palette, and the process requests
+dark native Win32 menus through `uxtheme` ordinals 135/136. Right-clicking a
+bookmark chip opens a menu with Open bookmark, Copy link, Edit bookmark… and
+Delete bookmark. Copy link writes the address to the Windows clipboard only on
+that explicit command. Edit bookmark opens a modal owner-drawn dialog with
+title and address edit controls; the address is normalised through
+`resolve_with` as `https://` unless it is a valid `http://` or `https://` URL,
+and Save writes `bookmarks.tsv` immediately. Delete removes the bookmark and
+saves at once. `&` in bookmark and tab labels is drawn literally.
+
+Right-clicking the address bar opens a native edit menu with Undo, Cut, Copy,
+Paste, Delete and Select all. `Ctrl+A` is handled explicitly in the edit
+subclass, `Ctrl+L` and `Ctrl+K` focus the bar and select its text, and Esc
+restores the active tab's address. The main ⋮ menu has cleaner labels and
+shortcuts; history clearing lives on the history page (`alice:history`) rather
+than in the main menu. Settings lists the five search engines as direct chips
+and adds a separate **Hide cookie notices & overlays** switch (`cosmetic_css`)
+next to the other protection switches.
 
 There are two keyboard paths. Window and address-bar keys go through `WM_KEYDOWN`
 and the edit subclass. Page-focused keys go through
@@ -95,26 +119,35 @@ focus, like the other tab mutations.
 
 ## Idle governor
 
-The window owns a 5 s timer (`SetTimer`) and also runs the governor on
-`WM_ACTIVATE` and on minimize. Each tick reads `GetForegroundWindow`,
-`IsIconic` and `GetLastInputInfo`. Alice counts as background when it is
-minimized, not the foreground window, or the user has been idle for 60 s.
+The window owns a 2 s timer (`SetTimer`, `IDLE_TICK_MS`) and also runs the
+governor on `WM_ACTIVATE`, on minimize and on native input. Each tick reads
+`GetForegroundWindow`, `IsIconic` and `GetLastInputInfo`. Alice counts as
+background when it is minimized, not the foreground window, or the user has
+been idle for 30 s (`USER_IDLE_MS`).
 
 - Every hidden tab is kept on `ICoreWebView2_19::put_MemoryUsageTargetLevel`
   low (1) and its active state is cleared. The active tab gets the normal
   target only while Alice is foreground and the user is present.
 - A hidden tab that has been inactive past the grace period is suspended with
-  `ICoreWebView2_3::TrySuspend`. The grace is 15 s when Alice is background and
-  90 s otherwise. The call is asynchronous: its completion handler confirms
-  success before the tab counts as sleeping, and a failure (for example
-  because the page is playing audio) leaves the tab awake and is retried on
-  the next tick. A tab that becomes visible while the request is pending is
-  resumed at once.
+  `ICoreWebView2_3::TrySuspend`. The grace is 30 s in a foreground window and
+  3 s when Alice is background or the user is idle. The call is asynchronous:
+  its completion handler confirms success before the tab counts as sleeping,
+  and a failure (for example because the page is playing audio) leaves the tab
+  awake and is retried on the next tick. A tab that becomes visible while the
+  request is pending is resumed at once.
+- After 3 s in the background or 30 s of user idle, Alice enters **full rest**:
+  every controller, including the active one, is hidden, set to the low memory
+  target and suspended with `TrySuspend`, so scripts stop and renderer
+  resources are released. A 250 ms wake timer (`WAKE_TICK_MS`) plus native
+  input messages resume the active tab in place as soon as input returns; a
+  background rest wakes immediately on window activation. Hidden tabs stay
+  suspended until activated.
 - Activating a tab calls `Resume` first if it was suspended, then makes it
-  visible, sets the normal memory target and refreshes its activity
-  timestamp. Page state, history and URL survive suspension.
+  visible, sets the normal memory target and refreshes its activity timestamp.
+  Page state, history and URL survive suspension.
 - The policy (`is_background`, `sleep_threshold_ms`) is pure and unit-tested;
-  the trace log records `tab N sleeping` / `tab N resumed` when enabled.
+  the trace log records `session resting`, `session awake` and `tab N sleeping`
+  / `tab N resumed` when enabled.
 - `scripts/test-idle.ps1` proves the whole path on a live WebView2 view: the
   hidden tab's timer still ticks after another tab takes focus, stops for the
   two-second suspended window, and continues from the next counter value after
@@ -240,15 +273,19 @@ site's rule does not apply, and a control stays visible.
 ## Engine hardening
 
 The environment is created with Alice's own `ICoreWebView2EnvironmentOptions`
-COM object, which passes `ENGINE_ARGUMENTS` (background networking, component
-updates, crash upload, pings, field trials, sync, domain reliability,
-client-side phishing detection and Edge's identity/shopping/on-ramp features
-off), reports the target compatible browser version as the version of the
-runtime found on disk, and refuses OS single sign-on. Its `QueryInterface`
-answers only `IUnknown` and `ICoreWebView2EnvironmentOptions`, so the loader's
-probes for newer options interfaces fail cleanly instead of reading past the
-vtable. `ICoreWebView2Settings` turns off web messages, script dialogs and
-host objects; `ICoreWebView2Settings4` turns off password autofill;
+COM object, which passes `ENGINE_ARGUMENTS`: background networking and
+background mode off, component updates and background component extensions
+off, crash upload, pings, field trials, sync, domain reliability and
+client-side phishing detection off, Privacy Sandbox APIs, ad topics, attribution
+reporting, interest groups, private aggregation, shared storage, trust tokens,
+related-website sets, segmentation and network time queries off, Edge's
+identity/shopping/on-ramp features off, forced dark mode on, `--lang=en-US`
+and `--accept-lang=en-US,en`. It reports the target compatible browser version
+as the version of the runtime found on disk and refuses OS single sign-on. Its
+`QueryInterface` answers only `IUnknown` and `ICoreWebView2EnvironmentOptions`,
+so the loader's probes for newer options interfaces fail cleanly instead of
+reading past the vtable. `ICoreWebView2Settings` turns off web messages, script
+dialogs and host objects; `ICoreWebView2Settings4` turns off password autofill;
 `ICoreWebView2Settings8` turns off SmartScreen reputation checks. Every
 permission request is answered with `DENY`.
 
@@ -283,6 +320,24 @@ stripped symbols. The engine has no dependencies, so the link line is short by
 construction. Anything that would grow the binary has to justify itself against
 a measured cost.
 
+## Packaging and releases
+
+`scripts/package.ps1` stages `dist/`: `Alice-Portable.exe` (the native app),
+`Alice-Portable.zip` (app renamed `Alice.exe` plus CLI, icon, licence and
+README), `alice-cli.exe`, `SHA256SUMS.txt`, and — when Inno Setup 6 (`ISCC.exe`)
+is present — `Alice-Setup.exe` from `installer/alice.iss`. The installer is
+per-user (`PrivilegesRequired=lowest`), defaults to
+`%LOCALAPPDATA%\Alice\App`, creates Start Menu and Desktop shortcuts, registers
+`Alice.exe` under HKCU App Paths and ships an uninstaller.
+
+`.github/workflows/release.yml` runs on `v*` tags (and manually without
+publishing): it tests the workspace in release mode, builds, runs the CLI
+self-check, installs Inno Setup, packages, verifies every download, smoke-tests
+silent install and uninstall on a runner, uploads artifacts and creates a
+GitHub release with the five files. The website's download buttons point at
+`releases/latest/download/…`, and `scripts/install.ps1` installs from a local
+checkout with the same shortcuts and App Paths registration.
+
 ## Honest limits
 
 Alice is a native shell over the platform WebView2 engine, not a new rendering
@@ -295,17 +350,26 @@ engine. That means:
   header shaping. The storage partition remains an engine API only: WebView2
   owns its cookie jar inside the profile, which is erased before the next
   launch by default.
-- Tabs are horizontal only. There is no vertical tab strip, split view or tab
-  grouping. Inactive tabs get the low memory target and are suspended after an
-  idle grace period; there is no separate tab-tree UI or per-site sleep list.
+- Tabs are horizontal only. There is no vertical tab strip, split view, tab
+  grouping or containers. Inactive tabs get the low memory target and are
+  suspended after 30 s (3 s in the background); after 3 s background or 30 s of
+  user idle every tab enters full rest. There is no tab-tree UI or per-site
+  sleep list.
+- Unlike Helium, Alice has no Chromium-level uBlock Origin with scriptlets or
+  CNAME uncloaking, no fingerprint noise (canvas, WebGL, fonts, timezone, user
+  agent), no private sync, no onboarding flow, no auto-updater and no
+  third-party cookie blocking beyond the erased profile.
 - Cosmetic filtering injects CSS only: procedural selectors and scriptlets are
   skipped, and CSS is injected after the document commits, so a banner can be
   visible for a frame on slow pages.
 - There is no password manager, sync, private mode or download manager, and
   WebView2 cannot load arbitrary Chromium extensions.
-- Zoom, five protection switches, ephemeral-profile control and the always-on
-  bookmarks bar are available; there is no full settings surface for every WebView2
-  policy.
+- Settings exposes five search-engine chips, zoom, six protection switches
+  (ad blocking, HTTPS upgrade, tracking removal, referrer policy, cosmetic
+  cookie-notice hiding, session erase) and history/cache clearing; there is no
+  per-site allow list or full settings surface for every WebView2 policy.
+- The Windows setup and portable downloads are not code-signed yet, and there
+  is no automatic update service or default-browser registration.
 - Alice does not perform TLS interception and never will.
 - A browser is not a sandbox boundary by itself. Alice relies on the OS
   webview's process isolation.
