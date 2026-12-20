@@ -79,7 +79,12 @@ foreach ($name in $releaseFiles) {
     $hash = (Get-FileHash -LiteralPath $path -Algorithm SHA256).Hash.ToLowerInvariant()
     $lines += "$hash  $name"
 }
-$lines | Set-Content (Join-Path $dist "SHA256SUMS.txt") -Encoding ascii
+# Write LF line endings so `sha256sum -c` works on every platform, not only Windows.
+[System.IO.File]::WriteAllText(
+    (Join-Path $dist "SHA256SUMS.txt"),
+    (($lines -join "`n") + "`n"),
+    (New-Object System.Text.ASCIIEncoding)
+)
 
 Write-Output "packaged downloads in $dist"
 Get-ChildItem -LiteralPath $dist -File |
