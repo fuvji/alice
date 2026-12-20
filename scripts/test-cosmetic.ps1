@@ -12,10 +12,10 @@ $exe = Join-Path $root "target\release\alice-app.exe"
 if (-not (Test-Path $exe)) {
     throw "build the app first: cargo build --release -p alice-app"
 }
+. (Join-Path $PSScriptRoot "lib\http-server.ps1")
 
-$listener = New-Object System.Net.Sockets.TcpListener([System.Net.IPAddress]::Any, 0)
-$listener.Start()
-$port = $listener.LocalEndpoint.Port
+$server = Start-AliceHttpServer
+$port = $server.Port
 
 $page = "<!doctype html><meta charset=utf-8><title>Cosmetic</title>" +
         "<style>div{display:block;width:24px;height:12px}</style>" +
@@ -37,60 +37,16 @@ $failed = $false
 $served = 0
 $hosts = New-Object System.Collections.Generic.List[string]
 
-function Read-Request($stream) {
-    $buffer = New-Object System.Collections.Generic.List[byte]
-    $one = New-Object byte[] 1
-    $stream.ReadTimeout = 1500
-    try {
-        while ($buffer.Count -lt 16384) {
-            $n = $stream.Read($one, 0, 1)
-            if ($n -le 0) { break }
-            $buffer.Add($one[0])
-            $count = $buffer.Count
-            if ($count -ge 4 -and
-                $buffer[$count - 4] -eq 13 -and $buffer[$count - 3] -eq 10 -and
-                $buffer[$count - 2] -eq 13 -and $buffer[$count - 1] -eq 10) {
-                break
-            }
-        }
-    } catch {
-        return $null
+$handler = {
+    param($request)
+    if ($request.Headers.ContainsKey("host")) {
+        $hosts.Add($request.Headers["host"])
     }
-    if ($buffer.Count -eq 0) { return $null }
-    return [System.Text.Encoding]::ASCII.GetString($buffer.ToArray())
-}
-
-function Serve-One($listener) {
-    $client = $listener.AcceptTcpClient()
-    try {
-        $stream = $client.GetStream()
-        $text = Read-Request $stream
-        if ($null -eq $text) { return }
-        $lines = $text -split "`r`n"
-        $parts = $lines[0] -split " "
-        $path = if ($parts.Length -ge 2) { $parts[1] } else { "/" }
-        foreach ($line in $lines) {
-            if ($line.StartsWith("Host:", [System.StringComparison]::OrdinalIgnoreCase)) {
-                $hosts.Add($line.Substring(5).Trim())
-            }
-        }
-        if ($path -eq "/") {
-            $script:served += 1
-            $type = "text/html; charset=utf-8"
-            $body = $pageBytes
-            $status = "200 OK"
-        } else {
-            $type = "text/plain"
-            $body = [byte[]]@()
-            $status = "404 Not Found"
-        }
-        $head = "HTTP/1.1 $status`r`nContent-Type: $type`r`nContent-Length: $($body.Length)`r`nCache-Control: no-store`r`nConnection: close`r`n`r`n"
-        $headBytes = [System.Text.Encoding]::ASCII.GetBytes($head)
-        $stream.Write($headBytes, 0, $headBytes.Length)
-        if ($body.Length -gt 0) { $stream.Write($body, 0, $body.Length) }
-        $stream.Flush()
-    } finally {
-        $client.Close()
+    if ($request.Path -eq "/") {
+        $script:served += 1
+        Send-AliceHttpResponse -Request $request -ContentType "text/html; charset=utf-8" -Body $pageBytes
+    } else {
+        Send-AliceHttpResponse -Request $request -Status "404 Not Found"
     }
 }
 
@@ -100,7 +56,7 @@ try {
     $resultPath = Join-Path $data "cosmetic-check.json"
     $deadline = (Get-Date).AddSeconds(25)
     while ((Get-Date) -lt $deadline -and -not (Test-Path $resultPath)) {
-        while ($listener.Pending()) { Serve-One $listener }
+        Receive-AliceHttpRequests -Server $server -Handler $handler
         Start-Sleep -Milliseconds 20
         $app.Refresh()
         if ($app.HasExited -and -not (Test-Path $resultPath)) { break }
@@ -155,7 +111,7 @@ finally {
     if ($app -and -not $app.HasExited) {
         Stop-Process -Id $app.Id -Force -ErrorAction SilentlyContinue
     }
-    try { $listener.Stop() } catch { }
+    Stop-AliceHttpServer $server
     if ($null -eq $oldDataDir) {
         Remove-Item Env:ALICE_DATA_DIR -ErrorAction SilentlyContinue
     } else {

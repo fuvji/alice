@@ -6,6 +6,8 @@
 #[cfg(windows)]
 mod app;
 #[cfg(windows)]
+mod icons;
+#[cfg(windows)]
 mod webview2;
 #[cfg(windows)]
 mod win32;

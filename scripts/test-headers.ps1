@@ -12,10 +12,10 @@ $exe = Join-Path $root "target\release\alice-app.exe"
 if (-not (Test-Path $exe)) {
     throw "build the app first: cargo build --release -p alice-app"
 }
+. (Join-Path $PSScriptRoot "lib\http-server.ps1")
 
-$listener = New-Object System.Net.Sockets.TcpListener([System.Net.IPAddress]::Any, 0)
-$listener.Start()
-$port = $listener.LocalEndpoint.Port
+$server = Start-AliceHttpServer
+$port = $server.Port
 $page = "<!doctype html><meta charset=utf-8><title>headers</title>" +
         "<img src=`"http://127.0.0.2:$port/cross.png`" alt=`"`">" +
         "<img src=`"http://127.0.0.1:$port/same.png`" alt=`"`">" +
@@ -35,27 +35,22 @@ $captured = @{}
 $app = $null
 $failed = $false
 
-function Read-Request($stream) {
-    $buffer = New-Object System.Collections.Generic.List[byte]
-    $one = New-Object byte[] 1
-    $stream.ReadTimeout = 1500
-    try {
-        while ($buffer.Count -lt 16384) {
-            $n = $stream.Read($one, 0, 1)
-            if ($n -le 0) { break }
-            $buffer.Add($one[0])
-            $count = $buffer.Count
-            if ($count -ge 4 -and
-                $buffer[$count - 4] -eq 13 -and $buffer[$count - 3] -eq 10 -and
-                $buffer[$count - 2] -eq 13 -and $buffer[$count - 1] -eq 10) {
-                break
-            }
-        }
-    } catch {
-        return $null
+$handler = {
+    param($request)
+    $path = $request.Path
+    if (-not $captured.ContainsKey($path)) {
+        $captured[$path] = $request.Headers
     }
-    if ($buffer.Count -eq 0) { return $null }
-    return [System.Text.Encoding]::ASCII.GetString($buffer.ToArray())
+    if ($path -eq "/") {
+        Send-AliceHttpResponse -Request $request -ContentType "text/html; charset=utf-8" -Body $pageBytes
+    } elseif ($path -eq "/cross.png" -or $path -eq "/same.png") {
+        Send-AliceHttpResponse -Request $request -ContentType "image/gif" -Body $gif
+    } elseif ($path -eq "/clicked") {
+        $body = [System.Text.Encoding]::UTF8.GetBytes("<!doctype html><title>arrived</title>ok")
+        Send-AliceHttpResponse -Request $request -ContentType "text/html; charset=utf-8" -Body $body
+    } else {
+        Send-AliceHttpResponse -Request $request -Status "404 Not Found"
+    }
 }
 
 try {
@@ -63,54 +58,7 @@ try {
     $app = Start-Process -FilePath $exe -ArgumentList $uri -PassThru
     $deadline = (Get-Date).AddSeconds(25)
     while ((Get-Date) -lt $deadline) {
-        while ($listener.Pending()) {
-            $client = $listener.AcceptTcpClient()
-            try {
-                $stream = $client.GetStream()
-                $text = Read-Request $stream
-                if ($null -ne $text) {
-                    $lines = $text -split "`r`n"
-                    $parts = $lines[0] -split " "
-                    $path = if ($parts.Length -ge 2) { $parts[1] } else { "/" }
-                    $headers = @{}
-                    foreach ($line in $lines) {
-                        $colon = $line.IndexOf(":")
-                        if ($colon -gt 0) {
-                            $name = $line.Substring(0, $colon).Trim().ToLowerInvariant()
-                            $value = $line.Substring($colon + 1).Trim()
-                            $headers[$name] = $value
-                        }
-                    }
-                    if (-not $captured.ContainsKey($path)) {
-                        $captured[$path] = $headers
-                    }
-                    if ($path -eq "/") {
-                        $type = "text/html; charset=utf-8"
-                        $body = $pageBytes
-                        $status = "200 OK"
-                    } elseif ($path -eq "/cross.png" -or $path -eq "/same.png") {
-                        $type = "image/gif"
-                        $body = $gif
-                        $status = "200 OK"
-                    } elseif ($path -eq "/clicked") {
-                        $type = "text/html; charset=utf-8"
-                        $body = [System.Text.Encoding]::UTF8.GetBytes("<!doctype html><title>arrived</title>ok")
-                        $status = "200 OK"
-                    } else {
-                        $type = "text/plain"
-                        $body = [byte[]]@()
-                        $status = "404 Not Found"
-                    }
-                    $head = "HTTP/1.1 $status`r`nContent-Type: $type`r`nContent-Length: $($body.Length)`r`nCache-Control: no-store`r`nConnection: close`r`n`r`n"
-                    $headBytes = [System.Text.Encoding]::ASCII.GetBytes($head)
-                    $stream.Write($headBytes, 0, $headBytes.Length)
-                    if ($body.Length -gt 0) { $stream.Write($body, 0, $body.Length) }
-                    $stream.Flush()
-                }
-            } finally {
-                $client.Close()
-            }
-        }
+        Receive-AliceHttpRequests -Server $server -Handler $handler
         if ($captured.ContainsKey("/") -and $captured.ContainsKey("/cross.png") -and $captured.ContainsKey("/same.png") -and $captured.ContainsKey("/clicked")) {
             break
         }
@@ -174,7 +122,7 @@ finally {
     if ($app -and -not $app.HasExited) {
         Stop-Process -Id $app.Id -Force -ErrorAction SilentlyContinue
     }
-    try { $listener.Stop() } catch { }
+    Stop-AliceHttpServer $server
     if ($null -eq $oldDataDir) {
         Remove-Item Env:ALICE_DATA_DIR -ErrorAction SilentlyContinue
     } else {

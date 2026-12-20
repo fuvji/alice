@@ -43,6 +43,8 @@ It needs no administrator rights. Windows search indexes the shortcut.
 `--find-check` flag, so it never touches the real profile and skips the
 single-instance guard. `test-cosmetic.ps1` uses `--cosmetic-check` the same
 way, and `test-idle.ps1` uses `--idle-check` with two local URLs.
+`test-headers.ps1`, `test-idle.ps1` and `test-cosmetic.ps1` share the
+raw-socket HTTP fixture helper in `scripts/lib/http-server.ps1`.
 
 The native app is `target/release/alice-app.exe`; the audit/self-check CLI is
 `target/release/alice.exe`. **Alice Browser.lnk** (through the console-free

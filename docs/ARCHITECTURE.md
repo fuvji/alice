@@ -60,10 +60,23 @@ The tab strip and toolbar are painted and hit-tested by Win32, not by a web
 page. Each tab has a close hit box and the strip has a **+** control;
 middle-click on a tab closes it. Tab width shrinks from 210 px toward 64 px as
 tabs are added, then the title is ellipsised. Back, forward, reload, bookmark and
-menu are vector icons drawn with GDI lines and polygons, not an icon font, so
-they cannot fall back to tofu boxes on a machine with a different symbol font.
-A compact bookmarks strip sits under the toolbar and is one more painted hit
-region, not another child window.
+menu are thin-line icons drawn with GDI+ (loaded at runtime from the
+`gdiplus.dll` that ships with Windows) on a 24-unit grid with anti-aliased
+strokes, round caps and round joins. They never depend on an icon font, so they
+cannot fall back to tofu boxes on a machine with a different symbol font, and
+they scale with each button at every DPI. Toolbar buttons stay plain at rest
+and show a soft circular fill on hover or press. The window uses DWM rounded
+corners and a caption color that matches the dark chrome where Windows 11
+supports it. Chrome type is Segoe UI Light (`FW_LIGHT`); internal pages and
+the find bar use weight 300 (200 for display numbers) with `font-synthesis`
+disabled, so no view ever renders bold. A compact bookmarks strip sits under
+the toolbar and is one more painted hit region, not another child window.
+
+The window code is split by concern: `crates/alice-app/src/app.rs` owns the
+frame, tabs and events; `app/check.rs` holds the isolated runtime check modes
+(`--find-check`, `--cosmetic-check`, `--idle-check`); `icons.rs` draws the
+toolbar glyphs. The check modes share the normal window and event path and add
+only their scripts, timers and result files.
 
 There are two keyboard paths. Window and address-bar keys go through `WM_KEYDOWN`
 and the edit subclass. Page-focused keys go through

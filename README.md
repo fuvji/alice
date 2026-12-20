@@ -33,8 +33,8 @@ filtering (4 checks), find-in-page (12 checks), tab suspend and resume (13
 checks) and cosmetic-rule hiding (8 checks).
 
 Native app: `alice-app.exe` is a Win32 browser window with a compact dark tab
-strip, a vector-drawn toolbar (no icon-font dependency), a rounded address bar
-and a Helium-style bookmarks strip. Tabs open with **+** or `Ctrl+T`, close with
+strip, anti-aliased thin-line icons (no icon-font dependency), a rounded address
+bar, rounded window corners and a Helium-style bookmarks strip. Tabs open with **+** or `Ctrl+T`, close with
 the tab's **×**, `Ctrl+W` or a middle-click, and switch by click, `Ctrl+Tab` or
 `Ctrl+Shift+Tab`. Each tab owns a separate WebView2 controller and page view;
 inactive views are hidden, placed on WebView2's low memory target and, after a
@@ -266,6 +266,8 @@ crates/alice-core/       engine, zero dependencies
 crates/alice-app/        native Win32 window + raw WebView2 COM
   src/main.rs           native window entry point (Windows; engine/CLI portable)
   src/app.rs            window, tabs, menu, bookmarks, history, traffic policy
+  src/app/check.rs      isolated runtime check modes and their injected scripts
+  src/icons.rs          anti-aliased thin-line toolbar icons (GDI+)
   src/webview2.rs       environment, per-tab controllers, events
   src/win32.rs          minimal user32/gdi32/ole32 bindings
 crates/alice-shell/      CLI, audit, legacy app-mode launcher
@@ -276,6 +278,7 @@ site/                    single-file website
 deploy/worker.js         asset worker with strict CSP
 docs/                    architecture, privacy, building
 scripts/                 build and filter-update wrappers
+  lib/http-server.ps1   shared raw-socket HTTP fixture helper for proof scripts
 ```
 
 ## Tests

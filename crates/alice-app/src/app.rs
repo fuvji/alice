@@ -16,8 +16,12 @@ use alice_core::{
     HeaderPlan, Resolution, ResourceType, SearchEngine, Session, Settings, Url, Verdict,
 };
 
+use crate::icons::{self, Icon};
 use crate::webview2;
 use crate::win32::*;
+
+mod check;
+use check::Check;
 
 const LOADER: &[u8] = include_bytes!("../../../runtime/WebView2Loader.dll");
 const ICON: &[u8] = include_bytes!("../../../runtime/alice.ico");
@@ -41,17 +45,6 @@ const SLEEP_FOREGROUND_MS: u64 = 90_000;
 const SLEEP_BACKGROUND_MS: u64 = 15_000;
 const SIZE_MINIMIZED: usize = 1;
 
-/// Runtime check timings (`--idle-check`): hidden warm-up, suspended quiet
-/// window, post-resume observation, and the suspend-confirmation timeout.
-const TIMER_CHECK: usize = 2;
-const CHECK_TICK_MS: u32 = 100;
-const IDLE_WARMUP_MS: u64 = 1_800;
-const IDLE_QUIET_MS: u64 = 2_000;
-const IDLE_RESUME_MS: u64 = 1_500;
-const IDLE_TIMEOUT_MS: u64 = 8_000;
-/// The cosmetic runtime check maps this host to loopback so the bundled site
-/// rule for it applies to a local fixture page.
-const COSMETIC_CHECK_HOST: &str = "24ur.com";
 const ADDRESS_HINT: &str = "Search or enter address";
 const NEW_TAB: i32 = 30;
 const TAB_MIN: i32 = 64;
@@ -93,18 +86,6 @@ const MENU_TOGGLE_BOOKS: usize = 115;
 const MENU_UPDATE: usize = 116;
 const EM_SETMARGINS: u32 = 0xD3;
 
-#[derive(Clone, Copy)]
-enum Icon {
-    Back,
-    Forward,
-    Reload,
-    Star,
-    StarFilled,
-    More,
-    Close,
-    Plus,
-}
-
 const fn rgb(r: u8, g: u8, b: u8) -> u32 {
     ((b as u32) << 16) | ((g as u32) << 8) | (r as u32)
 }
@@ -124,34 +105,6 @@ struct Tab {
     suspend_pending: bool,
     /// Renderer currently asked to use its low memory target level.
     memory_low: bool,
-}
-
-#[derive(Clone, Copy, PartialEq, Eq)]
-enum Check {
-    None,
-    Find,
-    Cosmetic,
-    Idle,
-}
-
-#[derive(Clone, Copy, PartialEq, Eq)]
-enum IdleStage {
-    WaitFirst,
-    WaitSecond,
-    Warmup,
-    WaitSuspend,
-    Quiet,
-    Resume,
-}
-
-struct IdleCheck {
-    second: String,
-    first_id: usize,
-    second_id: usize,
-    first_url: String,
-    stage: IdleStage,
-    since: u64,
-    suspended: bool,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -196,7 +149,7 @@ struct App {
     closed: Vec<String>,
     check: Check,
     check_ready: bool,
-    idle_check: Option<IdleCheck>,
+    idle_check: Option<check::IdleCheck>,
 }
 
 struct TabHit {
@@ -291,36 +244,15 @@ fn active_core(app: &App) -> *mut c_void {
 
 pub fn run() {
     let args: Vec<String> = std::env::args().skip(1).collect();
-    let mut check = Check::None;
-    let mut targets: Vec<String> = Vec::new();
-    for arg in &args {
-        match arg.as_str() {
-            "--find-check" => check = Check::Find,
-            "--cosmetic-check" => check = Check::Cosmetic,
-            "--idle-check" => check = Check::Idle,
-            _ if arg.starts_with('-') => {}
-            _ => targets.push(arg.clone()),
-        }
-    }
+    let (check, targets) = check::parse_flags(&args);
     let mut target = targets.first().cloned().unwrap_or_default();
     if check == Check::Find && !target.contains("://") && !target.is_empty() {
         target = file_url(&target);
     }
     let mut prefs = load_preferences();
-    if check == Check::Cosmetic {
-        // The cosmetic proof serves a plain HTTP fixture on a mapped host.
-        prefs.settings.https_upgrade = false;
-    }
+    check::apply_preferences(check, &mut prefs);
     let initial = initial_url(&target, engine(&prefs.engine_key));
-    let idle_check = (check == Check::Idle).then(|| IdleCheck {
-        second: targets.get(1).cloned().unwrap_or_default(),
-        first_id: 0,
-        second_id: 0,
-        first_url: initial.clone(),
-        stage: IdleStage::WaitFirst,
-        since: 0,
-        suspended: false,
-    });
+    let idle_check = check::idle_state(check, &targets, &initial);
 
     unsafe {
         SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
@@ -460,7 +392,12 @@ pub fn run() {
         layout(&mut app);
         SetTimer(hwnd, TIMER_IDLE, IDLE_TICK_MS, ptr::null_mut());
         if check == Check::Idle {
-            SetTimer(hwnd, TIMER_CHECK, CHECK_TICK_MS, ptr::null_mut());
+            SetTimer(
+                hwnd,
+                check::TIMER_CHECK,
+                check::CHECK_TICK_MS,
+                ptr::null_mut(),
+            );
         }
 
         ShowWindow(hwnd, SW_SHOW);
@@ -539,19 +476,19 @@ const FIND_SCRIPT: &str = r#"
     .bar{display:flex;align-items:center;gap:6px;padding:7px 9px 7px 12px;border-radius:999px;
       background:rgba(20,21,27,.94);border:1px solid rgba(255,255,255,.14);color:#f4f4f7;
       box-shadow:0 18px 46px -20px rgba(0,0,0,.82),inset 0 1px 0 rgba(255,255,255,.09);
-      font:13px 'Segoe UI',system-ui,sans-serif;backdrop-filter:blur(18px) saturate(150%);
+      font:300 13px 'Segoe UI',system-ui,sans-serif;font-synthesis:none;backdrop-filter:blur(18px) saturate(150%);
       -webkit-backdrop-filter:blur(18px) saturate(150%);max-width:calc(100vw - 36px)}
     .mk{width:18px;height:18px;flex:none;color:#9aa4ff}
     input{width:220px;min-width:90px;background:rgba(255,255,255,.07);border:1px solid transparent;
       border-radius:999px;color:inherit;font:inherit;padding:7px 12px;outline:none}
     input::placeholder{color:#858894}
     input:focus{border-color:rgba(154,164,255,.65);background:rgba(255,255,255,.1)}
-    .count{min-width:42px;text-align:center;color:#a9abb4;font-variant-numeric:tabular-nums;font-size:11px}
+    .count{min-width:42px;text-align:center;color:#a9abb4;font-variant-numeric:tabular-nums;font-size:11px;font-weight:300}
     button{border:0;width:27px;height:27px;border-radius:50%;background:transparent;color:#a9abb4;
-      cursor:pointer;font:16px 'Segoe UI Symbol',system-ui;display:grid;place-items:center;padding:0}
+      cursor:pointer;display:grid;place-items:center;padding:0}
+    button svg{width:15px;height:15px;display:block}
     button:hover{background:rgba(255,255,255,.12);color:#fff}
     button:focus-visible{outline:2px solid #9aa4ff;outline-offset:1px}
-    button[data-close]{font-size:18px}
     ::selection{background:rgba(111,124,255,.45)}
     @media (max-width:560px){input{width:120px}.bar{gap:4px;padding-left:9px}}
     @media (prefers-reduced-motion:reduce){*{transition:none!important;animation:none!important}}
@@ -597,18 +534,29 @@ const FIND_SCRIPT: &str = r#"
   count.className = 'count';
   count.setAttribute('aria-live', 'polite');
   count.textContent = '0/0';
-  function makeButton(id, text, label) {
+  function makeButton(id, path, label) {
     const button = document.createElement('button');
     button.id = id;
     button.type = 'button';
     button.title = label;
     button.setAttribute('aria-label', label);
-    button.textContent = text;
+    const icon = document.createElementNS('http://www.w3.org/2000/svg', 'svg');
+    icon.setAttribute('viewBox', '0 0 24 24');
+    icon.setAttribute('aria-hidden', 'true');
+    const stroke = document.createElementNS('http://www.w3.org/2000/svg', 'path');
+    stroke.setAttribute('d', path);
+    stroke.setAttribute('fill', 'none');
+    stroke.setAttribute('stroke', 'currentColor');
+    stroke.setAttribute('stroke-width', '1.9');
+    stroke.setAttribute('stroke-linecap', 'round');
+    stroke.setAttribute('stroke-linejoin', 'round');
+    icon.appendChild(stroke);
+    button.appendChild(icon);
     return button;
   }
-  const previous = makeButton('alice-find-prev', '↑', 'Previous match');
-  const next = makeButton('alice-find-next', '↓', 'Next match');
-  const closeButton = makeButton('alice-find-close', '×', 'Close find');
+  const previous = makeButton('alice-find-prev', 'M6 14.5l6-6 6 6', 'Previous match');
+  const next = makeButton('alice-find-next', 'M6 9.5l6 6 6-6', 'Next match');
+  const closeButton = makeButton('alice-find-close', 'M7 7l10 10M17 7L7 17', 'Close find');
   closeButton.setAttribute('data-close', '');
   bar.append(svg, input, count, previous, next, closeButton);
   shadow.appendChild(bar);
@@ -755,90 +703,6 @@ const FIND_SCRIPT: &str = r#"
 })();
 "#;
 
-/// Drives the find bar through its real listeners and reports the observed
-/// state through the document title, which the native title handler reads.
-/// `--find-check` writes that JSON to the profile directory and exits.
-const FIND_CHECK_SCRIPT: &str = r#"
-(() => {
-  const result = { error: null };
-  let tries = 0;
-  function report() {
-    document.title = 'ALICE_FIND_RESULT ' + JSON.stringify(result);
-  }
-  function run() {
-    const find = window.__aliceFind;
-    if (!find) {
-      if (tries++ < 120) return setTimeout(run, 25);
-      result.error = 'find bar did not initialise';
-      return report();
-    }
-    try {
-      result.injectedOpen = find.state().open;
-      find.close();
-      document.dispatchEvent(new KeyboardEvent('keydown', { key: 'f', ctrlKey: true, bubbles: true, cancelable: true }));
-      result.shortcutOpen = find.state().open;
-      find.type('quiet');
-      const typed = find.state();
-      result.count = typed.count;
-      result.activeStart = typed.active;
-      find.next();
-      find.next();
-      result.activeNext = find.state().active;
-      find.previous();
-      result.activePrev = find.state().active;
-      const beforeClose = find.state();
-      result.query = beforeClose.query;
-      result.highlightsBefore = beforeClose.highlights;
-      document.dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape', bubbles: true, cancelable: true }));
-      const after = find.state();
-      result.escClosed = !after.open;
-      result.highlightsAfter = after.highlights;
-      result.countAfter = after.count;
-    } catch (error) {
-      result.error = String(error);
-    }
-    report();
-  }
-  run();
-})();
-"#;
-
-/// Polls the live page until the injected stylesheet hides the two fixture
-/// elements, then reports through the document title.
-/// `--cosmetic-check` writes that JSON to the profile directory and exits.
-const COSMETIC_CHECK_SCRIPT: &str = r#"
-(() => {
-  const result = { error: null, genericHidden: null, siteHidden: null, otherSiteVisible: null, contentVisible: null };
-  let tries = 0;
-  function display(id) {
-    const el = document.getElementById(id);
-    return el ? getComputedStyle(el).display : null;
-  }
-  function report() {
-    document.title = 'ALICE_COSMETIC_RESULT ' + JSON.stringify(result);
-  }
-  function run() {
-    try {
-      const generic = display('generic-ad');
-      const site = display('site-cookie');
-      const other = display('cookie-consent-wrapper');
-      const keep = display('keep-me');
-      if ((generic !== 'none' || site !== 'none') && tries++ < 40) {
-        return setTimeout(run, 50);
-      }
-      result.genericHidden = generic === 'none';
-      result.siteHidden = site === 'none';
-      result.otherSiteVisible = other !== null && other !== 'none';
-      result.contentVisible = keep !== null && keep !== 'none';
-    } catch (error) {
-      result.error = String(error);
-    }
-    report();
-  }
-  run();
-})();
-"#;
-
 fn new_tab_html(engine: &SearchEngine) -> String {
     let origin = alice_core::site_origin();
     let mark = ALICE_MARK;
@@ -847,11 +711,11 @@ fn new_tab_html(engine: &SearchEngine) -> String {
     let engine_name = escape_html(engine.name);
     format!(
         "<!doctype html><meta charset=\"utf-8\"><title>New Tab</title>\
-         <style>html,body{{height:100%;margin:0}}body{{background:radial-gradient(900px 620px at 50% -12%,#232a3c 0,#121216 60%);color:#f2f2f4;font-family:'Segoe UI Variable Display','Segoe UI',system-ui;font-weight:300;display:grid;place-items:center;min-height:100vh}}\
+         <style>html,body{{height:100%;margin:0}}body{{background:radial-gradient(900px 620px at 50% -12%,#232a3c 0,#121216 60%);color:#f2f2f4;font-family:'Segoe UI Variable Display','Segoe UI',system-ui;font-weight:300;font-synthesis:none;display:grid;place-items:center;min-height:100vh}}\
          main{{width:min(620px,86vw);text-align:center;padding:28px 0}}.brand{{display:flex;align-items:center;justify-content:center;gap:10px;margin-bottom:8px}}.logo{{display:grid;place-items:center;width:34px;height:34px;color:#9aa4ff;filter:drop-shadow(0 0 16px rgba(111,124,255,.4))}}.logo svg{{display:block;width:100%;height:100%}}\
          .wordmark{{font-size:23px;font-weight:300;letter-spacing:.18em;color:#f2f2f4}}.tagline{{color:#9b9eab;font-size:13px;letter-spacing:.02em;margin:0 0 26px}}\
          form{{display:flex;background:rgba(36,38,45,.82);border:1px solid rgba(255,255,255,.1);border-radius:999px;padding:5px 5px 5px 18px;box-shadow:0 18px 48px -24px rgba(0,0,0,.85),inset 0 1px 0 rgba(255,255,255,.05)}}input{{flex:1;min-width:0;background:transparent;border:0;outline:0;color:#f2f2f4;font:300 15px 'Segoe UI',system-ui;padding:9px 4px}}input::placeholder{{color:#7d808a}}\
-         button{{background:linear-gradient(150deg,#8792ff,#5d6cff);color:#0f1015;border:0;border-radius:999px;padding:0 19px;font:400 13px 'Segoe UI',system-ui;cursor:pointer;box-shadow:0 8px 20px -12px rgba(111,124,255,.85)}}button:hover{{filter:brightness(1.08)}}\
+         button{{background:linear-gradient(150deg,#8792ff,#5d6cff);color:#0f1015;border:0;border-radius:999px;padding:0 19px;font:300 13px 'Segoe UI',system-ui;cursor:pointer;box-shadow:0 8px 20px -12px rgba(111,124,255,.85)}}button:hover{{filter:brightness(1.08)}}\
          .links{{margin-top:22px;display:flex;gap:8px;justify-content:center;flex-wrap:wrap;font-size:12.5px}}a{{color:#9b9eab;text-decoration:none;padding:7px 14px;border-radius:999px;border:1px solid rgba(255,255,255,.08);background:rgba(255,255,255,.02);transition:background .2s,color .2s}}a:hover{{color:#f2f2f4;background:rgba(255,255,255,.07)}}\
          .engine{{margin-top:16px;color:#6f7280;font-size:11px;letter-spacing:.08em;text-transform:uppercase}}\
          :focus-visible{{outline:2px solid #9aa4ff;outline-offset:3px}}@media (prefers-reduced-motion:reduce){{*{{transition:none!important;animation:none!important}}}}\
@@ -1228,9 +1092,9 @@ fn page_shell(title: &str, body: &str) -> String {
     let mark = ALICE_MARK;
     format!(
         "<!doctype html><meta charset=\"utf-8\"><title>{title}</title>\
-         <style>html,body{{margin:0;background:radial-gradient(900px 620px at 18% -18%,#252f48 0,#17171a 55%);color:#f2f2f4;font-family:'Segoe UI Variable Display','Segoe UI',system-ui;min-height:100%}}\
+         <style>html,body{{margin:0;background:radial-gradient(900px 620px at 18% -18%,#252f48 0,#17171a 55%);color:#f2f2f4;font-family:'Segoe UI Variable Display','Segoe UI',system-ui;font-weight:300;font-synthesis:none;min-height:100%}}\
          main{{max-width:820px;margin:0 auto;padding:48px 28px 84px}}.brand{{display:flex;align-items:center;gap:11px;margin-bottom:46px;color:#9aa4ff}}.brand>span{{display:inline-flex}}.brand svg{{width:28px;height:28px;filter:drop-shadow(0 0 14px rgba(111,124,255,.4))}}.brand .name{{font-size:18px;font-weight:300;letter-spacing:.16em;color:#f2f2f4}}.brand .crumb{{margin-left:auto;color:#686b75;font-size:12px;letter-spacing:.04em}}\
-         h1{{font-size:34px;font-weight:300;letter-spacing:-.015em;margin:0 0 8px}}h2{{font-size:11px;text-transform:uppercase;letter-spacing:.14em;color:#9aa4ff;margin:32px 0 10px}}\
+         h1{{font-size:34px;font-weight:300;letter-spacing:-.015em;margin:0 0 8px}}h2{{font-size:11px;font-weight:300;text-transform:uppercase;letter-spacing:.14em;color:#9aa4ff;margin:32px 0 10px}}\
          .sub{{color:#a9abb4;font-size:13.5px;line-height:1.65;margin:0 0 28px}}.sub code{{color:#c8ccff;background:rgba(255,255,255,.06);padding:2px 7px;border-radius:8px}}\
          a{{color:#aeb6ff;text-decoration:none}}a:hover{{color:#fff;text-decoration:underline;text-underline-offset:3px}}\
          ul{{list-style:none;padding:0;margin:0;display:flex;flex-direction:column;gap:9px}}li{{background:rgba(255,255,255,.035);border:1px solid rgba(255,255,255,.075);border-radius:18px;padding:15px 18px;transition:background .2s,border-color .2s}}li:hover{{background:rgba(255,255,255,.065);border-color:rgba(154,164,255,.25)}}\
@@ -1240,12 +1104,12 @@ fn page_shell(title: &str, body: &str) -> String {
          .rows{{display:flex;flex-direction:column;gap:2px;border:1px solid rgba(255,255,255,.07);border-radius:22px;overflow:hidden;background:rgba(255,255,255,.025)}}\
          a.row,.row{{display:flex;align-items:center;gap:18px;padding:14px 18px;color:inherit;text-decoration:none;border-bottom:1px solid rgba(255,255,255,.055);transition:background .18s ease}}\
          a.row:last-child,.row:last-child{{border-bottom:0}}a.row:hover{{background:rgba(255,255,255,.055);text-decoration:none}}\
-         .row .copy{{display:flex;flex-direction:column;gap:2px;min-width:0}}.row .label{{font-weight:400;font-size:14px}}.row small{{color:#8c8f9b;font-size:12px;line-height:1.45}}.row .value{{margin-left:auto;color:#b4b7c3;font-size:13px;white-space:nowrap}}\
+         .row .copy{{display:flex;flex-direction:column;gap:2px;min-width:0}}.row .label{{font-weight:300;font-size:14px}}.row small{{color:#8c8f9b;font-size:12px;line-height:1.45}}.row .value{{margin-left:auto;color:#b4b7c3;font-size:13px;white-space:nowrap}}\
          .switch{{margin-left:auto;flex:none;width:38px;height:22px;border-radius:999px;background:rgba(255,255,255,.12);position:relative;transition:background .2s ease}}\
          .switch i{{position:absolute;left:3px;top:3px;width:16px;height:16px;border-radius:50%;background:#b9bcc8;transition:transform .2s ease,background .2s ease}}\
          .switch.on{{background:rgba(124,140,255,.85)}}.switch.on i{{transform:translateX(16px);background:#fff}}\
          .stats{{display:grid;grid-template-columns:repeat(4,1fr);gap:10px}}.stat{{padding:15px 18px;border-radius:18px;background:rgba(255,255,255,.035);border:1px solid rgba(255,255,255,.07)}}\
-         .stat span{{display:block;font-size:10.5px;letter-spacing:.1em;text-transform:uppercase;color:#7f828e}}.stat .v{{display:block;font-weight:200;font-size:23px;letter-spacing:-.03em;margin-top:3px;font-variant-numeric:tabular-nums}}.host{{color:#f2f2f4;font-weight:400}}\
+         .stat span{{display:block;font-size:10.5px;letter-spacing:.1em;text-transform:uppercase;color:#7f828e}}.stat .v{{display:block;font-weight:200;font-size:23px;letter-spacing:-.03em;margin-top:3px;font-variant-numeric:tabular-nums}}.host{{color:#f2f2f4;font-weight:300}}\
          .actions{{display:flex;gap:8px;flex-wrap:wrap;margin-top:14px}}.mini{{font-size:12.5px;color:#c9cdd8;padding:9px 15px;border-radius:999px;border:1px solid rgba(255,255,255,.1);background:rgba(255,255,255,.04);text-decoration:none}}\
          .mini:hover{{background:rgba(255,255,255,.09);color:#fff;text-decoration:none}}\
          @media (max-width:560px){{.stats{{grid-template-columns:1fr 1fr}}}}\
@@ -1602,7 +1466,9 @@ unsafe fn build_chrome(app: &mut App) {
         0,
         edit_class.as_ptr(),
         empty.as_ptr(),
-        WS_CHILD | WS_VISIBLE | WS_TABSTOP | ES_AUTOHSCROLL,
+        // WS_CLIPSIBLINGS stops the EDIT class's CS_PARENTDC style from
+        // overriding the rounded window region set in layout().
+        WS_CHILD | WS_VISIBLE | WS_TABSTOP | ES_AUTOHSCROLL | WS_CLIPSIBLINGS,
         0,
         0,
         10,
@@ -1704,8 +1570,10 @@ unsafe fn layout(app: &mut App) {
             1,
         );
         let width = bar.edit.right - bar.edit.left;
-        let radius = (field / 2).max(2);
-        let region = CreateRoundRectRgn(0, 0, width + 1, field + 1, radius, radius);
+        // CreateRoundRectRgn takes the corner ellipse size, so a diameter equal
+        // to the field height gives the address bar fully rounded pill ends.
+        let corner = field.max(4);
+        let region = CreateRoundRectRgn(0, 0, width + 1, field + 1, corner, corner);
         if !region.is_null() {
             SetWindowRgn(app.edit, region, 1);
         }
@@ -1752,159 +1620,6 @@ unsafe fn fill_round(dc: HDC, rect: &RECT, brush: HBRUSH, radius: i32) {
     }
 }
 
-/// Vector chrome icons. Drawing them with GDI removes any dependency on an
-/// installed symbol font, so the toolbar cannot degrade into tofu boxes and
-/// every stroke scales with the rect instead of a fixed point size.
-unsafe fn draw_icon(dc: HDC, icon: Icon, rect: &RECT, color: u32) {
-    let width = (rect.right - rect.left).max(1);
-    let height = (rect.bottom - rect.top).max(1);
-    let cx = (rect.left + rect.right) / 2;
-    let cy = (rect.top + rect.bottom) / 2;
-    let size = width.min(height) as f32;
-    let unit = (size / 14.0).max(1.0);
-    let thick = (size * 0.07).round().max(1.0) as i32;
-    let pen = unsafe { CreatePen(PS_SOLID as i32, thick, color) };
-    let old_pen = if pen.is_null() {
-        ptr::null_mut()
-    } else {
-        unsafe { SelectObject(dc, pen as *mut c_void) }
-    };
-
-    let line = |x1: f32, y1: f32, x2: f32, y2: f32| unsafe {
-        MoveToEx(dc, x1.round() as i32, y1.round() as i32, ptr::null_mut());
-        LineTo(dc, x2.round() as i32, y2.round() as i32);
-    };
-
-    match icon {
-        Icon::Back | Icon::Forward => {
-            let dir = if matches!(icon, Icon::Back) {
-                1.0
-            } else {
-                -1.0
-            };
-            let tip = cx as f32 - dir * 4.2 * unit;
-            let tail = cx as f32 + dir * 4.2 * unit;
-            line(tail, cy as f32 - 4.0 * unit, tip, cy as f32);
-            line(tip, cy as f32, tail, cy as f32 + 4.0 * unit);
-            line(tip, cy as f32, cx as f32 + dir * 1.2 * unit, cy as f32);
-        }
-        Icon::Reload => {
-            let r = 4.6 * unit;
-            let mut points = [POINT { x: 0, y: 0 }; 13];
-            for (index, point) in points.iter_mut().enumerate() {
-                let angle = (-60.0 + index as f32 * 22.5) * std::f32::consts::PI / 180.0;
-                point.x = cx + (angle.cos() * r).round() as i32;
-                point.y = cy + (angle.sin() * r).round() as i32;
-            }
-            unsafe {
-                Polyline(dc, points.as_ptr(), points.len() as i32);
-            }
-            let angle = 210.0 * std::f32::consts::PI / 180.0;
-            let end_x = cx as f32 + angle.cos() * r;
-            let end_y = cy as f32 + angle.sin() * r;
-            let tan_x = -angle.sin();
-            let tan_y = angle.cos();
-            let normal_x = -tan_y;
-            let normal_y = tan_x;
-            let arrow = [
-                POINT {
-                    x: (end_x + tan_x * 2.2 * unit).round() as i32,
-                    y: (end_y + tan_y * 2.2 * unit).round() as i32,
-                },
-                POINT {
-                    x: (end_x - tan_x * 0.6 * unit + normal_x * 2.0 * unit).round() as i32,
-                    y: (end_y - tan_y * 0.6 * unit + normal_y * 2.0 * unit).round() as i32,
-                },
-                POINT {
-                    x: (end_x - tan_x * 0.6 * unit - normal_x * 2.0 * unit).round() as i32,
-                    y: (end_y - tan_y * 0.6 * unit - normal_y * 2.0 * unit).round() as i32,
-                },
-            ];
-            let brush = unsafe { CreateSolidBrush(color) };
-            let old_brush = unsafe { SelectObject(dc, brush) };
-            unsafe {
-                Polygon(dc, arrow.as_ptr(), 3);
-                SelectObject(dc, old_brush);
-                DeleteObject(brush);
-            }
-        }
-        Icon::Close => {
-            line(
-                cx as f32 - 3.6 * unit,
-                cy as f32 - 3.6 * unit,
-                cx as f32 + 3.6 * unit,
-                cy as f32 + 3.6 * unit,
-            );
-            line(
-                cx as f32 + 3.6 * unit,
-                cy as f32 - 3.6 * unit,
-                cx as f32 - 3.6 * unit,
-                cy as f32 + 3.6 * unit,
-            );
-        }
-        Icon::Plus => {
-            line(
-                cx as f32 - 4.0 * unit,
-                cy as f32,
-                cx as f32 + 4.0 * unit,
-                cy as f32,
-            );
-            line(
-                cx as f32,
-                cy as f32 - 4.0 * unit,
-                cx as f32,
-                cy as f32 + 4.0 * unit,
-            );
-        }
-        Icon::More => {
-            let brush = unsafe { CreateSolidBrush(color) };
-            let old_brush = unsafe { SelectObject(dc, brush) };
-            let dot = (1.35 * unit).round().max(1.0) as i32;
-            for offset in [-4.4f32, 0.0, 4.4] {
-                let x = cx + (offset * unit).round() as i32;
-                unsafe { Ellipse(dc, x - dot, cy - dot, x + dot, cy + dot) };
-            }
-            unsafe {
-                SelectObject(dc, old_brush);
-                DeleteObject(brush);
-            }
-        }
-        Icon::Star | Icon::StarFilled => {
-            let mut points = [POINT { x: 0, y: 0 }; 10];
-            for (index, point) in points.iter_mut().enumerate() {
-                let radius = if index % 2 == 0 { 4.9 } else { 2.1 } * unit;
-                let angle =
-                    -std::f32::consts::FRAC_PI_2 + index as f32 * std::f32::consts::PI / 5.0;
-                point.x = cx + (angle.cos() * radius).round() as i32;
-                point.y = cy + (angle.sin() * radius).round() as i32;
-            }
-            if matches!(icon, Icon::StarFilled) {
-                let brush = unsafe { CreateSolidBrush(color) };
-                let old_brush = unsafe { SelectObject(dc, brush) };
-                unsafe {
-                    Polygon(dc, points.as_ptr(), 10);
-                    SelectObject(dc, old_brush);
-                    DeleteObject(brush);
-                }
-            } else {
-                let hollow = unsafe { GetStockObject(NULL_BRUSH) };
-                let old_brush = unsafe { SelectObject(dc, hollow) };
-                unsafe {
-                    Polygon(dc, points.as_ptr(), 10);
-                    SelectObject(dc, old_brush);
-                }
-            }
-        }
-    }
-
-    if !pen.is_null() {
-        unsafe {
-            SelectObject(dc, old_pen);
-            DeleteObject(pen);
-        }
-    }
-}
-
 unsafe fn paint(hwnd: HWND) {
     let mut paint: PAINTSTRUCT = std::mem::zeroed();
     let dc = BeginPaint(hwnd, &mut paint);
@@ -1941,6 +1656,17 @@ unsafe fn paint(hwnd: HWND) {
     FillRect(dc, &line, app.brush_line);
 
     let bar = toolbar_layout(app, client.right);
+    // A one-pixel rounded outline behind the edit makes the address pill read
+    // clearly against the toolbar; the edit's own rounded region leaves it visible.
+    if !app.edit.is_null() {
+        let outline = RECT {
+            left: bar.edit.left - 1,
+            top: bar.edit.top - 1,
+            right: bar.edit.right + 1,
+            bottom: bar.edit.bottom + 1,
+        };
+        fill_round(dc, &outline, app.brush_line, scaled(app, FIELD) / 2 + 1);
+    }
     for (tool, icon) in [
         (Tool::Back, Icon::Back),
         (Tool::Forward, Icon::Forward),
@@ -1956,19 +1682,25 @@ unsafe fn paint(hwnd: HWND) {
         (Tool::Menu, Icon::More),
     ] {
         let rect = bar.rect(tool);
-        let hot = app.hover == Some(tool) || app.pressed == Some(tool);
-        fill_round(
-            dc,
-            &rect,
-            if hot { app.brush_hot } else { app.brush_button },
-            scaled(app, 10),
-        );
-        let color = if tool == Tool::Star && page_is_bookmarked(app) {
+        let pressed = app.pressed == Some(tool);
+        let hot = app.hover == Some(tool) || pressed;
+        if hot {
+            fill_round(
+                dc,
+                &rect,
+                if pressed { app.brush_hot } else { app.brush_button },
+                scaled(app, BUTTON) / 2,
+            );
+        }
+        let bookmarked = tool == Tool::Star && page_is_bookmarked(app);
+        let color = if bookmarked {
             ACCENT
-        } else {
+        } else if hot {
             TEXT
+        } else {
+            TEXT_DIM
         };
-        draw_icon(dc, icon, &rect, color);
+        icons::draw(dc, icon, &rect, color);
     }
 
     if app.show_books {
@@ -2008,7 +1740,7 @@ unsafe fn paint(hwnd: HWND) {
             );
         } else {
             for hit in &books {
-                fill_round(dc, &hit.rect, app.brush_button, scaled(app, 8));
+                fill_round(dc, &hit.rect, app.brush_button, scaled(app, 10));
                 let label = app
                     .bookmarks
                     .iter()
@@ -2055,14 +1787,14 @@ unsafe fn paint(hwnd: HWND) {
                 right: hit.rect.right - 2,
                 bottom: hit.rect.bottom - 2,
             };
-            fill_round(dc, &tab_fill, app.brush_button, 9);
+            fill_round(dc, &tab_fill, app.brush_button, scaled(app, 10));
             let underline = RECT {
                 left: hit.rect.left + 12,
                 top: hit.rect.bottom - 4,
                 right: hit.rect.right - 12,
                 bottom: hit.rect.bottom - 1,
             };
-            fill_round(dc, &underline, app.brush_accent, 2);
+            fill_round(dc, &underline, app.brush_accent, scaled(app, 2));
         }
 
         let title = app
@@ -2093,15 +1825,10 @@ unsafe fn paint(hwnd: HWND) {
             DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS,
         );
 
-        draw_icon(
-            dc,
-            Icon::Close,
-            &hit.close,
-            if is_active { TEXT_DIM } else { TEXT_DIM },
-        );
+        icons::draw(dc, Icon::Close, &hit.close, TEXT_DIM);
     }
 
-    draw_icon(dc, Icon::Plus, &new_tab, TEXT_DIM);
+    icons::draw(dc, Icon::Plus, &new_tab, TEXT_DIM);
     SelectObject(dc, old_font);
     EndPaint(hwnd, &paint);
 }
@@ -2177,8 +1904,8 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, w: WPARAM, l: LPARAM) ->
                     let app = app();
                     if w == TIMER_IDLE {
                         idle_tick(app);
-                    } else if w == TIMER_CHECK {
-                        idle_check_tick(app);
+                    } else if w == check::TIMER_CHECK {
+                        check::on_tick(app);
                     }
                 }
                 0
@@ -2644,114 +2371,6 @@ unsafe extern "system" fn on_suspend_result(app_ptr: *mut c_void, tag: usize, ok
     }
 }
 
-/// `--idle-check`: open a second tab, let the real idle governor suspend the
-/// hidden first tab, then activate it again and write what happened to
-/// `idle-check.json`.
-unsafe fn idle_check_navigation(app: &mut App, tag: usize) {
-    let Some(stage) = app.idle_check.as_ref().map(|state| state.stage) else {
-        return;
-    };
-    let now = GetTickCount64();
-    match stage {
-        IdleStage::WaitFirst => {
-            let Some(state) = app.idle_check.as_mut() else {
-                return;
-            };
-            state.first_id = tag;
-            state.stage = IdleStage::WaitSecond;
-            state.since = now;
-            let second = state.second.clone();
-            let id = new_tab(app, second, true);
-            if let Some(state) = app.idle_check.as_mut() {
-                state.second_id = id;
-            }
-        }
-        IdleStage::WaitSecond if app.idle_check.as_ref().map(|s| s.second_id) == Some(tag) => {
-            if let Some(state) = app.idle_check.as_mut() {
-                state.stage = IdleStage::Warmup;
-                state.since = now;
-            }
-        }
-        _ => {}
-    }
-}
-
-unsafe fn idle_check_tick(app: &mut App) {
-    let Some(state) = app.idle_check.as_ref() else {
-        return;
-    };
-    let (stage, since, first_id) = (state.stage, state.since, state.first_id);
-    let now = GetTickCount64();
-    let elapsed = now.saturating_sub(since);
-    match stage {
-        IdleStage::Warmup if elapsed >= IDLE_WARMUP_MS => {
-            // Simulate an expired grace period instead of waiting 90 s.
-            if let Some(index) = tab_index(app, first_id) {
-                app.tabs[index].last_active = now.saturating_sub(SLEEP_FOREGROUND_MS + 1);
-            }
-            if let Some(state) = app.idle_check.as_mut() {
-                state.stage = IdleStage::WaitSuspend;
-                state.since = now;
-            }
-            idle_tick(app);
-        }
-        IdleStage::WaitSuspend => {
-            let suspended = tab_index(app, first_id)
-                .map(|index| app.tabs[index].suspended)
-                .unwrap_or(false);
-            if suspended {
-                if let Some(state) = app.idle_check.as_mut() {
-                    state.suspended = true;
-                    state.stage = IdleStage::Quiet;
-                    state.since = now;
-                }
-            } else if elapsed >= IDLE_TIMEOUT_MS {
-                finish_idle_check(app, Some("tab did not suspend"));
-            }
-        }
-        IdleStage::Quiet if elapsed >= IDLE_QUIET_MS => {
-            if let Some(state) = app.idle_check.as_mut() {
-                state.stage = IdleStage::Resume;
-                state.since = now;
-            }
-            activate_tab(app, first_id);
-        }
-        IdleStage::Resume if elapsed >= IDLE_RESUME_MS => {
-            finish_idle_check(app, None);
-        }
-        _ => {}
-    }
-}
-
-unsafe fn finish_idle_check(app: &mut App, error: Option<&str>) {
-    let Some(state) = app.idle_check.take() else {
-        return;
-    };
-    let tab = tab_index(app, state.first_id).map(|index| &app.tabs[index]);
-    let resumed = state.suspended && tab.map(|tab| !tab.suspended).unwrap_or(false);
-    let url_kept = tab.map(|tab| tab.url == state.first_url).unwrap_or(false);
-    let title = tab.map(|tab| tab.title.clone()).unwrap_or_default();
-    let error = match error {
-        Some(message) => js_string(message),
-        None => "null".to_string(),
-    };
-    let body = format!(
-        "{{\"suspended\":{},\"resumed\":{},\"urlKept\":{},\"title\":{},\"error\":{}}}\n",
-        state.suspended,
-        resumed,
-        url_kept,
-        js_string(&title),
-        error,
-    );
-    let _ = fs::create_dir_all(app_dir());
-    let _ = fs::write(app_dir().join("idle-check.json"), body);
-    log(&format!(
-        "idle check · suspended={} resumed={}",
-        state.suspended, resumed
-    ));
-    PostMessageW(app.hwnd, WM_CLOSE, 0, 0);
-}
-
 unsafe fn focus_address(app: &App) {
     unsafe {
         if get_text(app.edit) == ADDRESS_HINT {
@@ -3087,8 +2706,19 @@ unsafe fn dark_frame(hwnd: HWND) {
         let set: unsafe extern "system" fn(HWND, u32, *const c_void, u32) -> i32 =
             std::mem::transmute(symbol);
         let enabled: i32 = 1;
+        // Immersive dark mode (20) and its pre-20H1 attribute (19).
         set(hwnd, 20, &enabled as *const i32 as *const c_void, 4);
         set(hwnd, 19, &enabled as *const i32 as *const c_void, 4);
+        // Rounded window corners and caption colors that match the chrome.
+        // Windows 11 honours these; older versions ignore unknown attributes.
+        let round: i32 = 2; // DWMWCP_ROUND
+        set(hwnd, 33, &round as *const i32 as *const c_void, 4);
+        let border: u32 = LINE;
+        set(hwnd, 34, &border as *const u32 as *const c_void, 4);
+        let caption: u32 = BAR;
+        set(hwnd, 35, &caption as *const u32 as *const c_void, 4);
+        let text: u32 = TEXT;
+        set(hwnd, 36, &text as *const u32 as *const c_void, 4);
     }
 }
 
@@ -3220,15 +2850,7 @@ unsafe fn start_engine(app: &mut App) {
             !name.is_empty() && name.chars().all(|c| c.is_ascii_digit() || c == '.')
         })
         .unwrap_or("100.0.0.0");
-    let arguments = if app.check == Check::Cosmetic {
-        format!(
-            "{} --host-resolver-rules=\"MAP {} 127.0.0.1\"",
-            webview2::ENGINE_ARGUMENTS,
-            COSMETIC_CHECK_HOST
-        )
-    } else {
-        webview2::ENGINE_ARGUMENTS.to_string()
-    };
+    let arguments = check::engine_arguments(app.check);
     let options = webview2::env_options(&arguments, target_version);
     let hr = create(runtime_ptr, data.as_ptr(), options as *mut c_void, handler);
     webview2::com_release(options as *mut c_void);
@@ -3441,7 +3063,7 @@ unsafe extern "system" fn on_event(
                 app.tabs[index].pending_document.clear();
                 record_history(app, index);
                 update_star(app);
-                idle_check_navigation(app, tag);
+                check::on_navigation(app, tag);
                 let core = app.tabs[index].core;
                 if !core.is_null() {
                     let host = host_of(&app.tabs[index].url);
@@ -3450,12 +3072,7 @@ unsafe extern "system" fn on_event(
                         webview2::core_execute_script(core, &cosmetic_script(&css));
                     }
                     if !app.check_ready {
-                        let script = match app.check {
-                            Check::Find => Some(FIND_CHECK_SCRIPT),
-                            Check::Cosmetic => Some(COSMETIC_CHECK_SCRIPT),
-                            _ => None,
-                        };
-                        if let Some(script) = script {
+                        if let Some(script) = check::script(app.check) {
                             app.check_ready = true;
                             if app.check == Check::Find {
                                 webview2::core_execute_script(core, FIND_SCRIPT);
@@ -3478,15 +3095,7 @@ unsafe extern "system" fn on_event(
             }
             webview2::EVENT_TITLE_CHANGED => {
                 let title = webview2::core_title(sender);
-                let result = match app.check {
-                    Check::Find => title
-                        .strip_prefix("ALICE_FIND_RESULT ")
-                        .map(|payload| ("find-check.json", payload)),
-                    Check::Cosmetic => title
-                        .strip_prefix("ALICE_COSMETIC_RESULT ")
-                        .map(|payload| ("cosmetic-check.json", payload)),
-                    _ => None,
-                };
+                let result = check::title_result(app.check, &title);
                 if let Some((file, payload)) = result {
                     let _ = fs::create_dir_all(app_dir());
                     let _ = fs::write(app_dir().join(file), payload);

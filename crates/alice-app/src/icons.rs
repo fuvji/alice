@@ -1,0 +1,311 @@
+//! Toolbar icons drawn with GDI+.
+//!
+//! GDI strokes are aliased and have flat caps, so small toolbar glyphs look
+//! rough. `gdiplus.dll` ships with Windows, so the icons load its flat API at
+//! runtime and draw thin strokes with round caps and joins. Every glyph lives
+//! on a 24-unit grid that scales with its button, so the icons stay crisp and
+//! evenly weighted at every DPI.
+
+use std::ffi::c_void;
+use std::ptr;
+use std::sync::OnceLock;
+
+use crate::win32::{wide, GetProcAddress, HINSTANCE, HDC, LoadLibraryW, RECT};
+
+#[derive(Clone, Copy)]
+pub enum Icon {
+    Back,
+    Forward,
+    Reload,
+    Star,
+    StarFilled,
+    More,
+    Close,
+    Plus,
+}
+
+#[repr(C)]
+#[derive(Clone, Copy)]
+struct PointF {
+    x: f32,
+    y: f32,
+}
+
+const fn point(x: f32, y: f32) -> PointF {
+    PointF { x, y }
+}
+
+type Graphics = c_void;
+type Pen = c_void;
+type Brush = c_void;
+type Status = i32;
+
+#[repr(C)]
+struct StartupInput {
+    version: u32,
+    debug_callback: *mut c_void,
+    suppress_background: i32,
+    suppress_external_codecs: i32,
+}
+
+/// GDI+ flat API entry points used for icon drawing. The token keeps the
+/// library started for the life of the process.
+struct Api {
+    _token: usize,
+    create_from_hdc: unsafe extern "system" fn(HDC, *mut *mut Graphics) -> Status,
+    delete_graphics: unsafe extern "system" fn(*mut Graphics) -> Status,
+    set_smoothing: unsafe extern "system" fn(*mut Graphics, i32) -> Status,
+    set_pixel_offset: unsafe extern "system" fn(*mut Graphics, i32) -> Status,
+    create_pen: unsafe extern "system" fn(u32, f32, i32, *mut *mut Pen) -> Status,
+    delete_pen: unsafe extern "system" fn(*mut Pen) -> Status,
+    set_pen_start_cap: unsafe extern "system" fn(*mut Pen, i32) -> Status,
+    set_pen_end_cap: unsafe extern "system" fn(*mut Pen, i32) -> Status,
+    set_pen_line_join: unsafe extern "system" fn(*mut Pen, i32) -> Status,
+    draw_line: unsafe extern "system" fn(*mut Graphics, *mut Pen, f32, f32, f32, f32) -> Status,
+    draw_lines: unsafe extern "system" fn(*mut Graphics, *mut Pen, *const PointF, i32) -> Status,
+    draw_arc:
+        unsafe extern "system" fn(*mut Graphics, *mut Pen, f32, f32, f32, f32, f32, f32) -> Status,
+    draw_bezier: unsafe extern "system" fn(
+        *mut Graphics,
+        *mut Pen,
+        f32,
+        f32,
+        f32,
+        f32,
+        f32,
+        f32,
+        f32,
+        f32,
+    ) -> Status,
+    create_fill: unsafe extern "system" fn(u32, *mut *mut Brush) -> Status,
+    delete_brush: unsafe extern "system" fn(*mut Brush) -> Status,
+    fill_ellipse:
+        unsafe extern "system" fn(*mut Graphics, *mut Brush, f32, f32, f32, f32) -> Status,
+    fill_polygon:
+        unsafe extern "system" fn(*mut Graphics, *mut Brush, *const PointF, i32, i32) -> Status,
+}
+
+fn api() -> Option<&'static Api> {
+    static API: OnceLock<Option<Api>> = OnceLock::new();
+    API.get_or_init(|| unsafe { load() }).as_ref()
+}
+
+unsafe fn symbol<T: Copy>(module: HINSTANCE, name: &'static [u8]) -> Option<T> {
+    let address = unsafe { GetProcAddress(module, name.as_ptr()) };
+    if address.is_null() {
+        return None;
+    }
+    Some(unsafe { std::mem::transmute_copy::<*mut c_void, T>(&address) })
+}
+
+unsafe fn load() -> Option<Api> {
+    let module = unsafe { LoadLibraryW(wide("gdiplus.dll").as_ptr()) };
+    if module.is_null() {
+        return None;
+    }
+    let startup: unsafe extern "system" fn(*mut usize, *const StartupInput, *mut c_void) -> Status =
+        unsafe { symbol(module, b"GdiplusStartup\0")? };
+    let input = StartupInput {
+        version: 1,
+        debug_callback: ptr::null_mut(),
+        suppress_background: 0,
+        suppress_external_codecs: 0,
+    };
+    let mut token = 0usize;
+    if unsafe { startup(&mut token, &input, ptr::null_mut()) } != 0 {
+        return None;
+    }
+    Some(Api {
+        _token: token,
+        create_from_hdc: unsafe { symbol(module, b"GdipCreateFromHDC\0")? },
+        delete_graphics: unsafe { symbol(module, b"GdipDeleteGraphics\0")? },
+        set_smoothing: unsafe { symbol(module, b"GdipSetSmoothingMode\0")? },
+        set_pixel_offset: unsafe { symbol(module, b"GdipSetPixelOffsetMode\0")? },
+        create_pen: unsafe { symbol(module, b"GdipCreatePen1\0")? },
+        delete_pen: unsafe { symbol(module, b"GdipDeletePen\0")? },
+        set_pen_start_cap: unsafe { symbol(module, b"GdipSetPenStartCap\0")? },
+        set_pen_end_cap: unsafe { symbol(module, b"GdipSetPenEndCap\0")? },
+        set_pen_line_join: unsafe { symbol(module, b"GdipSetPenLineJoin\0")? },
+        draw_line: unsafe { symbol(module, b"GdipDrawLine\0")? },
+        draw_lines: unsafe { symbol(module, b"GdipDrawLines\0")? },
+        draw_arc: unsafe { symbol(module, b"GdipDrawArc\0")? },
+        draw_bezier: unsafe { symbol(module, b"GdipDrawBezier\0")? },
+        create_fill: unsafe { symbol(module, b"GdipCreateSolidFill\0")? },
+        delete_brush: unsafe { symbol(module, b"GdipDeleteBrush\0")? },
+        fill_ellipse: unsafe { symbol(module, b"GdipFillEllipse\0")? },
+        fill_polygon: unsafe { symbol(module, b"GdipFillPolygon\0")? },
+    })
+}
+
+/// Convert a GDI `COLORREF` (`0x00BBGGRR`) to a GDI+ ARGB value.
+const fn argb(color: u32) -> u32 {
+    let r = color & 0xff;
+    let g = (color >> 8) & 0xff;
+    let b = (color >> 16) & 0xff;
+    0xff00_0000 | (r << 16) | (g << 8) | b
+}
+
+/// Draw one thin-line icon centered in `rect`.
+pub unsafe fn draw(dc: HDC, icon: Icon, rect: &RECT, color: u32) {
+    let Some(api) = api() else {
+        return;
+    };
+    let width = (rect.right - rect.left).max(1);
+    let height = (rect.bottom - rect.top).max(1);
+    let cx = (rect.left + rect.right) as f32 / 2.0;
+    let cy = (rect.top + rect.bottom) as f32 / 2.0;
+    // Glyphs use most of the button; the close cross fills its smaller hit box.
+    let fill = if matches!(icon, Icon::Close) {
+        1.0
+    } else {
+        0.84
+    };
+    let unit = width.min(height) as f32 * fill / 24.0;
+    let stroke = (unit * 1.55).max(1.0);
+    let origin_x = cx - 12.0 * unit;
+    let origin_y = cy - 12.0 * unit;
+    let mut graphics: *mut Graphics = ptr::null_mut();
+    if unsafe { (api.create_from_hdc)(dc, &mut graphics) } != 0 || graphics.is_null() {
+        return;
+    }
+    unsafe {
+        (api.set_smoothing)(graphics, 4);
+        (api.set_pixel_offset)(graphics, 2);
+    }
+    let mut pen: *mut Pen = ptr::null_mut();
+    if unsafe { (api.create_pen)(argb(color), stroke, 2, &mut pen) } == 0 && !pen.is_null() {
+        unsafe {
+            (api.set_pen_start_cap)(pen, 2);
+            (api.set_pen_end_cap)(pen, 2);
+            (api.set_pen_line_join)(pen, 2);
+            paint_shape(api, graphics, pen, icon, origin_x, origin_y, unit, color);
+            (api.delete_pen)(pen);
+        }
+    }
+    unsafe {
+        (api.delete_graphics)(graphics);
+    }
+}
+
+unsafe fn paint_shape(
+    api: &Api,
+    graphics: *mut Graphics,
+    pen: *mut Pen,
+    icon: Icon,
+    origin_x: f32,
+    origin_y: f32,
+    unit: f32,
+    color: u32,
+) {
+    let x = |value: f32| origin_x + value * unit;
+    let y = |value: f32| origin_y + value * unit;
+    let line = |x1: f32, y1: f32, x2: f32, y2: f32| unsafe {
+        (api.draw_line)(graphics, pen, x(x1), y(y1), x(x2), y(y2));
+    };
+    let lines = |points: &[PointF]| unsafe {
+        (api.draw_lines)(graphics, pen, points.as_ptr(), points.len() as i32);
+    };
+    let grid = |points: &[(f32, f32)]| -> Vec<PointF> {
+        points.iter().map(|&(px, py)| point(x(px), y(py))).collect()
+    };
+    let fill = |brush: *mut Brush, shape: &[PointF]| unsafe {
+        (api.fill_polygon)(graphics, brush, shape.as_ptr(), shape.len() as i32, 0);
+    };
+
+    match icon {
+        Icon::Back | Icon::Forward => {
+            let back = matches!(icon, Icon::Back);
+            let (tail, tip, arm) = if back { (19.0, 5.0, 11.0) } else { (5.0, 19.0, 13.0) };
+            line(tail, 12.0, tip, 12.0);
+            let chevron = grid(&[(arm, 5.6), (tip, 12.0), (arm, 18.4)]);
+            lines(&chevron);
+        }
+        Icon::Reload => {
+            // Open circle with a clockwise arrowhead at the top right.
+            let radius = 7.8;
+            let center = 12.0;
+            unsafe {
+                (api.draw_arc)(
+                    graphics,
+                    pen,
+                    x(center - radius),
+                    y(center - radius),
+                    radius * 2.0 * unit,
+                    radius * 2.0 * unit,
+                    0.0,
+                    270.0,
+                );
+                (api.draw_bezier)(
+                    graphics,
+                    pen,
+                    x(12.0),
+                    y(center - radius),
+                    x(15.6),
+                    y(center - radius),
+                    x(18.6),
+                    y(5.6),
+                    x(20.0),
+                    y(8.0),
+                );
+            }
+            let head = grid(&[(20.0, 3.4), (20.0, 8.0), (15.4, 8.0)]);
+            lines(&head);
+        }
+        Icon::Star | Icon::StarFilled => {
+            let mut points = [point(0.0, 0.0); 10];
+            for (index, entry) in points.iter_mut().enumerate() {
+                let radius = if index % 2 == 0 { 8.3 } else { 4.0 };
+                let angle = -std::f32::consts::FRAC_PI_2
+                    + index as f32 * std::f32::consts::PI / 5.0;
+                *entry = point(x(12.0 + angle.cos() * radius), y(12.4 + angle.sin() * radius));
+            }
+            let mut closed = [point(0.0, 0.0); 11];
+            closed[..10].copy_from_slice(&points);
+            closed[10] = points[0];
+            if matches!(icon, Icon::StarFilled) {
+                let mut brush: *mut Brush = ptr::null_mut();
+                if unsafe { (api.create_fill)(argb(color), &mut brush) } == 0 && !brush.is_null() {
+                    fill(brush, &points);
+                    unsafe {
+                        (api.delete_brush)(brush);
+                    }
+                }
+                // The outline rounds the filled tips to match the hollow star.
+                lines(&closed);
+            } else {
+                lines(&closed);
+            }
+        }
+        Icon::More => {
+            let mut brush: *mut Brush = ptr::null_mut();
+            if unsafe { (api.create_fill)(argb(color), &mut brush) } == 0 && !brush.is_null() {
+                let radius = 1.45 * unit;
+                for offset in [-5.4f32, 0.0, 5.4] {
+                    let left = x(12.0 + offset) - radius;
+                    let top = y(12.0) - radius;
+                    unsafe {
+                        (api.fill_ellipse)(
+                            graphics,
+                            brush,
+                            left,
+                            top,
+                            radius * 2.0,
+                            radius * 2.0,
+                        );
+                    }
+                }
+                unsafe {
+                    (api.delete_brush)(brush);
+                }
+            }
+        }
+        Icon::Close => {
+            line(6.6, 6.6, 17.4, 17.4);
+            line(17.4, 6.6, 6.6, 17.4);
+        }
+        Icon::Plus => {
+            line(12.0, 5.6, 12.0, 18.4);
+            line(5.6, 12.0, 18.4, 12.0);
+        }
+    }
+}
