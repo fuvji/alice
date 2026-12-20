@@ -147,9 +147,7 @@ struct App {
     show_books: bool,
     engine_key: String,
     closed: Vec<String>,
-    check: Check,
-    check_ready: bool,
-    idle_check: Option<check::IdleCheck>,
+    check: check::Runtime,
 }
 
 struct TabHit {
@@ -245,14 +243,11 @@ fn active_core(app: &App) -> *mut c_void {
 pub fn run() {
     let args: Vec<String> = std::env::args().skip(1).collect();
     let (check, targets) = check::parse_flags(&args);
-    let mut target = targets.first().cloned().unwrap_or_default();
-    if check == Check::Find && !target.contains("://") && !target.is_empty() {
-        target = file_url(&target);
-    }
+    let target = check::target(check, &targets);
     let mut prefs = load_preferences();
     check::apply_preferences(check, &mut prefs);
     let initial = initial_url(&target, engine(&prefs.engine_key));
-    let idle_check = check::idle_state(check, &targets, &initial);
+    let runtime = check::Runtime::new(check, &targets, &initial);
 
     unsafe {
         SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
@@ -382,9 +377,7 @@ pub fn run() {
             show_books,
             engine_key: prefs.engine_key,
             closed: Vec::new(),
-            check,
-            check_ready: false,
-            idle_check,
+            check: runtime,
         });
 
         APP = &mut *app;
@@ -433,15 +426,6 @@ fn initial_url(target: &str, engine: &SearchEngine) -> String {
         Some(Resolution::Search { url, .. }) => url.to_string(),
         None => String::new(),
     }
-}
-
-/// A Windows path as a file URL, used by the isolated runtime checks.
-fn file_url(path: &str) -> String {
-    let path = path.trim().trim_matches('"');
-    if path.starts_with("file:///") {
-        return path.to_string();
-    }
-    format!("file:///{}", path.replace('\\', "/"))
 }
 
 fn set_app_id() {
@@ -557,7 +541,6 @@ const FIND_SCRIPT: &str = r#"
   const previous = makeButton('alice-find-prev', 'M6 14.5l6-6 6 6', 'Previous match');
   const next = makeButton('alice-find-next', 'M6 9.5l6 6 6-6', 'Next match');
   const closeButton = makeButton('alice-find-close', 'M7 7l10 10M17 7L7 17', 'Close find');
-  closeButton.setAttribute('data-close', '');
   bar.append(svg, input, count, previous, next, closeButton);
   shadow.appendChild(bar);
   const skip = 'script,style,noscript,textarea,select,option,[contenteditable="true"],[data-alice-find]';
@@ -1133,7 +1116,7 @@ fn internal_page_html(app: &App, page: &str) -> String {
                 ));
             }
             let body = if list.is_empty() {
-                "<div class=\"empty\">No bookmarks yet. Open a page and press the ☆ in the toolbar.</div>".to_string()
+                "<div class=\"empty\">No bookmarks yet. Open a page and press the star button in the toolbar.</div>".to_string()
             } else {
                 format!("<ul>{list}</ul>")
             };
@@ -2850,7 +2833,7 @@ unsafe fn start_engine(app: &mut App) {
             !name.is_empty() && name.chars().all(|c| c.is_ascii_digit() || c == '.')
         })
         .unwrap_or("100.0.0.0");
-    let arguments = check::engine_arguments(app.check);
+    let arguments = app.check.engine_arguments();
     let options = webview2::env_options(&arguments, target_version);
     let hr = create(runtime_ptr, data.as_ptr(), options as *mut c_void, handler);
     webview2::com_release(options as *mut c_void);
@@ -3071,15 +3054,7 @@ unsafe extern "system" fn on_event(
                     if !css.is_empty() {
                         webview2::core_execute_script(core, &cosmetic_script(&css));
                     }
-                    if !app.check_ready {
-                        if let Some(script) = check::script(app.check) {
-                            app.check_ready = true;
-                            if app.check == Check::Find {
-                                webview2::core_execute_script(core, FIND_SCRIPT);
-                            }
-                            webview2::core_execute_script(core, script);
-                        }
-                    }
+                    check::inject(app, core);
                 }
             }
             webview2::EVENT_SOURCE_CHANGED => {
@@ -3095,7 +3070,7 @@ unsafe extern "system" fn on_event(
             }
             webview2::EVENT_TITLE_CHANGED => {
                 let title = webview2::core_title(sender);
-                let result = check::title_result(app.check, &title);
+                let result = check::title_result(app, &title);
                 if let Some((file, payload)) = result {
                     let _ = fs::create_dir_all(app_dir());
                     let _ = fs::write(app_dir().join(file), payload);

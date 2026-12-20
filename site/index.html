@@ -136,7 +136,8 @@
   .dots i:nth-child(3){background:rgba(255,255,255,.18)}
   .tab{display:flex;align-items:center;gap:8px;font-size:11px;color:var(--ink-2);background:rgba(255,255,255,.06);border:1px solid rgba(255,255,255,.07);padding:6px 13px;border-radius:var(--pill)}
   .tab .mark{width:12px;height:12px}
-  .plus{margin-left:auto;width:22px;height:22px;border-radius:50%;display:grid;place-items:center;color:var(--ink-3);font-size:13px;background:rgba(255,255,255,.05)}
+  .plus{margin-left:auto;width:22px;height:22px;border-radius:50%;display:grid;place-items:center;color:var(--ink-3);background:rgba(255,255,255,.05)}
+  .plus svg{width:12px;height:12px;display:block}
   .bar{display:flex;align-items:center;gap:8px;margin:9px 0 9px}
   .ic{width:25px;height:25px;border-radius:50%;display:grid;place-items:center;color:var(--ink-3);background:rgba(255,255,255,.045);border:1px solid rgba(255,255,255,.06)}
   .ic svg{width:11px;height:11px}
@@ -376,7 +377,7 @@
                   <svg class="mark" viewBox="4 6 22 22" aria-hidden="true"><path d="M6 25c1.4-9.4 6.4-15 11.4-15 3.4 0 5.4 2.3 5.4 5.6 0 4.8-3.9 9-8.8 9" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"/><circle cx="22.6" cy="9.2" r="1.9" fill="currentColor"/></svg>
                   new tab
                 </div>
-                <span class="plus" aria-hidden="true">+</span>
+                <span class="plus" aria-hidden="true"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round"><path d="M12 5v14M5 12h14"/></svg></span>
               </div>
               <div class="bar">
                 <span class="ic" aria-hidden="true"><svg viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.4"><path d="M10 3 5 8l5 5" stroke-linecap="round" stroke-linejoin="round"/></svg></span>

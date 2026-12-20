@@ -205,9 +205,6 @@ unsafe fn paint_shape(
     let lines = |points: &[PointF]| unsafe {
         (api.draw_lines)(graphics, pen, points.as_ptr(), points.len() as i32);
     };
-    let grid = |points: &[(f32, f32)]| -> Vec<PointF> {
-        points.iter().map(|&(px, py)| point(x(px), y(py))).collect()
-    };
     let fill = |brush: *mut Brush, shape: &[PointF]| unsafe {
         (api.fill_polygon)(graphics, brush, shape.as_ptr(), shape.len() as i32, 0);
     };
@@ -217,7 +214,11 @@ unsafe fn paint_shape(
             let back = matches!(icon, Icon::Back);
             let (tail, tip, arm) = if back { (19.0, 5.0, 11.0) } else { (5.0, 19.0, 13.0) };
             line(tail, 12.0, tip, 12.0);
-            let chevron = grid(&[(arm, 5.6), (tip, 12.0), (arm, 18.4)]);
+            let chevron = [
+                point(x(arm), y(5.6)),
+                point(x(tip), y(12.0)),
+                point(x(arm), y(18.4)),
+            ];
             lines(&chevron);
         }
         Icon::Reload => {
@@ -248,7 +249,11 @@ unsafe fn paint_shape(
                     y(8.0),
                 );
             }
-            let head = grid(&[(20.0, 3.4), (20.0, 8.0), (15.4, 8.0)]);
+            let head = [
+                point(x(20.0), y(3.4)),
+                point(x(20.0), y(8.0)),
+                point(x(15.4), y(8.0)),
+            ];
             lines(&head);
         }
         Icon::Star | Icon::StarFilled => {

@@ -81,7 +81,11 @@ finally {
     } else {
         $env:ALICE_DATA_DIR = $oldDataDir
     }
-    Remove-Item -Recurse -Force $data -ErrorAction SilentlyContinue
+    # WebView2 child processes can hold files for a moment after the app exits.
+    for ($try = 0; $try -lt 10 -and (Test-Path $data); $try++) {
+        Remove-Item -Recurse -Force $data -ErrorAction SilentlyContinue
+        if (Test-Path $data) { Start-Sleep -Milliseconds 200 }
+    }
 }
 
 if ($failed) { exit 1 }

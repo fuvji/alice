@@ -5,6 +5,8 @@
 //! the normal window, engine and event path; this module owns only the extra
 //! state, scripts and timers those modes need.
 
+use std::ffi::c_void;
+
 use super::*;
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -25,7 +27,7 @@ enum IdleStage {
     Resume,
 }
 
-pub(super) struct IdleCheck {
+struct IdleCheck {
     second: String,
     first_id: usize,
     second_id: usize,
@@ -33,6 +35,47 @@ pub(super) struct IdleCheck {
     stage: IdleStage,
     since: u64,
     suspended: bool,
+}
+
+/// Check state owned by the window: the selected mode, whether its page script
+/// has been injected for the current navigation, and the idle-check stage
+/// machine when `--idle-check` is active.
+pub(super) struct Runtime {
+    mode: Check,
+    ready: bool,
+    idle: Option<IdleCheck>,
+}
+
+impl Runtime {
+    pub(super) fn new(mode: Check, targets: &[String], initial: &str) -> Self {
+        let idle = (mode == Check::Idle).then(|| IdleCheck {
+            second: targets.get(1).cloned().unwrap_or_default(),
+            first_id: 0,
+            second_id: 0,
+            first_url: initial.to_string(),
+            stage: IdleStage::WaitFirst,
+            since: 0,
+            suspended: false,
+        });
+        Self {
+            mode,
+            ready: false,
+            idle,
+        }
+    }
+
+    /// Extra engine arguments a check needs, on top of the normal quiet profile.
+    pub(super) fn engine_arguments(&self) -> String {
+        if self.mode == Check::Cosmetic {
+            format!(
+                "{} --host-resolver-rules=\"MAP {} 127.0.0.1\"",
+                webview2::ENGINE_ARGUMENTS,
+                COSMETIC_CHECK_HOST
+            )
+        } else {
+            webview2::ENGINE_ARGUMENTS.to_string()
+        }
+    }
 }
 
 /// Runtime check timings (`--idle-check`): hidden warm-up, suspended quiet
@@ -71,35 +114,27 @@ pub(super) fn apply_preferences(check: Check, prefs: &mut Preferences) {
     }
 }
 
-/// The idle check state for `--idle-check`, created once the first target is
-/// resolved to its initial URL.
-pub(super) fn idle_state(check: Check, targets: &[String], initial: &str) -> Option<IdleCheck> {
-    (check == Check::Idle).then(|| IdleCheck {
-        second: targets.get(1).cloned().unwrap_or_default(),
-        first_id: 0,
-        second_id: 0,
-        first_url: initial.to_string(),
-        stage: IdleStage::WaitFirst,
-        since: 0,
-        suspended: false,
-    })
+/// The first positional target, with check-specific normalization: the find
+/// check accepts a bare file path and turns it into a `file:///` URL.
+pub(super) fn target(check: Check, targets: &[String]) -> String {
+    let mut target = targets.first().cloned().unwrap_or_default();
+    if check == Check::Find && !target.contains("://") && !target.is_empty() {
+        target = file_url(&target);
+    }
+    target
 }
 
-/// Extra engine arguments a check needs, on top of the normal quiet profile.
-pub(super) fn engine_arguments(check: Check) -> String {
-    if check == Check::Cosmetic {
-        format!(
-            "{} --host-resolver-rules=\"MAP {} 127.0.0.1\"",
-            webview2::ENGINE_ARGUMENTS,
-            COSMETIC_CHECK_HOST
-        )
-    } else {
-        webview2::ENGINE_ARGUMENTS.to_string()
+/// A Windows path as a file URL, used by the isolated runtime checks.
+fn file_url(path: &str) -> String {
+    let path = path.trim().trim_matches('"');
+    if path.starts_with("file:///") {
+        return path.to_string();
     }
+    format!("file:///{}", path.replace('\\', "/"))
 }
 
 /// The page script a check injects after the first navigation completes.
-pub(super) fn script(check: Check) -> Option<&'static str> {
+fn script(check: Check) -> Option<&'static str> {
     match check {
         Check::Find => Some(FIND_CHECK_SCRIPT),
         Check::Cosmetic => Some(COSMETIC_CHECK_SCRIPT),
@@ -108,8 +143,8 @@ pub(super) fn script(check: Check) -> Option<&'static str> {
 }
 
 /// Map a check's result title to its output file and JSON payload.
-pub(super) fn title_result(check: Check, title: &str) -> Option<(&'static str, &str)> {
-    match check {
+pub(super) fn title_result<'a>(app: &App, title: &'a str) -> Option<(&'static str, &'a str)> {
+    match app.check.mode {
         Check::Find => title
             .strip_prefix("ALICE_FIND_RESULT ")
             .map(|payload| ("find-check.json", payload)),
@@ -120,17 +155,33 @@ pub(super) fn title_result(check: Check, title: &str) -> Option<(&'static str, &
     }
 }
 
+/// Inject the check's page script (plus the find bar for `--find-check`) once
+/// the first navigation has committed.
+pub(super) unsafe fn inject(app: &mut App, core: *mut c_void) {
+    if app.check.ready || core.is_null() {
+        return;
+    }
+    let Some(script) = script(app.check.mode) else {
+        return;
+    };
+    app.check.ready = true;
+    if app.check.mode == Check::Find {
+        unsafe { webview2::core_execute_script(core, super::FIND_SCRIPT) };
+    }
+    unsafe { webview2::core_execute_script(core, script) };
+}
+
 /// `--idle-check`: open a second tab, let the real idle governor suspend the
 /// hidden first tab, then activate it again and write what happened to
 /// `idle-check.json`.
 pub(super) unsafe fn on_navigation(app: &mut App, tag: usize) {
-    let Some(stage) = app.idle_check.as_ref().map(|state| state.stage) else {
+    let Some(stage) = app.check.idle.as_ref().map(|state| state.stage) else {
         return;
     };
     let now = GetTickCount64();
     match stage {
         IdleStage::WaitFirst => {
-            let Some(state) = app.idle_check.as_mut() else {
+            let Some(state) = app.check.idle.as_mut() else {
                 return;
             };
             state.first_id = tag;
@@ -138,12 +189,12 @@ pub(super) unsafe fn on_navigation(app: &mut App, tag: usize) {
             state.since = now;
             let second = state.second.clone();
             let id = unsafe { new_tab(app, second, true) };
-            if let Some(state) = app.idle_check.as_mut() {
+            if let Some(state) = app.check.idle.as_mut() {
                 state.second_id = id;
             }
         }
-        IdleStage::WaitSecond if app.idle_check.as_ref().map(|s| s.second_id) == Some(tag) => {
-            if let Some(state) = app.idle_check.as_mut() {
+        IdleStage::WaitSecond if app.check.idle.as_ref().map(|s| s.second_id) == Some(tag) => {
+            if let Some(state) = app.check.idle.as_mut() {
                 state.stage = IdleStage::Warmup;
                 state.since = now;
             }
@@ -153,7 +204,7 @@ pub(super) unsafe fn on_navigation(app: &mut App, tag: usize) {
 }
 
 pub(super) unsafe fn on_tick(app: &mut App) {
-    let Some(state) = app.idle_check.as_ref() else {
+    let Some(state) = app.check.idle.as_ref() else {
         return;
     };
     let (stage, since, first_id) = (state.stage, state.since, state.first_id);
@@ -165,7 +216,7 @@ pub(super) unsafe fn on_tick(app: &mut App) {
             if let Some(index) = tab_index(app, first_id) {
                 app.tabs[index].last_active = now.saturating_sub(SLEEP_FOREGROUND_MS + 1);
             }
-            if let Some(state) = app.idle_check.as_mut() {
+            if let Some(state) = app.check.idle.as_mut() {
                 state.stage = IdleStage::WaitSuspend;
                 state.since = now;
             }
@@ -176,7 +227,7 @@ pub(super) unsafe fn on_tick(app: &mut App) {
                 .map(|index| app.tabs[index].suspended)
                 .unwrap_or(false);
             if suspended {
-                if let Some(state) = app.idle_check.as_mut() {
+                if let Some(state) = app.check.idle.as_mut() {
                     state.suspended = true;
                     state.stage = IdleStage::Quiet;
                     state.since = now;
@@ -186,7 +237,7 @@ pub(super) unsafe fn on_tick(app: &mut App) {
             }
         }
         IdleStage::Quiet if elapsed >= IDLE_QUIET_MS => {
-            if let Some(state) = app.idle_check.as_mut() {
+            if let Some(state) = app.check.idle.as_mut() {
                 state.stage = IdleStage::Resume;
                 state.since = now;
             }
@@ -200,7 +251,7 @@ pub(super) unsafe fn on_tick(app: &mut App) {
 }
 
 unsafe fn finish_idle_check(app: &mut App, error: Option<&str>) {
-    let Some(state) = app.idle_check.take() else {
+    let Some(state) = app.check.idle.take() else {
         return;
     };
     let tab = tab_index(app, state.first_id).map(|index| &app.tabs[index]);

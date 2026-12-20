@@ -320,29 +320,7 @@ unsafe extern "system" {
     ) -> HFONT;
     pub fn SelectObject(dc: HDC, object: *mut c_void) -> *mut c_void;
     pub fn DeleteObject(object: *mut c_void) -> i32;
-    pub fn SetTextAlign(dc: HDC, align: u32) -> u32;
-    pub fn CreatePen(style: i32, width: i32, color: u32) -> *mut c_void;
-    pub fn MoveToEx(dc: HDC, x: i32, y: i32, previous: *mut POINT) -> i32;
-    pub fn LineTo(dc: HDC, x: i32, y: i32) -> i32;
-    pub fn Arc(
-        dc: HDC,
-        left: i32,
-        top: i32,
-        right: i32,
-        bottom: i32,
-        start_x: i32,
-        start_y: i32,
-        end_x: i32,
-        end_y: i32,
-    ) -> i32;
-    pub fn Polygon(dc: HDC, points: *const POINT, count: i32) -> i32;
-    pub fn Polyline(dc: HDC, points: *const POINT, count: i32) -> i32;
-    pub fn Ellipse(dc: HDC, left: i32, top: i32, right: i32, bottom: i32) -> i32;
-    pub fn GetStockObject(index: i32) -> *mut c_void;
 }
-
-pub const PS_SOLID: u32 = 0;
-pub const NULL_BRUSH: i32 = 5;
 
 #[link(name = "kernel32")]
 unsafe extern "system" {

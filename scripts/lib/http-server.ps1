@@ -14,8 +14,8 @@
 #       }
 #   } finally { Stop-AliceHttpServer $server }
 #
-# A handler reads $request.Method, $request.Path (path plus query),
-# $request.Headers (lower-case names) and replies through Send-AliceHttpResponse.
+# A handler reads $request.Path (path plus query) and $request.Headers (lower-case
+# names), and replies through Send-AliceHttpResponse.
 
 function Start-AliceHttpServer {
     # Any loopback address (127.0.0.1, 127.0.0.2, ...) must reach the fixture.
@@ -87,7 +87,6 @@ function Receive-AliceHttpRequest {
         if ($null -eq $text) { return }
         $lines = $text -split "`r`n"
         $parts = $lines[0] -split " "
-        $method = if ($parts.Length -ge 1) { $parts[0] } else { "GET" }
         $path = if ($parts.Length -ge 2) { $parts[1] } else { "/" }
         $headers = @{}
         for ($i = 1; $i -lt $lines.Length; $i++) {
@@ -100,10 +99,8 @@ function Receive-AliceHttpRequest {
             }
         }
         $request = [pscustomobject]@{
-            Method = $method
             Path = $path
             Headers = $headers
-            Lines = $lines
             Stream = $stream
         }
         $null = & $Handler $request
