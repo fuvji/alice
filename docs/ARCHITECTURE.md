@@ -96,14 +96,22 @@ that explicit command. Edit bookmark opens a modal owner-drawn dialog with
 title and address edit controls; the address is normalised through
 `resolve_with` as `https://` unless it is a valid `http://` or `https://` URL,
 and Save writes `bookmarks.tsv` immediately. Delete removes the bookmark and
-saves at once. `&` in bookmark and tab labels is drawn literally.
+saves at once. The dialog opens near the clicked chip (or centred) and is
+clamped inside the monitor work area, so it stays fully on screen when the
+window is maximized or near a screen edge. `&` in bookmark and tab labels is
+drawn literally. The bookmarks page lists every bookmark — including chips that
+overflow the bar — with Edit and Delete buttons. Edit posts a window message so
+the modal editor runs outside the WebView2 callback; Delete removes the entry
+and re-renders the page in place.
 
 Right-clicking the address bar opens a native edit menu with Undo, Cut, Copy,
-Paste, Delete and Select all. `Ctrl+A` is handled explicitly in the edit
-subclass, `Ctrl+L` and `Ctrl+K` focus the bar and select its text, and Esc
-restores the active tab's address. The main ⋮ menu has cleaner labels and
-shortcuts; history clearing lives on the history page (`alice:history`) rather
-than in the main menu. Settings lists the five search engines as direct chips
+Paste, Delete and Select all. Before a command runs the bar takes focus, clears
+its `Search or enter address` hint and selects its text, so Paste on an
+unfocused bar replaces the address instead of inserting ahead of the hint.
+`Ctrl+A` is handled explicitly in the edit subclass, `Ctrl+L` and `Ctrl+K`
+focus the bar and select its text, and Esc restores the active tab's address.
+The main ⋮ menu has cleaner labels and shortcuts; Clear history lives on the
+Settings page (`alice:settings`) rather than in the main menu. Settings lists the five search engines as direct chips
 and adds a separate **Hide cookie notices & overlays** switch (`cosmetic_css`)
 next to the other protection switches.
 
@@ -135,13 +143,14 @@ been idle for 30 s (`USER_IDLE_MS`).
   and a failure (for example because the page is playing audio) leaves the tab
   awake and is retried on the next tick. A tab that becomes visible while the
   request is pending is resumed at once.
-- After 3 s in the background or 30 s of user idle, Alice enters **full rest**:
-  every controller, including the active one, is hidden, set to the low memory
-  target and suspended with `TrySuspend`, so scripts stop and renderer
-  resources are released. A 250 ms wake timer (`WAKE_TICK_MS`) plus native
-  input messages resume the active tab in place as soon as input returns; a
-  background rest wakes immediately on window activation. Hidden tabs stay
-  suspended until activated.
+- After a 3 s grace once Alice is minimized, in the background, or idle for
+  30 s (about 33–35 s from the last input on the 2 s tick), Alice enters **full
+  rest**: every controller, including the active one, is hidden, set to the low
+  memory target and suspended with `TrySuspend`, so scripts stop and renderer
+  resources are released. Native input messages (`WM_MOUSEMOVE`, keys, clicks,
+  wheel) and window activation resume the active tab in place; a background
+  rest wakes immediately on `WM_ACTIVATE`. Hidden tabs stay suspended until
+  activated. No timer polls while resting; only the 2 s idle tick runs.
 - Activating a tab calls `Resume` first if it was suspended, then makes it
   visible, sets the normal memory target and refreshes its activity timestamp.
   Page state, history and URL survive suspension.
@@ -332,9 +341,11 @@ per-user (`PrivilegesRequired=lowest`), defaults to
 
 `.github/workflows/release.yml` runs on `v*` tags (and manually without
 publishing): it tests the workspace in release mode, builds, runs the CLI
-self-check, installs Inno Setup, packages, verifies every download, smoke-tests
-silent install and uninstall on a runner, uploads artifacts and creates a
-GitHub release with the five files. The website's download buttons point at
+self-check, installs Inno Setup, packages (passing the `alice-core` version to
+the installer and writing LF-only checksums), verifies every download,
+smoke-tests silent install and uninstall on a runner, uploads artifacts and
+creates or refreshes a GitHub release with the five files; re-running a tag
+build clobbers the assets and updates the notes. The website's download buttons point at
 `releases/latest/download/…`, and `scripts/install.ps1` installs from a local
 checkout with the same shortcuts and App Paths registration.
 
@@ -373,6 +384,9 @@ engine. That means:
 - Alice does not perform TLS interception and never will.
 - A browser is not a sandbox boundary by itself. Alice relies on the OS
   webview's process isolation.
+- Right-click bookmark actions apply to chips visible on the bar; the
+  bookmarks page covers every other bookmark with Edit and Delete. There is no
+  overflow dropdown on the bar itself.
 - Alice does not claim to defeat a global adversary. Tor routes traffic; Alice
   removes profiling surfaces. They solve different problems.
 

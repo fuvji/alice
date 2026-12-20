@@ -27,7 +27,7 @@ trust.
 
 ## Status
 
-Engine: complete, tested, benchmarked. 87 workspace tests pass, plus 14 in-app
+Engine: complete, tested, benchmarked. 88 workspace tests pass, plus 14 in-app
 checks and five live WebView2 proofs: header shaping (13 checks), traffic
 filtering (4 checks), find-in-page (12 checks), tab suspend and resume (13
 checks) and cosmetic-rule hiding (8 checks).
@@ -42,14 +42,18 @@ Each tab owns a separate WebView2 controller and page view; inactive views are
 hidden, placed on WebView2's low memory target and, after a short grace period,
 suspended with `TrySuspend` so their scripts stop and their renderer memory is
 released. A hidden tab sleeps after 30 s in a foreground window and 3 s in the
-background. After 3 s minimized or in the background, or 30 s of user idle,
-Alice enters full rest: every controller, including the active one, is hidden
-and suspended, then resumed in place when the window is activated or input
-returns. `Ctrl+Shift+T` reopens the last closed tab.
+background. After 3 s minimized or in the background, or about 33–35 s of
+user idle (a 30 s idle threshold plus the 3 s rest grace), Alice enters full
+rest: every controller, including the active one, is hidden and suspended,
+then resumed in place by window activation or native input; no timer polls
+while resting. `Ctrl+Shift+T` reopens the last closed tab.
 
 Right-click a bookmark chip to open it, copy its link, edit its title and
-address in a dark dialog, or delete it; the edit is saved immediately. Right-click
-the address bar for Undo, Cut, Copy, Paste, Delete and Select all. `Ctrl+A`
+address in a dark dialog, or delete it; the edit is saved immediately. Every
+bookmark, including chips that do not fit on the bar, also has Edit and Delete
+buttons on the bookmarks page (`alice:bookmarks`). Right-click an unfocused
+address bar for Undo, Cut, Copy, Paste, Delete and Select all; the bar focuses,
+clears the hint and selects its text before the command runs. `Ctrl+A`
 selects all, `Ctrl+L` or `Ctrl+K` focuses the bar, and Esc restores the current
 address. The app opens on a local New Tab search page served by the selected
 engine — DuckDuckGo by default, switchable with direct engine chips in Settings
@@ -81,11 +85,12 @@ and requests `en-US` language and accept headers. Runtime settings turn off web
 messages, script dialogs, host objects, password autofill and SmartScreen
 reputation lookups. The app has persistent **bookmarks** (☆ toolbar button or
 `Ctrl+D`) shown on the always-on bookmarks bar under the toolbar — right-click a
-chip to edit or delete it — a **history** page (`Ctrl+H`) with a Clear history
-action, a native **⋮ menu** with protection toggles, zoom and find-in-page, and
-a Helium-style Settings page with direct search-engine chips and switches for
-ad blocking, HTTPS upgrade, tracking removal, referrer policy, cookie-notice
-hiding (cosmetic CSS), session erase, history/cache clearing and zoom. Every
+chip to edit or delete it, or use Edit/Delete on the bookmarks page — a
+**history** page (`Ctrl+H`), a native **⋮ menu** with protection toggles, zoom
+and find-in-page, and a Helium-style Settings page with direct search-engine
+chips, switches for ad blocking, HTTPS upgrade, tracking removal, referrer
+policy, cookie-notice hiding (cosmetic CSS) and session erase, Clear history
+and Wipe session cache actions, and zoom. Every
 permission request — location, notifications, camera, microphone, clipboard,
 sensors — is denied at the WebView2 boundary. A per-user mutex makes Alice
 single-instance: a second launch restores the existing window instead of
@@ -119,7 +124,7 @@ on first launch.
 ```bash
 git clone https://github.com/fuvji/alice
 cd alice
-./scripts/build.sh test        # 87 tests
+./scripts/build.sh test        # 88 tests
 ./scripts/build.sh release     # CLI + native app
 ./target/release/alice --self-check
 ./scripts/package.ps1          # dist/ downloads (Inno Setup 6 for setup .exe)
@@ -291,6 +296,7 @@ crates/alice-core/       engine, zero dependencies
 crates/alice-app/        native Win32 window + raw WebView2 COM
   src/main.rs           native window entry point (Windows; engine/CLI portable)
   src/app.rs            window, tabs, menu, bookmarks, history, traffic policy
+  src/app/bookmark_ui.rs bookmark chips, right-click menu, dark edit dialog
   src/app/check.rs      isolated runtime check modes and their injected scripts
   src/app/pages.rs      embedded HTML/CSS/JS templates: New Tab, internal and blocked pages, find bar
   src/icons.rs          anti-aliased thin-line toolbar icons (GDI+)
@@ -315,7 +321,7 @@ scripts/                 build and filter-update wrappers
 cargo test --workspace --release
 ```
 
-87 automated tests: 65 unit tests in `alice-core` (URL edge cases, omnibox
+88 automated tests: 65 unit tests in `alice-core` (URL edge cases, omnibox
 engines and bangs, tracker stripping, header policy and the referrer switch,
 partition keys, filter exceptions, gate/category agreement under duplicate
 rules, site-scoped cosmetic rules and selector safety, LRU eviction, cache
@@ -323,10 +329,11 @@ wipe, arena slot recycling, shared URL components, one owned target buffer for
 path and query, in-place query filtering, a fresh profile directory per launch,
 lock-safe profile pruning and command-line profile matching), 10 integration tests in
 `tests/engine.rs` (deterministic fuzzers for the URL and filter parsers,
-bundled-data assertions, engine and bang behaviour), 8 native app tests (two
-idle-rest policy tests, bookmark address normalisation, New Tab engine form,
-blocked subresources, rewritten clicked links, shaped subresource headers),
-3 shell tests and 1 documentation test.
+bundled-data assertions, engine and bang behaviour), 9 native app tests (two
+idle-rest policy tests, bookmark address normalisation, bookmark dialog
+clamping, New Tab engine form, blocked subresources, rewritten and clean
+clicked links, shaped subresource headers), 3 shell tests and 1 documentation
+test.
 
 `alice --self-check` runs 14 more checks inside the shipped binary against the
 shipped filter set, so a broken list or regressed funnel fails before a window
@@ -389,6 +396,9 @@ not at parity yet. What is still missing:
   cosmetic filters (skipped today), per-site switch-off and filter-list update
   inside the app. WebView2 cannot load Chromium extensions, so Alice compiles
   the lists into `alice-core` instead.
+- Bookmark overflow on the bar: every bookmark is listed with Edit and Delete
+  on `alice:bookmarks`, but the bar has no overflow dropdown for chips past the
+  right edge.
 - Third-party cookie blocking and a per-site cookie policy beyond the erased
   profile.
 - Fingerprint resistance beyond client hints and referrer policy (canvas,

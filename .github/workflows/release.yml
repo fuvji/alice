@@ -99,9 +99,20 @@ jobs:
             "dist/SHA256SUMS.txt"
           )
           $notes = "CHANGELOG.md"
-          if (Test-Path $notes) {
-            gh release create $tag @files --title "Alice $tag" --notes-file $notes
+          gh release view $tag --json id *> $null
+          if ($LASTEXITCODE -eq 0) {
+            # Re-running a tag build refreshes the existing release in place.
+            gh release upload $tag @files --clobber
+            if ($LASTEXITCODE -ne 0) { throw "gh release upload failed" }
+            if (Test-Path $notes) {
+              gh release edit $tag --title "Alice $tag" --notes-file $notes
+              if ($LASTEXITCODE -ne 0) { throw "gh release edit failed" }
+            }
           } else {
-            gh release create $tag @files --title "Alice $tag" --generate-notes
+            if (Test-Path $notes) {
+              gh release create $tag @files --title "Alice $tag" --notes-file $notes
+            } else {
+              gh release create $tag @files --title "Alice $tag" --generate-notes
+            }
+            if ($LASTEXITCODE -ne 0) { throw "gh release create failed" }
           }
-          if ($LASTEXITCODE -ne 0) { throw "gh release create failed" }

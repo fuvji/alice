@@ -40,12 +40,10 @@ const FIELD: i32 = 26;
 /// Idle governor: a hidden tab lowers its memory target at once and sleeps
 /// after 30 s in a foreground window. When Alice is minimized, in the
 /// background, or the user has been idle for 30 s, every controller is hidden
-/// and suspended after 3 s (full rest). A light wake timer restores the active
-/// tab as soon as input returns.
+/// and suspended after a 3 s grace (full rest). Native input messages and
+/// window activation restore the active tab; no wake-polling timer runs.
 const TIMER_IDLE: usize = 1;
-const TIMER_WAKE: usize = 3;
 const IDLE_TICK_MS: u32 = 2_000;
-const WAKE_TICK_MS: u32 = 250;
 const USER_IDLE_MS: u32 = 30_000;
 const SLEEP_FOREGROUND_MS: u64 = 30_000;
 const SLEEP_BACKGROUND_MS: u64 = 3_000;
@@ -73,6 +71,7 @@ const WM_APP_CYCLE_TAB: u32 = 0x8003;
 const WM_APP_BOOKMARKS: u32 = 0x8004;
 const WM_APP_HISTORY: u32 = 0x8005;
 const WM_APP_REOPEN_TAB: u32 = 0x8006;
+const WM_APP_EDIT_BOOKMARK: u32 = 0x8007;
 
 const MENU_NEW_TAB: usize = 101;
 const MENU_BOOKMARK: usize = 102;
@@ -793,22 +792,57 @@ unsafe fn apply_settings_command(app: &mut App, index: usize, uri: &str) {
             app.session.set_top_level(&url.host.to_string());
         }
     }
-    app.tabs[index].url = "alice:settings".to_string();
-    app.tabs[index].title = "Settings".to_string();
-    app.tabs[index].pending_document.clear();
-    let html = internal_page_html(app, "alice:settings");
-    let core = app.tabs[index].core;
+    refresh_internal_page(app, index, "alice:settings");
+}
+
+/// Re-render an internal page in its existing tab without a network load.
+unsafe fn refresh_internal_page(app: &mut App, index: usize, page: &str) {
+    let html = internal_page_html(app, page);
+    let core = {
+        let Some(tab) = app.tabs.get_mut(index) else {
+            return;
+        };
+        tab.url = page.to_string();
+        tab.title = internal_title(page).to_string();
+        tab.pending_document.clear();
+        tab.core
+    };
     if !core.is_null() {
         webview2::core_navigate_to_string(core, &html);
     }
     if active_index(app) == Some(index) {
-        show_address(app, "alice:settings");
+        show_address(app, page);
         update_window_title(app);
         layout(app);
     }
     InvalidateRect(app.hwnd, ptr::null(), 1);
 }
 
+/// Apply an Edit or Delete action from the bookmarks page. Editing is posted
+/// to the window queue so the modal editor never opens inside a WebView2
+/// callback.
+unsafe fn apply_bookmarks_command(app: &mut App, index: usize, uri: &str) {
+    let Some(query) = uri.strip_prefix("alice:bookmarks?") else {
+        return;
+    };
+    let (action, value) = query.split_once('=').unwrap_or((query, ""));
+    let Ok(bookmark) = value.parse::<usize>() else {
+        return;
+    };
+    if bookmark >= app.bookmarks.len() {
+        return;
+    }
+    match action {
+        "edit" => {
+            PostMessageW(app.hwnd, WM_APP_EDIT_BOOKMARK, index, bookmark as isize);
+        }
+        "delete" => {
+            bookmark_ui::delete_bookmark(app, bookmark);
+            refresh_internal_page(app, index, "alice:bookmarks");
+        }
+        _ => {}
+    }
+}
 
 unsafe fn open_internal(app: &mut App, page: &str) {
     let id = new_tab(app, page.to_string(), true);
@@ -1506,12 +1540,6 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, w: WPARAM, l: LPARAM) ->
                     let app = app();
                     if w == TIMER_IDLE {
                         idle_tick(app);
-                    } else if w == TIMER_WAKE {
-                        if app.resting && user_idle_ms() < 1_000 {
-                            wake_rest(app);
-                            idle_tick(app);
-                            InvalidateRect(app.hwnd, ptr::null(), 1);
-                        }
                     } else if w == check::TIMER_CHECK {
                         check::on_tick(app);
                     }
@@ -1688,6 +1716,20 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, w: WPARAM, l: LPARAM) ->
             WM_APP_BOOKMARKS => {
                 if !APP.is_null() {
                     open_internal(app(), "alice:bookmarks");
+                }
+                0
+            }
+            WM_APP_EDIT_BOOKMARK => {
+                if !APP.is_null() {
+                    let app = app();
+                    let tab_index = w;
+                    let bookmark_index = l as usize;
+                    if bookmark_index < app.bookmarks.len() && tab_index < app.tabs.len() {
+                        bookmark_ui::edit_bookmark_dialog(app, bookmark_index, 0, 0);
+                        if app.tabs[tab_index].url.starts_with("alice:bookmarks") {
+                            refresh_internal_page(app, tab_index, "alice:bookmarks");
+                        }
+                    }
                 }
                 0
             }
@@ -1970,7 +2012,6 @@ unsafe fn wake_rest(app: &mut App) {
     }
     app.resting = false;
     app.background_since = None;
-    KillTimer(app.hwnd, TIMER_WAKE);
     let now = GetTickCount64();
     let active = active_index(app);
     for index in 0..app.tabs.len() {
@@ -2001,11 +2042,12 @@ unsafe fn wake_rest(app: &mut App) {
 /// The idle governor. Every tick it:
 /// - keeps hidden tabs on the low memory target and suspends them after the
 ///   grace period (30 s foreground, 3 s background),
-/// - enters full rest after 3 s in the background or 30 s of user idle: every
+/// - enters full rest after a 3 s grace once Alice is minimized, in the
+///   background, or idle for 30 s (about 33-35 s from the last input): every
 ///   controller is hidden and suspended, including the active one, so scripts
 ///   stop and renderer resources are released,
 /// - resumes the active tab in place as soon as Alice is foreground again or
-///   input returns (a 250 ms wake timer plus native input messages).
+///   native input returns; no timer polls while resting.
 unsafe fn idle_tick(app: &mut App) {
     let now = GetTickCount64();
     let minimized = IsIconic(app.hwnd) != 0;
@@ -2021,7 +2063,6 @@ unsafe fn idle_tick(app: &mut App) {
             wake_rest(app);
         }
         app.background_since = None;
-        KillTimer(app.hwnd, TIMER_WAKE);
     } else {
         if app.background_since.is_none() {
             app.background_since = Some(now);
@@ -2029,13 +2070,6 @@ unsafe fn idle_tick(app: &mut App) {
         let elapsed = now.saturating_sub(app.background_since.unwrap_or(now));
         if !app.resting && elapsed >= threshold && active.is_some() {
             enter_rest(app);
-        }
-        // Only a foreground idle rest needs the fast wake timer. Window
-        // activation wakes a background rest immediately.
-        if app.resting && foreground && idle >= USER_IDLE_MS {
-            SetTimer(app.hwnd, TIMER_WAKE, WAKE_TICK_MS, ptr::null_mut());
-        } else {
-            KillTimer(app.hwnd, TIMER_WAKE);
         }
     }
 
@@ -2336,7 +2370,15 @@ unsafe fn show_edit_context_menu(app: &App, edit: HWND, x: i32, y: i32) {
         );
         DestroyMenu(menu);
         PostMessageW(app.hwnd, WM_NULL, 0, 0);
-        match command as usize {
+        let command = command as usize;
+        if !(EDIT_UNDO..=EDIT_SELECT_ALL).contains(&command) {
+            return;
+        }
+        // Right-click does not focus the EDIT control. Focus and select its
+        // text first so the hint is cleared and Paste replaces the address
+        // instead of inserting in front of the placeholder.
+        focus_address(app);
+        match command {
             EDIT_UNDO => {
                 SendMessageW(edit, WM_UNDO, 0, 0);
             }
@@ -2355,9 +2397,8 @@ unsafe fn show_edit_context_menu(app: &App, edit: HWND, x: i32, y: i32) {
             EDIT_SELECT_ALL => {
                 SendMessageW(edit, EM_SETSEL, 0, -1);
             }
-            _ => return,
+            _ => {}
         }
-        SetFocus(edit);
     }
 }
 
@@ -2851,6 +2892,11 @@ unsafe extern "system" fn on_event(
                     apply_settings_command(app, index, &uri);
                     return;
                 }
+                if uri.starts_with("alice:bookmarks?") {
+                    webview2::nav_starting_cancel(args, true);
+                    apply_bookmarks_command(app, index, &uri);
+                    return;
+                }
                 match top_level_policy(&mut app.session, &uri) {
                     NavPolicy::Allow => {
                         app.tabs[index].pending_document = uri;
@@ -3109,13 +3155,32 @@ mod tests {
     }
 
     #[test]
+    fn bookmark_dialog_position_stays_inside_the_work_area() {
+        let work = RECT {
+            left: 0,
+            top: 0,
+            right: 1920,
+            bottom: 1050,
+        };
+        for (x, y) in [(1900, 40), (0, 0), (10, 1040), (960, 200), (85, 110)] {
+            let (left, top) = bookmark_ui::dialog_position(&work, 470, 218, x, y);
+            assert!(
+                left >= work.left && left + 470 <= work.right,
+                "left {left} for click {x},{y}"
+            );
+            assert!(
+                top >= work.top && top + 218 <= work.bottom,
+                "top {top} for click {x},{y}"
+            );
+        }
+    }
+
+    #[test]
     fn idle_policy_rests_aggressively_without_spinning() {
-        assert_eq!(TIMER_WAKE, 3);
-        assert!(WAKE_TICK_MS <= 500);
-        assert!(USER_IDLE_MS <= 30_000);
-        assert!(SLEEP_FOREGROUND_MS <= 30_000);
-        assert!(SLEEP_BACKGROUND_MS <= 5_000);
-        assert!(IDLE_TICK_MS <= 5_000);
+        assert_eq!(USER_IDLE_MS, 30_000);
+        assert_eq!(SLEEP_FOREGROUND_MS, 30_000);
+        assert_eq!(SLEEP_BACKGROUND_MS, 3_000);
+        assert_eq!(IDLE_TICK_MS, 2_000);
     }
 
     #[test]

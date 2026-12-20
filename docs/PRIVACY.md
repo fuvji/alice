@@ -96,9 +96,10 @@ Tor Browser-style uniformity across all users; Alice does not claim it.
 - Bookmarks and history: plain local files (`bookmarks.tsv`, `history.tsv`) in
   `%LOCALAPPDATA%\Alice`, written only by the native app. A bookmark can be
   edited or deleted from its right-click menu in the always-on bar and the file
-  is saved immediately. History can be cleared from the history page
-  (`alice:history`); both files can be deleted at any time. There is no sync and
-  no account.
+  is saved immediately. Every bookmark can also be edited or deleted from the
+  bookmarks page (`alice:bookmarks`). History can be cleared from Settings
+  (`alice:settings`); both files can be deleted at any time. There is no sync
+  and no account.
 - Clipboard: **Copy link** writes a bookmark URL only when you click it, and
   paste reads the clipboard only when you paste into the address bar. Web pages
   cannot request clipboard access; that permission is denied.

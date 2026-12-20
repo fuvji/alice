@@ -18,6 +18,7 @@ pub type HDC = *mut c_void;
 pub type HANDLE = *mut c_void;
 pub type HMENU = *mut c_void;
 pub type HRGN = *mut c_void;
+pub type HMONITOR = *mut c_void;
 pub type WPARAM = usize;
 pub type LPARAM = isize;
 pub type LRESULT = isize;
@@ -64,6 +65,16 @@ pub struct LASTINPUTINFO {
     pub cb_size: u32,
     pub tick_count: u32,
 }
+
+#[repr(C)]
+pub struct MONITORINFO {
+    pub cb_size: u32,
+    pub rc_monitor: RECT,
+    pub rc_work: RECT,
+    pub dw_flags: u32,
+}
+
+pub const MONITOR_DEFAULTTONEAREST: u32 = 2;
 
 pub const TME_LEAVE: u32 = 0x0000_0002;
 pub const WM_TIMER: u32 = 0x0113;
@@ -159,6 +170,7 @@ pub const WM_UNDO: u32 = 0x0304;
 pub const WM_SETFONT: u32 = 0x0030;
 pub const WM_SETICON: u32 = 0x0080;
 pub const WM_CTLCOLOREDIT: u32 = 0x0133;
+pub const WM_CTLCOLORBTN: u32 = 0x0135;
 pub const EM_SETSEL: u32 = 0x00B1;
 pub const BN_CLICKED: u16 = 0;
 pub const MF_STRING: u32 = 0x0000;
@@ -311,6 +323,8 @@ unsafe extern "system" {
     pub fn GetLastInputInfo(info: *mut LASTINPUTINFO) -> i32;
     pub fn GetForegroundWindow() -> HWND;
     pub fn IsIconic(hwnd: HWND) -> i32;
+    pub fn MonitorFromWindow(hwnd: HWND, flags: u32) -> HMONITOR;
+    pub fn GetMonitorInfoW(monitor: HMONITOR, info: *mut MONITORINFO) -> i32;
 }
 
 #[link(name = "gdi32")]

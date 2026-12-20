@@ -51,7 +51,10 @@ Compress-Archive -Path (Join-Path $stage "*") -DestinationPath $zip -Force
 Remove-Item -Recurse -Force $stage
 
 $setup = Join-Path $dist "Alice-Setup.exe"
-if (-not $NoInstaller) {
+if ($NoInstaller) {
+    # Never leave a stale installer beside checksums that do not cover it.
+    if (Test-Path $setup) { Remove-Item -Force $setup }
+} else {
     $iscc = $null
     if ($env:ISCC -and (Test-Path $env:ISCC)) {
         $iscc = $env:ISCC
@@ -66,7 +69,13 @@ if (-not $NoInstaller) {
     if (-not $iscc) {
         throw "Inno Setup 6 (ISCC.exe) was not found. Install it or rerun with -NoInstaller."
     }
-    & $iscc (Join-Path $root "installer\alice.iss")
+    $version = "1.0.0"
+    $cargo = Join-Path $root "crates\alice-core\Cargo.toml"
+    if (Test-Path $cargo) {
+        $match = Select-String -Path $cargo -Pattern '^version\s*=\s*"([^"]+)"' | Select-Object -First 1
+        if ($match) { $version = $match.Matches[0].Groups[1].Value }
+    }
+    & $iscc "/DMyAppVersion=$version" (Join-Path $root "installer\alice.iss")
     if ($LASTEXITCODE -ne 0) { throw "Inno Setup failed with exit code $LASTEXITCODE" }
     if (-not (Test-Path $setup)) { throw "installer was not produced: $setup" }
 }

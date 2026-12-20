@@ -3,7 +3,9 @@
 ; under %LOCALAPPDATA%\Alice\App. No administrator rights are needed.
 
 #define MyAppName "Alice"
+#ifndef MyAppVersion
 #define MyAppVersion "1.0.0"
+#endif
 #define MyAppPublisher "fuvji"
 #define MyAppExeName "Alice.exe"
 
@@ -28,7 +30,7 @@ UninstallDisplayName={#MyAppName}
 Compression=lzma2/max
 SolidCompression=yes
 WizardStyle=modern
-VersionInfoVersion=1.0.0.0
+VersionInfoVersion={#MyAppVersion}.0
 VersionInfoProductName=Alice
 VersionInfoDescription=Alice - the quiet browser
 

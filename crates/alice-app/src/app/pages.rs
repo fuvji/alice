@@ -380,7 +380,8 @@ fn page_shell(title: &str, body: &str) -> String {
          .sub{{color:#a4a7b4;font-size:13.5px;line-height:1.7;margin:0 0 26px}}.sub code{{color:#c8ccff;background:rgba(255,255,255,.06);padding:2px 7px;border-radius:8px}}\
          a{{color:#aeb6ff;text-decoration:none}}a:hover{{color:#fff;text-decoration:underline;text-underline-offset:3px}}\
          ul{{list-style:none;padding:0;margin:0;display:flex;flex-direction:column;gap:9px}}li{{background:rgba(255,255,255,.035);border:1px solid rgba(255,255,255,.075);border-radius:16px;padding:15px 18px;transition:background .2s,border-color .2s}}li:hover{{background:rgba(255,255,255,.065);border-color:rgba(154,164,255,.25)}}\
-         li a{{font-size:15px}}li .u{{display:block;color:#7c7f8c;font-size:12px;margin-top:5px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}}\
+         li a{{font-size:15px}}li .u{{display:block;color:#7c7f8c;font-size:12px;margin-top:5px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}}
+         .bm-head{{display:flex;align-items:center;justify-content:space-between;gap:12px}}.bm-head>a{{min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}}.bm-actions{{display:flex;gap:6px;flex:none}}.bm-actions .mini{{font-size:11px;padding:5px 11px}}\
          .empty{{color:#a4a7b4;padding:22px 24px;border-radius:16px;background:rgba(255,255,255,.03);border:1px solid rgba(255,255,255,.065);line-height:1.65}}\
          .on{{color:#8ee6a8}} .off{{color:#ff9d9d}} :focus-visible{{outline:2px solid #9aa4ff;outline-offset:3px}}\
          .rows{{display:flex;flex-direction:column;gap:2px;border:1px solid rgba(255,255,255,.075);border-radius:20px;overflow:hidden;background:rgba(255,255,255,.025)}}\
@@ -405,18 +406,20 @@ pub(super) fn internal_page_html(app: &App, page: &str) -> String {
     match page {
         "alice:bookmarks" => {
             let mut list = String::new();
-            for bookmark in &app.bookmarks {
+            for (index, bookmark) in app.bookmarks.iter().enumerate() {
                 list.push_str(&format!(
-                    "<li><a href=\"{}\">{}</a><span class=\"u\">{}</span></li>",
+                    "<li><div class=\"bm-head\"><a href=\"{}\">{}</a><span class=\"bm-actions\"><a class=\"mini\" href=\"alice:bookmarks?edit={}\">Edit</a><a class=\"mini\" href=\"alice:bookmarks?delete={}\">Delete</a></span></div><span class=\"u\">{}</span></li>",
                     escape_html(&bookmark.url),
                     escape_html(&bookmark.title),
+                    index,
+                    index,
                     escape_html(&bookmark.url),
                 ));
             }
             let body = if list.is_empty() {
                 "<div class=\"empty\">No bookmarks yet. Open a page and press the star button in the toolbar, or Ctrl+D.</div>".to_string()
             } else {
-                format!("<p class=\"sub\">Right-click a bookmark chip under the toolbar to open, copy, edit or delete it.</p><ul>{list}</ul>")
+                format!("<p class=\"sub\">Right-click a bookmark chip under the toolbar to open, copy, edit or delete it. Chips that do not fit on the bar stay manageable here with Edit and Delete.</p><ul>{list}</ul>")
             };
             page_shell("Bookmarks", &body)
         }

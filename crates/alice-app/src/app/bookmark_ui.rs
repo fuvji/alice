@@ -18,14 +18,11 @@ const BMENU_EDIT: usize = 303;
 const BMENU_DELETE: usize = 304;
 const ID_BOOKMARK_SAVE: usize = 1;
 const ID_BOOKMARK_CANCEL: usize = 2;
-const WM_APP_CLOSE_DIALOG: u32 = 0x8007;
 
 struct BookmarkDialog {
     index: usize,
     title_edit: HWND,
     url_edit: HWND,
-    save: HWND,
-    cancel: HWND,
     saved: bool,
     result: Option<(String, String)>,
 }
@@ -59,7 +56,7 @@ pub(super) fn normalize_bookmark_url(input: &str) -> Option<String> {
     }
 }
 
-fn delete_bookmark(app: &mut App, index: usize) {
+pub(super) fn delete_bookmark(app: &mut App, index: usize) {
     if index >= app.bookmarks.len() {
         return;
     }
@@ -149,8 +146,11 @@ pub(super) unsafe fn show_bookmark_menu(app: &mut App, index: usize, x: i32, y: 
                 }
             }
             BMENU_COPY => {
-                log(&format!("bookmark copied · {}", bookmark.url));
-                let _ = copy_to_clipboard(&bookmark.url);
+                if copy_to_clipboard(&bookmark.url) {
+                    log(&format!("bookmark copied · {}", bookmark.url));
+                } else {
+                    log("bookmark copy failed · clipboard busy");
+                }
             }
             BMENU_EDIT => edit_bookmark_dialog(app, index, x, y),
             BMENU_DELETE => delete_bookmark(app, index),
@@ -193,7 +193,6 @@ struct DialogLayout {
     url: RECT,
     cancel: RECT,
     save: RECT,
-    label_width: i32,
 }
 
 fn dialog_layout(dpi: u32, width: i32, height: i32) -> DialogLayout {
@@ -233,7 +232,6 @@ fn dialog_layout(dpi: u32, width: i32, height: i32) -> DialogLayout {
         },
         cancel,
         save,
-        label_width: inner_width,
     }
 }
 
@@ -285,6 +283,25 @@ fn create_child(
     }
 }
 
+/// Place the dialog near the clicked chip (or centred when no point is
+/// given), then clamp it inside the monitor work area so it is fully visible
+/// at every screen edge and when Alice is maximized.
+pub(super) fn dialog_position(work: &RECT, width: i32, height: i32, x: i32, y: i32) -> (i32, i32) {
+    let (mut left, mut top) = if x != 0 || y != 0 {
+        (x - width / 2, y - height - 12)
+    } else {
+        (
+            work.left + (work.right - work.left - width) / 2,
+            work.top + (work.bottom - work.top - height) / 2,
+        )
+    };
+    let max_left = (work.right - width).max(work.left);
+    let max_top = (work.bottom - height).max(work.top);
+    left = left.clamp(work.left, max_left);
+    top = top.clamp(work.top, max_top);
+    (left, top)
+}
+
 /// Open a dark modal window for one bookmark. Saving normalizes the address,
 /// updates the vector and rewrites `bookmarks.tsv` immediately.
 pub(super) unsafe fn edit_bookmark_dialog(app: &mut App, index: usize, x: i32, y: i32) {
@@ -298,18 +315,6 @@ pub(super) unsafe fn edit_bookmark_dialog(app: &mut App, index: usize, x: i32, y
         let dpi = app.dpi.max(96);
         let layout = dialog_layout(dpi, scaled(app, 470), scaled(app, 218));
         let pad = scaled(app, 24);
-        let title_label = RECT {
-            left: pad,
-            top: scaled(app, 20),
-            right: pad + layout.label_width,
-            bottom: scaled(app, 38),
-        };
-        let url_label = RECT {
-            left: pad,
-            top: title_label.bottom + scaled(app, 28),
-            right: pad + layout.label_width,
-            bottom: title_label.bottom + scaled(app, 46),
-        };
 
         let mut client = RECT {
             left: 0,
@@ -324,13 +329,19 @@ pub(super) unsafe fn edit_bookmark_dialog(app: &mut App, index: usize, x: i32, y
 
         let mut owner: RECT = std::mem::zeroed();
         GetWindowRect(app.hwnd, &mut owner);
-        let mut left = owner.left + (owner.right - owner.left - width) / 2;
-        let mut top = owner.top + (owner.bottom - owner.top - height) / 2;
-        if x != 0 || y != 0 {
-            // Keep the dialog near the click, but fully on screen.
-            left = x - width / 2;
-            top = y - height - 12;
-        }
+        let mut info = MONITORINFO {
+            cb_size: std::mem::size_of::<MONITORINFO>() as u32,
+            rc_monitor: owner,
+            rc_work: owner,
+            dw_flags: 0,
+        };
+        let monitor = MonitorFromWindow(app.hwnd, MONITOR_DEFAULTTONEAREST);
+        let work = if !monitor.is_null() && GetMonitorInfoW(monitor, &mut info) != 0 {
+            info.rc_work
+        } else {
+            owner
+        };
+        let (left, top) = dialog_position(&work, width, height, x, y);
         let instance = GetModuleHandleW(ptr::null());
         let class_name = wide("AliceBookmarkDialog");
         let title = wide("Edit bookmark");
@@ -357,8 +368,6 @@ pub(super) unsafe fn edit_bookmark_dialog(app: &mut App, index: usize, x: i32, y
             index,
             title_edit: ptr::null_mut(),
             url_edit: ptr::null_mut(),
-            save: ptr::null_mut(),
-            cancel: ptr::null_mut(),
             saved: false,
             result: None,
         });
@@ -383,7 +392,7 @@ pub(super) unsafe fn edit_bookmark_dialog(app: &mut App, index: usize, x: i32, y
             12,
             app.font_ui,
         );
-        let cancel = create_child(
+        create_child(
             "BUTTON",
             "Cancel",
             WS_CHILD | WS_VISIBLE | WS_TABSTOP | BS_OWNERDRAW,
@@ -392,7 +401,7 @@ pub(super) unsafe fn edit_bookmark_dialog(app: &mut App, index: usize, x: i32, y
             ID_BOOKMARK_CANCEL,
             app.font_ui,
         );
-        let save = create_child(
+        create_child(
             "BUTTON",
             "Save",
             WS_CHILD | WS_VISIBLE | WS_TABSTOP | BS_OWNERDRAW,
@@ -403,9 +412,6 @@ pub(super) unsafe fn edit_bookmark_dialog(app: &mut App, index: usize, x: i32, y
         );
         (*state_ptr).title_edit = title_edit;
         (*state_ptr).url_edit = url_edit;
-        (*state_ptr).cancel = cancel;
-        (*state_ptr).save = save;
-        let _ = (title_label, url_label);
 
         ShowWindow(dialog, SW_SHOW);
         EnableWindow(app.hwnd, 0);
@@ -551,6 +557,14 @@ unsafe extern "system" fn dialog_proc(
                 SetBkColor(dc, FIELD_BG);
                 app().brush_field as LRESULT
             }
+            WM_CTLCOLORBTN => {
+                // Ownerdraw buttons leave their rounded corners unpainted;
+                // return the dialog background so those corners blend in.
+                if APP.is_null() {
+                    return DefWindowProcW(hwnd, msg, w, l);
+                }
+                app().brush_bg as LRESULT
+            }
             WM_DRAWITEM => {
                 if l == 0 || APP.is_null() {
                     return 0;
@@ -598,10 +612,6 @@ unsafe extern "system" fn dialog_proc(
                 0
             }
             WM_CLOSE => {
-                DestroyWindow(hwnd);
-                0
-            }
-            WM_APP_CLOSE_DIALOG => {
                 DestroyWindow(hwnd);
                 0
             }

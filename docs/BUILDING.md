@@ -47,7 +47,10 @@ administrator rights. Windows search indexes the shortcut.
 `scripts/package.ps1` builds `dist/Alice-Portable.exe`, `dist/Alice-Portable.zip`,
 `dist/alice-cli.exe` and `dist/SHA256SUMS.txt`, and builds
 `dist/Alice-Setup.exe` from `installer/alice.iss` when Inno Setup 6 is
-installed (`ISCC.exe` on PATH, in `Program Files`, or set in `ISCC`). Use
+installed (`ISCC.exe` on PATH, in `Program Files`, or set in `ISCC`). The
+installer version comes from `crates/alice-core/Cargo.toml`; `SHA256SUMS.txt`
+is written with LF line endings so `sha256sum -c SHA256SUMS.txt` works on every
+platform. Use
 `-SkipBuild` to reuse existing release binaries and `-NoInstaller` on a machine
 without Inno Setup. The setup program is per-user, installs to
 `%LOCALAPPDATA%\Alice\App`, and creates Start Menu, Desktop and App Paths
