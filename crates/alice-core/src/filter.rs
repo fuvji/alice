@@ -8,10 +8,22 @@
 //! `@@||` exceptions always win. Document requests are allowed through so a
 //! user who types an ad domain intentionally still lands on the page; telemetry
 //! endpoints are blocked at every resource type.
+//!
+//! Cosmetic rules come in two shapes: generic selectors (`##.ad-slot`) and
+//! site-scoped selectors (`example.com##.cookie-banner`). Site-scoped rules are
+//! compiled into uBlock Origin's filter lists, so cookie notices and paywall
+//! overlays are hidden on the sites that ship them without touching the rest of
+//! the web. Procedural selectors (uBO scriptlets) are skipped: only plain CSS
+//! is injected.
+//!
+//! The bundled database is parsed once per process and shared by every
+//! [`FilterEngine`] clone, so opening a session or flipping a protection switch
+//! never re-reads the list.
 
 use std::cell::Cell;
 use std::collections::{HashMap, HashSet};
 use std::hash::{BuildHasher, Hasher};
+use std::sync::{Arc, OnceLock};
 
 /// Why a host is on a list.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -70,31 +82,60 @@ impl Verdict {
 pub struct FilterStats {
     pub rules: usize,
     pub exceptions: usize,
+    /// Generic selectors applied on every page.
     pub cosmetic: usize,
+    /// Site-scoped selectors applied only on matching hosts.
+    pub site_cosmetic: usize,
     pub unsupported: usize,
     pub blocked: u64,
     pub allowed: u64,
 }
 
-/// FNV-1a. Short keys, one pass, no SIMD dependency — faster than SipHash for
-/// the 20–40 byte hostnames this map holds.
+/// FxHash-style mixer. Hostnames are 10–40 bytes, so hashing eight bytes per
+/// multiply-rotate step is several times faster than a byte-at-a-time FNV pass
+/// and still spreads keys evenly across the gate and rule maps.
 #[derive(Clone, Copy, Default)]
 pub struct FastHasher(u64);
+
+const HASH_SEED: u64 = 0x51_7c_c1_b7_27_22_0a_95;
+
+impl FastHasher {
+    #[inline]
+    fn add(&mut self, word: u64) {
+        self.0 = (self.0.rotate_left(5) ^ word).wrapping_mul(HASH_SEED);
+    }
+}
 
 impl Hasher for FastHasher {
     #[inline]
     fn write(&mut self, bytes: &[u8]) {
-        let mut h = if self.0 == 0 { 0xcbf2_9ce4_8422_2325 } else { self.0 };
-        for &b in bytes {
-            h ^= b as u64;
-            h = h.wrapping_mul(0x0000_0100_0000_01b3);
+        let mut chunks = bytes.chunks_exact(8);
+        for chunk in &mut chunks {
+            self.add(u64::from_le_bytes(chunk.try_into().unwrap()));
         }
-        self.0 = h;
+        let mut rest = chunks.remainder();
+        if rest.len() >= 4 {
+            self.add(u32::from_le_bytes(rest[..4].try_into().unwrap()) as u64);
+            rest = &rest[4..];
+        }
+        if !rest.is_empty() {
+            let mut buf = [0u8; 8];
+            buf[..rest.len()].copy_from_slice(rest);
+            self.add(u64::from_le_bytes(buf));
+        }
+    }
+
+    #[inline]
+    fn write_u8(&mut self, value: u8) {
+        self.add(value as u64);
     }
 
     #[inline]
     fn finish(&self) -> u64 {
-        self.0
+        let mut h = self.0;
+        h ^= h >> 33;
+        h = h.wrapping_mul(0xff51_afd7_ed55_8ccd);
+        h ^ (h >> 33)
     }
 }
 
@@ -109,8 +150,10 @@ impl BuildHasher for FastBuild {
     }
 }
 
-/// The filter database and its live counters.
-pub struct FilterEngine {
+/// The immutable rule database. Kept behind an `Arc` so the bundled set is
+/// parsed once and shared by every session and every settings toggle.
+#[derive(Clone, Default)]
+struct FilterData {
     rules: HashMap<String, Category, FastBuild>,
     /// Last two labels of every rule. A host whose two-label suffix is absent
     /// cannot match any rule, so most clean requests stop after one probe. A
@@ -118,7 +161,15 @@ pub struct FilterEngine {
     gate: HashMap<String, Gate, FastBuild>,
     exceptions: HashSet<String, FastBuild>,
     cosmetic: Vec<Box<str>>,
+    /// Domain-scoped cosmetic selectors, keyed by the site that declares them.
+    site_cosmetic: HashMap<String, Vec<Box<str>>, FastBuild>,
+    site_rules: usize,
     unsupported: usize,
+}
+
+/// The filter database and its live counters.
+pub struct FilterEngine {
+    data: Arc<FilterData>,
     blocked: Cell<u64>,
     allowed: Cell<u64>,
 }
@@ -129,34 +180,143 @@ impl Default for FilterEngine {
     }
 }
 
+fn new_engine(data: Arc<FilterData>) -> FilterEngine {
+    FilterEngine {
+        data,
+        blocked: Cell::new(0),
+        allowed: Cell::new(0),
+    }
+}
+
 impl FilterEngine {
     /// Empty engine, ready for rules.
     pub fn empty() -> Self {
-        FilterEngine {
-            rules: HashMap::with_hasher(FastBuild),
-            gate: HashMap::with_hasher(FastBuild),
-            exceptions: HashSet::with_hasher(FastBuild),
-            cosmetic: Vec::new(),
-            unsupported: 0,
-            blocked: Cell::new(0),
-            allowed: Cell::new(0),
-        }
+        new_engine(Arc::new(FilterData::default()))
     }
 
-    /// The filter set shipped inside the binary.
+    /// The filter set shipped inside the binary. The list is parsed once per
+    /// process; later calls share the same database.
     pub fn bundled() -> Self {
-        Self::from_text(include_str!("../assets/blocklist.txt"))
+        static BUNDLED: OnceLock<Arc<FilterData>> = OnceLock::new();
+        let data = BUNDLED.get_or_init(|| {
+            Arc::new(FilterData::parse(include_str!("../assets/blocklist.txt")))
+        });
+        new_engine(Arc::clone(data))
     }
 
     /// Parse an EasyList-style text block.
     pub fn from_text(text: &str) -> Self {
-        let mut engine = Self::empty();
-        engine.extend(text);
-        engine
+        new_engine(Arc::new(FilterData::parse(text)))
     }
 
-    /// Merge more rules into an existing engine (used by signed list updates).
+    /// Merge more rules into an existing engine (used by list updates).
     pub fn extend(&mut self, text: &str) {
+        Arc::make_mut(&mut self.data).extend(text);
+    }
+
+    /// Category for a host, or `None` when it is not listed.
+    #[inline]
+    pub fn category_of(&self, host: &str) -> Option<Category> {
+        self.data.category_of(host)
+    }
+
+    /// Decide a request. Counters are cheap single-threaded cells; the shell
+    /// owns one engine per window.
+    pub fn decide(&self, host: &str, resource: ResourceType) -> Verdict {
+        let Some(category) = self.category_of(host) else {
+            self.allowed.set(self.allowed.get() + 1);
+            return Verdict::Allow;
+        };
+
+        // A top-level navigation is an explicit act by the user. Telemetry is
+        // still refused: nothing legitimate lives there.
+        if resource == ResourceType::Document && category != Category::Telemetry {
+            self.allowed.set(self.allowed.get() + 1);
+            return Verdict::Allow;
+        }
+
+        self.blocked.set(self.blocked.get() + 1);
+        Verdict::Block(category.into())
+    }
+
+    /// Stylesheet that hides generic ad containers. Capped so a hostile list
+    /// cannot blow up memory or the style engine.
+    pub fn cosmetic_css(&self) -> String {
+        self.data.cosmetic_css_for("")
+    }
+
+    /// Stylesheet for a page on `host`: generic rules plus every site-scoped
+    /// rule declared for the host or one of its parent domains.
+    pub fn cosmetic_css_for(&self, host: &str) -> String {
+        self.data.cosmetic_css_for(host)
+    }
+
+    /// Current counters and contents.
+    pub fn stats(&self) -> FilterStats {
+        FilterStats {
+            rules: self.data.rules.len(),
+            exceptions: self.data.exceptions.len(),
+            cosmetic: self.data.cosmetic.len(),
+            site_cosmetic: self.data.site_rules,
+            unsupported: self.data.unsupported,
+            blocked: self.blocked.get(),
+            allowed: self.allowed.get(),
+        }
+    }
+}
+
+/// What lives under a two-label key.
+#[derive(Clone, Copy, Default)]
+struct Gate {
+    category: Option<Category>,
+    deeper: bool,
+}
+
+/// Generic selectors never exceed this many entries.
+const MAX_GENERIC_COSMETIC: usize = 4096;
+/// Site-scoped selectors stored across all hosts.
+const MAX_SITE_COSMETIC: usize = 24_000;
+/// Selectors used on a single page.
+const MAX_PAGE_COSMETIC: usize = 4096;
+/// Longest selector accepted from a generated list.
+const MAX_SELECTOR_LEN: usize = 240;
+/// Stylesheet budget injected into one page.
+const CSS_BUDGET: usize = 128 * 1024;
+
+/// uBO procedural operators. They need JavaScript and are not valid CSS, so
+/// they are skipped rather than injected as broken rules.
+const PROCEDURAL: &[&str] = &[
+    ":has-text(",
+    ":upward(",
+    ":xpath(",
+    ":style(",
+    ":remove(",
+    ":remove-attr(",
+    ":remove-class(",
+    ":matches-css(",
+    ":matches-css-before(",
+    ":matches-css-after(",
+    ":matches-attr(",
+    ":matches-path(",
+    ":matches-media(",
+    ":matches-prop(",
+    ":min-text-length(",
+    ":watch-attr(",
+    ":others(",
+    ":nth-ancestor(",
+    ":compiled(",
+    ":spath(",
+    ":shadow(",
+];
+
+impl FilterData {
+    fn parse(text: &str) -> Self {
+        let mut data = FilterData::default();
+        data.extend(text);
+        data
+    }
+
+    fn extend(&mut self, text: &str) {
         let mut category = Category::Ads;
         for raw in text.lines() {
             let line = raw.trim();
@@ -179,8 +339,10 @@ impl FilterEngine {
             }
             if let Some(selector) = line.strip_prefix("##") {
                 let selector = selector.trim();
-                if !selector.is_empty() && self.cosmetic.len() < 4096 {
+                if is_plain_css(selector) && self.cosmetic.len() < MAX_GENERIC_COSMETIC {
                     self.cosmetic.push(selector.into());
+                } else if !selector.is_empty() {
+                    self.unsupported += 1;
                 }
                 continue;
             }
@@ -191,6 +353,11 @@ impl FilterEngine {
                     }
                     None => self.unsupported += 1,
                 }
+                continue;
+            }
+            // Site-scoped cosmetic rule: `example.com,news.test##selector`.
+            if let Some((domains, selector)) = line.split_once("##") {
+                self.push_site_cosmetic(domains, selector);
                 continue;
             }
             let body = line.strip_prefix("||").unwrap_or(line);
@@ -218,9 +385,44 @@ impl FilterEngine {
         }
     }
 
-    /// Category for a host, or `None` when it is not listed.
+    fn push_site_cosmetic(&mut self, domains: &str, raw_selector: &str) {
+        let selector = raw_selector.trim();
+        if !is_plain_css(selector) {
+            self.unsupported += 1;
+            return;
+        }
+        let mut hosts: [&str; 8] = [""; 8];
+        let mut count = 0usize;
+        for part in domains.split(',') {
+            match plain_host(part) {
+                Some(host) if count < hosts.len() => {
+                    hosts[count] = host;
+                    count += 1;
+                }
+                _ => {
+                    self.unsupported += 1;
+                    return;
+                }
+            }
+        }
+        if count == 0 {
+            self.unsupported += 1;
+            return;
+        }
+        for host in &hosts[..count] {
+            if self.site_rules >= MAX_SITE_COSMETIC {
+                return;
+            }
+            let entry = self.site_cosmetic.entry((*host).to_string()).or_default();
+            if entry.len() < 512 {
+                entry.push(selector.into());
+                self.site_rules += 1;
+            }
+        }
+    }
+
     #[inline]
-    pub fn category_of(&self, host: &str) -> Option<Category> {
+    fn category_of(&self, host: &str) -> Option<Category> {
         if host.is_empty() {
             return None;
         }
@@ -249,60 +451,95 @@ impl FilterEngine {
         }
     }
 
-    /// Decide a request. Counters are cheap single-threaded cells; the shell
-    /// owns one engine per window.
-    pub fn decide(&self, host: &str, resource: ResourceType) -> Verdict {
-        let Some(category) = self.category_of(host) else {
-            self.allowed.set(self.allowed.get() + 1);
-            return Verdict::Allow;
-        };
+    fn cosmetic_css_for(&self, host: &str) -> String {
+        let mut css = String::with_capacity(512);
+        let mut budget = CSS_BUDGET;
+        let mut count = 0usize;
 
-        // A top-level navigation is an explicit act by the user. Telemetry is
-        // still refused: nothing legitimate lives there.
-        if resource == ResourceType::Document && category != Category::Telemetry {
-            self.allowed.set(self.allowed.get() + 1);
-            return Verdict::Allow;
-        }
-
-        self.blocked.set(self.blocked.get() + 1);
-        Verdict::Block(category.into())
-    }
-
-    /// Stylesheet that hides matching ad containers. Capped so a hostile list
-    /// cannot blow up memory or the style engine.
-    pub fn cosmetic_css(&self) -> String {
-        let mut css = String::with_capacity(self.cosmetic.len() * 32);
-        let mut budget = 64 * 1024;
         for selector in &self.cosmetic {
-            let cost = selector.len() + 22;
-            if cost > budget {
+            if !append_selector(&mut css, selector, &mut budget, &mut count) {
                 break;
             }
-            budget -= cost;
-            css.push_str(selector);
-            css.push_str("{display:none!important}\n");
         }
-        css
-    }
 
-    /// Current counters and contents.
-    pub fn stats(&self) -> FilterStats {
-        FilterStats {
-            rules: self.rules.len(),
-            exceptions: self.exceptions.len(),
-            cosmetic: self.cosmetic.len(),
-            unsupported: self.unsupported,
-            blocked: self.blocked.get(),
-            allowed: self.allowed.get(),
+        if host.is_empty() || self.site_cosmetic.is_empty() {
+            return css;
+        }
+        let mut candidate = host;
+        loop {
+            if let Some(selectors) = self.site_cosmetic.get(candidate) {
+                for selector in selectors {
+                    if !append_selector(&mut css, selector, &mut budget, &mut count) {
+                        return css;
+                    }
+                }
+            }
+            match candidate.find('.') {
+                Some(i) => candidate = &candidate[i + 1..],
+                None => return css,
+            }
         }
     }
 }
 
-/// What lives under a two-label key.
-#[derive(Clone, Copy, Default)]
-struct Gate {
-    category: Option<Category>,
-    deeper: bool,
+/// Add one selector to a page stylesheet while it fits the page caps.
+fn append_selector(
+    css: &mut String,
+    selector: &str,
+    budget: &mut usize,
+    count: &mut usize,
+) -> bool {
+    if *count >= MAX_PAGE_COSMETIC {
+        return false;
+    }
+    let cost = selector.len() + 23;
+    if cost > *budget {
+        return false;
+    }
+    *budget -= cost;
+    *count += 1;
+    css.push_str(selector);
+    css.push_str("{display:none!important}\n");
+    true
+}
+
+/// Plain CSS only: no scriptlets, no procedural pseudo-classes, no braces that
+/// could break out of the injected rule.
+fn is_plain_css(selector: &str) -> bool {
+    if selector.is_empty() || selector.len() > MAX_SELECTOR_LEN {
+        return false;
+    }
+    if selector.starts_with('+') || selector.starts_with('^') || selector.contains("-abp-") {
+        return false;
+    }
+    if selector
+        .bytes()
+        .any(|b| b == b'{' || b == b'}' || b == b'\n' || b == b'\r' || b == 0)
+    {
+        return false;
+    }
+    !PROCEDURAL.iter().any(|op| selector.contains(op))
+}
+
+/// A bare lowercase hostname usable as a cosmetic-rule scope.
+fn plain_host(raw: &str) -> Option<&str> {
+    let host = raw.trim();
+    if host.len() < 4
+        || host.len() > 253
+        || !host.contains('.')
+        || host.starts_with('.')
+        || host.ends_with('.')
+        || host.contains("..")
+    {
+        return None;
+    }
+    if !host
+        .bytes()
+        .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'.' || b == b'-' || b == b'_')
+    {
+        return None;
+    }
+    Some(host)
 }
 
 /// Last two labels of a host, which is the shortest suffix every rule key can
@@ -472,10 +709,75 @@ mod tests {
     }
 
     #[test]
+    fn bundled_database_is_parsed_once_and_shared() {
+        let a = FilterEngine::bundled();
+        let b = FilterEngine::bundled();
+        assert!(Arc::ptr_eq(&a.data, &b.data));
+        // Extending one engine must not leak into the shared database.
+        let mut c = FilterEngine::bundled();
+        c.extend("||only-in-c.test^\n");
+        assert_eq!(c.category_of("only-in-c.test"), Some(Category::Ads));
+        assert_eq!(FilterEngine::bundled().category_of("only-in-c.test"), None);
+    }
+
+    #[test]
     fn cosmetic_css_is_generated() {
         let e = FilterEngine::from_text("##.ad-slot\n##[id^=banner]\n");
         let css = e.cosmetic_css();
         assert!(css.contains(".ad-slot{display:none!important}"));
         assert!(css.contains("[id^=banner]{display:none!important}"));
+    }
+
+    #[test]
+    fn site_cosmetic_rules_match_the_domain_and_its_subdomains() {
+        let e = FilterEngine::from_text(
+            "example.com##.cookie-banner\nexample.com,news.test##.paywall\n##.ad-slot\n",
+        );
+        let s = e.stats();
+        assert_eq!(s.cosmetic, 1);
+        assert_eq!(s.site_cosmetic, 3);
+
+        let example = e.cosmetic_css_for("www.example.com");
+        assert!(example.contains(".ad-slot{display:none!important}"));
+        assert!(example.contains(".cookie-banner{display:none!important}"));
+        assert!(example.contains(".paywall{display:none!important}"));
+
+        let news = e.cosmetic_css_for("news.test");
+        assert!(news.contains(".paywall{display:none!important}"));
+        assert!(!news.contains(".cookie-banner"));
+
+        let other = e.cosmetic_css_for("unrelated.test");
+        assert!(other.contains(".ad-slot"));
+        assert!(!other.contains(".paywall"));
+        assert!(e.cosmetic_css_for("").contains(".ad-slot"));
+    }
+
+    #[test]
+    fn procedural_and_unsafe_cosmetic_rules_are_skipped() {
+        let e = FilterEngine::from_text(
+            "example.com##.banner:has-text(Subscribe)\nexample.com##+js(nowebrtc)\nexample.com##.x:style(color:red)\nexample.com##.ok\nexample.com##}body{display:none\nexample.com##.ok2\n",
+        );
+        let css = e.cosmetic_css_for("example.com");
+        assert!(css.contains(".ok{display:none!important}"));
+        let s = e.stats();
+        // `.ok2` sorts into the site map too; unsafe rules are counted and dropped.
+        assert!(css.contains(".ok2"));
+        assert_eq!(s.site_cosmetic, 2);
+        assert_eq!(s.unsupported, 4);
+    }
+
+    #[test]
+    fn hasher_spreads_short_hosts() {
+        fn hash(text: &str) -> u64 {
+            let mut h = FastHasher::default();
+            h.write(text.as_bytes());
+            h.write_u8(0xff);
+            h.finish()
+        }
+        assert_ne!(hash("example.com"), hash("example.org"));
+        assert_ne!(hash("a.example.com"), hash("b.example.com"));
+        assert_ne!(hash(""), hash("a"));
+        // Hash is deterministic across calls.
+        assert_eq!(hash("doubleclick.net"), hash("doubleclick.net"));
     }
 }

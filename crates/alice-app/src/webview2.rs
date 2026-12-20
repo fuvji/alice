@@ -9,10 +9,43 @@
 
 use std::ffi::c_void;
 
-use crate::win32::{HWND, RECT, S_OK};
+use alice_core::HeaderPlan;
+
+use crate::win32::{GUID, HWND, RECT, S_OK};
 
 pub type Hr = i32;
 pub type Token = i64;
+
+const E_POINTER: Hr = 0x8000_4003u32 as i32;
+const E_OUTOFMEMORY: Hr = 0x8007_000Eu32 as i32;
+
+/// Chromium switches passed through `ICoreWebView2EnvironmentOptions`. They
+/// turn off the embedded browser's background services: component updates,
+/// crash upload, pings, field trials, sync, domain reliability, client-side
+/// phishing lookups and Edge's shopping/identity/on-ramp features. Network
+/// traffic that remains is the page the user asked for.
+pub const ENGINE_ARGUMENTS: &str = "--disable-background-networking \
+--disable-component-update --disable-sync --disable-domain-reliability \
+--disable-client-side-phishing-detection --disable-default-apps \
+--disable-breakpad --disable-crash-reporter --no-pings --no-first-run \
+--no-default-browser-check --disable-field-trial-config \
+--disable-features=msEdgeOnRamp,msEdgeIdentityFeature,msEdgeFRE,msEdgeSync,msEdgeCollections,msEdgeShopping,msSmartScreenProtection,Translate,OptimizationHints,MediaRouter,InterestFeedContentSuggestions,AutofillServerCommunication,PrivacySandboxSettings4,TopicsAPI,AttributionReportingCrossAppWeb,SegmentationPlatform,NetworkTimeServiceQuerying";
+
+const fn guid(data1: u32, data2: u16, data3: u16, data4: [u8; 8]) -> GUID {
+    GUID {
+        data1,
+        data2,
+        data3,
+        data4,
+    }
+}
+
+const IID_UNKNOWN: GUID = guid(0, 0, 0, [0xc0, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x46]);
+const IID_ENV_OPTIONS: GUID = guid(0x2fde08a8, 0x1e9a, 0x4766, [0x8c, 0x05, 0x95, 0xa9, 0xce, 0xb9, 0xd1, 0xc5]);
+const IID_SETTINGS4: GUID = guid(0xcb56846c, 0x4168, 0x4d53, [0xb0, 0x4f, 0x03, 0xb6, 0xd6, 0x79, 0x6f, 0xf2]);
+const IID_SETTINGS8: GUID = guid(0x9e6b0e8f, 0x86ad, 0x4e81, [0x81, 0x47, 0xa9, 0xb5, 0xed, 0xb6, 0x86, 0x50]);
+const IID_CORE_19: GUID = guid(0x6921f954, 0x79b0, 0x437f, [0xa9, 0x97, 0xc8, 0x58, 0x11, 0x89, 0x7c, 0x68]);
+const IID_CORE_3: GUID = guid(0xa0d6df20, 0x3b92, 0x416d, [0xaa, 0x0c, 0x43, 0x7a, 0x9c, 0x72, 0x78, 0x57]);
 
 pub type CreateEnvironment = unsafe extern "system" fn(
     browser_folder: *const u16,
@@ -31,6 +64,8 @@ pub type EventCallback = unsafe extern "system" fn(
     sender: *mut c_void,
     args: *mut c_void,
 );
+pub type SuspendCallback =
+    unsafe extern "system" fn(app: *mut c_void, tag: usize, suspended: bool);
 
 pub const EVENT_NAVIGATION_STARTING: u32 = 1;
 pub const EVENT_SOURCE_CHANGED: u32 = 2;
@@ -167,27 +202,22 @@ pub struct SettingsVtbl {
         unsafe extern "system" fn(*mut c_void, *const c_void, *mut *mut c_void) -> Hr,
     pub add_ref: unsafe extern "system" fn(*mut c_void) -> u32,
     pub release: unsafe extern "system" fn(*mut c_void) -> u32,
-    pub _unused_1: *const c_void,
-    pub _unused_2: *const c_void,
-    pub _unused_3: *const c_void,
-    pub _unused_4: *const c_void,
-    pub _unused_5: *const c_void,
-    pub _unused_6: *const c_void,
-    pub _unused_7: *const c_void,
+    pub _get_script: *const c_void,
+    pub _put_script: *const c_void,
+    pub _get_web_message: *const c_void,
+    pub put_web_message: unsafe extern "system" fn(*mut c_void, i32) -> Hr,
+    pub _get_script_dialogs: *const c_void,
+    pub put_script_dialogs: unsafe extern "system" fn(*mut c_void, i32) -> Hr,
+    pub _get_status_bar: *const c_void,
     pub put_status_bar: unsafe extern "system" fn(*mut c_void, i32) -> Hr,
-    pub _unused_7b: *const c_void,
+    pub _get_devtools: *const c_void,
     pub put_devtools: unsafe extern "system" fn(*mut c_void, i32) -> Hr,
-    pub _unused_8: *const c_void,
+    pub _get_context_menus: *const c_void,
     pub put_context_menus: unsafe extern "system" fn(*mut c_void, i32) -> Hr,
-    pub _unused_9: *const c_void,
-    pub _unused_10: *const c_void,
-    pub _unused_11: *const c_void,
-    pub _unused_12: *const c_void,
-    pub _unused_13: *const c_void,
-    pub _unused_14: *const c_void,
-    pub _unused_15: *const c_void,
-    pub _unused_16: *const c_void,
-    pub _unused_17: *const c_void,
+    pub _get_host_objects: *const c_void,
+    pub put_host_objects: unsafe extern "system" fn(*mut c_void, i32) -> Hr,
+    pub _get_zoom: *const c_void,
+    pub _put_zoom: *const c_void,
 }
 
 #[repr(C)]
@@ -305,9 +335,70 @@ pub struct WebResourceRequestVtbl {
     pub add_ref: *const c_void,
     pub release: *const c_void,
     pub get_uri: unsafe extern "system" fn(*mut c_void, *mut *mut u16) -> Hr,
-    pub _get_method: *const c_void,
-    pub _get_headers: *const c_void,
-    pub _get_content: *const c_void,
+    pub put_uri: *const c_void,
+    pub get_method: *const c_void,
+    pub put_method: *const c_void,
+    pub get_content: *const c_void,
+    pub put_content: *const c_void,
+    pub get_headers: unsafe extern "system" fn(*mut c_void, *mut *mut c_void) -> Hr,
+}
+
+#[repr(C)]
+pub struct HttpHeadersVtbl {
+    pub query_interface: *const c_void,
+    pub add_ref: *const c_void,
+    pub release: *const c_void,
+    pub get_header: *const c_void,
+    pub get_headers: *const c_void,
+    pub contains: *const c_void,
+    pub set_header: unsafe extern "system" fn(*mut c_void, *const u16, *const u16) -> Hr,
+    pub remove_header: unsafe extern "system" fn(*mut c_void, *const u16) -> Hr,
+    pub get_iterator: *const c_void,
+}
+
+// ICoreWebView2EnvironmentOptions, the one COM object the shell implements
+// itself: it carries the hardened Chromium arguments and refuses OS single
+// sign-on.
+#[repr(C)]
+pub struct EnvOptionsVtbl {
+    pub query_interface:
+        unsafe extern "system" fn(*mut EnvOptions, *const c_void, *mut *mut c_void) -> Hr,
+    pub add_ref: unsafe extern "system" fn(*mut EnvOptions) -> u32,
+    pub release: unsafe extern "system" fn(*mut EnvOptions) -> u32,
+    pub get_arguments: unsafe extern "system" fn(*mut EnvOptions, *mut *mut u16) -> Hr,
+    pub put_arguments: unsafe extern "system" fn(*mut EnvOptions, *const u16) -> Hr,
+    pub get_language: unsafe extern "system" fn(*mut EnvOptions, *mut *mut u16) -> Hr,
+    pub put_language: unsafe extern "system" fn(*mut EnvOptions, *const u16) -> Hr,
+    pub get_version: unsafe extern "system" fn(*mut EnvOptions, *mut *mut u16) -> Hr,
+    pub put_version: unsafe extern "system" fn(*mut EnvOptions, *const u16) -> Hr,
+    pub get_sso: unsafe extern "system" fn(*mut EnvOptions, *mut i32) -> Hr,
+    pub put_sso: unsafe extern "system" fn(*mut EnvOptions, i32) -> Hr,
+}
+
+#[repr(C)]
+pub struct EnvOptions {
+    pub vtbl: *const EnvOptionsVtbl,
+    pub refs: u32,
+    pub arguments: Vec<u16>,
+    pub version: Vec<u16>,
+}
+
+#[repr(C)]
+pub struct SuspendHandlerVtbl {
+    pub query_interface:
+        unsafe extern "system" fn(*mut SuspendHandler, *const c_void, *mut *mut c_void) -> Hr,
+    pub add_ref: unsafe extern "system" fn(*mut SuspendHandler) -> u32,
+    pub release: unsafe extern "system" fn(*mut SuspendHandler) -> u32,
+    pub invoke: unsafe extern "system" fn(*mut SuspendHandler, Hr, i32) -> Hr,
+}
+
+#[repr(C)]
+pub struct SuspendHandler {
+    pub vtbl: *const SuspendHandlerVtbl,
+    pub refs: u32,
+    pub app: *mut c_void,
+    pub tag: usize,
+    pub callback: SuspendCallback,
 }
 
 #[repr(C)]
@@ -343,6 +434,184 @@ static EVENT_VTBL: EventVtbl = EventVtbl {
     release: event_release,
     invoke: event_invoke,
 };
+
+static ENV_OPTIONS_VTBL: EnvOptionsVtbl = EnvOptionsVtbl {
+    query_interface: env_options_qi,
+    add_ref: env_options_add_ref,
+    release: env_options_release,
+    get_arguments: env_options_get_arguments,
+    put_arguments: env_options_put_arguments,
+    get_language: env_options_get_empty,
+    put_language: env_options_put_ignore,
+    get_version: env_options_get_version,
+    put_version: env_options_put_ignore,
+    get_sso: env_options_get_sso,
+    put_sso: env_options_put_sso,
+};
+
+static SUSPEND_VTBL: SuspendHandlerVtbl = SuspendHandlerVtbl {
+    query_interface: suspend_qi,
+    add_ref: suspend_add_ref,
+    release: suspend_release,
+    invoke: suspend_invoke,
+};
+
+unsafe extern "system" fn env_options_qi(
+    this: *mut EnvOptions,
+    iid: *const c_void,
+    out: *mut *mut c_void,
+) -> Hr {
+    const E_NOINTERFACE: Hr = 0x8000_4002u32 as i32;
+    if out.is_null() {
+        return E_POINTER;
+    }
+    unsafe {
+        *out = std::ptr::null_mut();
+    }
+    if iid.is_null() {
+        return E_NOINTERFACE;
+    }
+    // Only the two identities this object actually implements. The loader
+    // probes for newer options interfaces (slots past this vtable); answering
+    // yes for those would make it call memory that is not a method.
+    let mut known = false;
+    for candidate in [&IID_UNKNOWN, &IID_ENV_OPTIONS] {
+        let a = unsafe { std::slice::from_raw_parts(iid as *const u8, 16) };
+        let b = unsafe {
+            std::slice::from_raw_parts(candidate as *const GUID as *const u8, 16)
+        };
+        if a == b {
+            known = true;
+            break;
+        }
+    }
+    if !known {
+        return E_NOINTERFACE;
+    }
+    unsafe {
+        *out = this as *mut c_void;
+        env_options_add_ref(this);
+    }
+    S_OK
+}
+
+unsafe extern "system" fn env_options_add_ref(this: *mut EnvOptions) -> u32 {
+    unsafe {
+        (*this).refs += 1;
+        (*this).refs
+    }
+}
+
+unsafe extern "system" fn env_options_release(this: *mut EnvOptions) -> u32 {
+    unsafe {
+        (*this).refs = (*this).refs.saturating_sub(1);
+        (*this).refs
+    }
+}
+
+/// The loader frees this with `CoTaskMemFree`, so the copy must come from the
+/// COM allocator rather than the object's own buffer.
+unsafe extern "system" fn env_options_get_arguments(this: *mut EnvOptions, out: *mut *mut u16) -> Hr {
+    let value = unsafe { &(*this).arguments };
+    unsafe { task_wide_copy(value, out) }
+}
+
+unsafe extern "system" fn env_options_put_arguments(_this: *mut EnvOptions, _value: *const u16) -> Hr {
+    S_OK
+}
+
+/// Copy a NUL-terminated wide string into COM task memory.
+unsafe fn task_wide_copy(value: &[u16], out: *mut *mut u16) -> Hr {
+    if out.is_null() {
+        return E_POINTER;
+    }
+    if value.is_empty() {
+        unsafe { *out = std::ptr::null_mut() };
+        return S_OK;
+    }
+    let memory = unsafe { crate::win32::CoTaskMemAlloc(value.len() * 2) } as *mut u16;
+    if memory.is_null() {
+        return E_OUTOFMEMORY;
+    }
+    unsafe {
+        std::ptr::copy_nonoverlapping(value.as_ptr(), memory, value.len());
+        *out = memory;
+    }
+    S_OK
+}
+
+/// The loader rejects a missing target version (E_INVALIDARG). Microsoft's own
+/// options class defaults it to the runtime it was built against; Alice passes
+/// the version of the runtime it found on disk.
+unsafe extern "system" fn env_options_get_version(this: *mut EnvOptions, out: *mut *mut u16) -> Hr {
+    let value = unsafe { &(*this).version };
+    unsafe { task_wide_copy(value, out) }
+}
+
+unsafe extern "system" fn env_options_get_empty(_this: *mut EnvOptions, out: *mut *mut u16) -> Hr {
+    if !out.is_null() {
+        unsafe { *out = std::ptr::null_mut() };
+    }
+    S_OK
+}
+
+unsafe extern "system" fn env_options_put_ignore(_this: *mut EnvOptions, _value: *const u16) -> Hr {
+    S_OK
+}
+
+/// Never sign in with the Windows account. WebView2 would otherwise offer
+/// silent SSO into Microsoft services.
+unsafe extern "system" fn env_options_get_sso(_this: *mut EnvOptions, out: *mut i32) -> Hr {
+    if !out.is_null() {
+        unsafe { *out = 0 };
+    }
+    S_OK
+}
+
+unsafe extern "system" fn env_options_put_sso(_this: *mut EnvOptions, _value: i32) -> Hr {
+    S_OK
+}
+
+unsafe extern "system" fn suspend_qi(
+    this: *mut SuspendHandler,
+    _iid: *const c_void,
+    out: *mut *mut c_void,
+) -> Hr {
+    if out.is_null() {
+        return E_POINTER;
+    }
+    unsafe {
+        *out = this as *mut c_void;
+        suspend_add_ref(this);
+    }
+    S_OK
+}
+
+unsafe extern "system" fn suspend_add_ref(this: *mut SuspendHandler) -> u32 {
+    unsafe {
+        (*this).refs += 1;
+        (*this).refs
+    }
+}
+
+unsafe extern "system" fn suspend_release(this: *mut SuspendHandler) -> u32 {
+    unsafe {
+        (*this).refs = (*this).refs.saturating_sub(1);
+        let refs = (*this).refs;
+        if refs == 0 {
+            drop(Box::from_raw(this));
+        }
+        refs
+    }
+}
+
+unsafe extern "system" fn suspend_invoke(this: *mut SuspendHandler, hr: Hr, ok: i32) -> Hr {
+    unsafe {
+        let callback = (*this).callback;
+        callback((*this).app, (*this).tag, hr >= 0 && ok != 0);
+    }
+    S_OK
+}
 
 unsafe extern "system" fn env_qi(
     this: *mut EnvHandler,
@@ -500,6 +769,57 @@ unsafe fn vtbl<T>(object: *mut c_void) -> &'static T {
     unsafe { &**(object as *mut *const T) }
 }
 
+/// Ask any COM object for one of its interfaces. Every WebView2 object starts
+/// with the same `QueryInterface`/`AddRef`/`Release` slots.
+unsafe fn query_interface(object: *mut c_void, iid: &GUID) -> *mut c_void {
+    if object.is_null() {
+        return std::ptr::null_mut();
+    }
+    let mut out: *mut c_void = std::ptr::null_mut();
+    let qi = unsafe { vtbl::<ControllerVtbl>(object).query_interface };
+    let hr = unsafe { qi(object, iid as *const GUID as *const c_void, &mut out) };
+    if hr < 0 {
+        std::ptr::null_mut()
+    } else {
+        out
+    }
+}
+
+/// Call a one-argument setter on an interface whose full vtable is not
+/// declared (versioned WebView2 interfaces only append methods).
+unsafe fn put_bool_slot(object: *mut c_void, slot: usize, value: bool) -> Hr {
+    let table = unsafe { *(object as *mut *const *const c_void) };
+    let entry = unsafe { *table.add(slot) };
+    let setter: unsafe extern "system" fn(*mut c_void, i32) -> Hr =
+        unsafe { std::mem::transmute(entry) };
+    unsafe { setter(object, value as i32) }
+}
+
+/// Query an interface and read one vtable slot. The caller must release the
+/// returned object.
+unsafe fn interface_entry(
+    object: *mut c_void,
+    iid: &GUID,
+    slot: usize,
+) -> (*mut c_void, *const c_void) {
+    let interface = unsafe { query_interface(object, iid) };
+    if interface.is_null() {
+        return (interface, std::ptr::null());
+    }
+    let table = unsafe { *(interface as *mut *const *const c_void) };
+    (interface, unsafe { *table.add(slot) })
+}
+
+/// Create the environment options object with Alice's hardened switches.
+pub unsafe fn env_options(arguments: &str, target_version: &str) -> *mut EnvOptions {
+    Box::into_raw(Box::new(EnvOptions {
+        vtbl: &ENV_OPTIONS_VTBL,
+        refs: 1,
+        arguments: crate::win32::wide(arguments),
+        version: crate::win32::wide(target_version),
+    }))
+}
+
 pub unsafe fn com_add_ref(object: *mut c_void) {
     if !object.is_null() {
         unsafe {
@@ -582,9 +902,31 @@ pub unsafe fn core_get_settings(core: *mut c_void) -> *mut c_void {
 pub unsafe fn settings_harden(settings: *mut c_void) {
     let vt = unsafe { vtbl::<SettingsVtbl>(settings) };
     unsafe {
+        // No host bridge, no alert/confirm popups, no status bar, no devtools,
+        // no host objects. Context menus stay on for copy/paste and links.
+        (vt.put_web_message)(settings, 0);
+        (vt.put_script_dialogs)(settings, 0);
         (vt.put_status_bar)(settings, 0);
         (vt.put_devtools)(settings, 0);
         (vt.put_context_menus)(settings, 1);
+        (vt.put_host_objects)(settings, 0);
+    }
+    // ICoreWebView2Settings4: no form autofill and no password autosave.
+    let s4 = unsafe { query_interface(settings, &IID_SETTINGS4) };
+    if !s4.is_null() {
+        unsafe {
+            put_bool_slot(s4, 26, false);
+            put_bool_slot(s4, 28, false);
+            com_release(s4);
+        }
+    }
+    // ICoreWebView2Settings8: SmartScreen sends URLs to Microsoft. Off.
+    let s8 = unsafe { query_interface(settings, &IID_SETTINGS8) };
+    if !s8.is_null() {
+        unsafe {
+            put_bool_slot(s8, 36, false);
+            com_release(s8);
+        }
     }
 }
 
@@ -704,8 +1046,69 @@ pub unsafe fn web_resource_uri(args: *mut c_void) -> String {
         }
         let mut uri = std::ptr::null_mut();
         (vtbl::<WebResourceRequestVtbl>(request).get_uri)(request, &mut uri);
-        crate::win32::take_com_string(uri)
+        let text = crate::win32::take_com_string(uri);
+        com_release(request);
+        text
     }
+}
+
+/// Apply the engine's header plan to a request before the network sees it:
+/// assert DNT and Sec-GPC, strip client hints and (cross-site) the referrer.
+/// Returns true when the request carried a mutable header collection.
+pub unsafe fn web_resource_shape(args: *mut c_void, plan: &HeaderPlan) -> bool {
+    let mut request = std::ptr::null_mut();
+    unsafe {
+        (vtbl::<WebResourceArgsVtbl>(args).get_request)(args, &mut request);
+        if request.is_null() {
+            return false;
+        }
+        let mut headers = std::ptr::null_mut();
+        (vtbl::<WebResourceRequestVtbl>(request).get_headers)(request, &mut headers);
+        if headers.is_null() {
+            com_release(request);
+            return false;
+        }
+        let vt = vtbl::<HttpHeadersVtbl>(headers);
+        for &(name, value) in plan.set {
+            let name = crate::win32::wide(name);
+            let value = crate::win32::wide(value);
+            (vt.set_header)(headers, name.as_ptr(), value.as_ptr());
+        }
+        for name in plan.remove {
+            let canonical = canonical_header(name);
+            let name = crate::win32::wide(&canonical);
+            if canonical == "Referer" {
+                // The network stack recomputes Referer after this event, so
+                // RemoveHeader is a no-op for it. Setting it to an empty value
+                // wins and Chromium then omits the header on the wire
+                // (scripts/test-headers.ps1 proves this against a live socket).
+                let empty = crate::win32::wide("");
+                (vt.set_header)(headers, name.as_ptr(), empty.as_ptr());
+            } else {
+                (vt.remove_header)(headers, name.as_ptr());
+            }
+        }
+        com_release(headers);
+        com_release(request);
+        true
+    }
+}
+
+fn canonical_header(name: &str) -> String {
+    let mut out = String::with_capacity(name.len());
+    let mut upper = true;
+    for ch in name.chars() {
+        if ch == '-' {
+            upper = true;
+            out.push('-');
+        } else if upper {
+            out.extend(ch.to_uppercase());
+            upper = false;
+        } else {
+            out.push(ch);
+        }
+    }
+    out
 }
 
 pub unsafe fn web_resource_block(args: *mut c_void, env: *mut c_void) -> Hr {
@@ -778,4 +1181,59 @@ pub unsafe fn accelerator_handled(args: *mut c_void, handled: bool) {
     unsafe {
         (vtbl::<AccelArgsVtbl>(args).put_handled)(args, handled as i32);
     }
+}
+
+/// ICoreWebView2_19::put_MemoryUsageTargetLevel. `low` asks the renderer to
+/// trim its working set; it is a hint, not a suspend.
+pub unsafe fn core_set_memory_low(core: *mut c_void, low: bool) -> bool {
+    let object = unsafe { query_interface(core, &IID_CORE_19) };
+    if object.is_null() {
+        return false;
+    }
+    let ok = unsafe { put_bool_slot(object, 120, low) } >= 0;
+    unsafe { com_release(object) };
+    ok
+}
+
+/// ICoreWebView2_3::TrySuspend. The request is asynchronous: `callback` gets
+/// the real outcome. When it succeeds the WebView stops running scripts and
+/// releases its renderer resources until it is resumed.
+pub unsafe fn core_try_suspend(
+    core: *mut c_void,
+    app: *mut c_void,
+    tag: usize,
+    callback: SuspendCallback,
+) -> bool {
+    let (object, entry) = unsafe { interface_entry(core, &IID_CORE_3, 68) };
+    if object.is_null() {
+        return false;
+    }
+    let handler = Box::into_raw(Box::new(SuspendHandler {
+        vtbl: &SUSPEND_VTBL,
+        refs: 1,
+        app,
+        tag,
+        callback,
+    }));
+    let try_suspend: unsafe extern "system" fn(*mut c_void, *mut SuspendHandler) -> Hr =
+        unsafe { std::mem::transmute(entry) };
+    let hr = unsafe { try_suspend(object, handler) };
+    unsafe {
+        suspend_release(handler);
+        com_release(object);
+    }
+    hr >= 0
+}
+
+/// ICoreWebView2_3::Resume. Safe to call on a view that is not suspended.
+pub unsafe fn core_resume(core: *mut c_void) -> bool {
+    let (object, entry) = unsafe { interface_entry(core, &IID_CORE_3, 69) };
+    if object.is_null() {
+        return false;
+    }
+    let resume: unsafe extern "system" fn(*mut c_void) -> Hr =
+        unsafe { std::mem::transmute(entry) };
+    let ok = unsafe { resume(object) } >= 0;
+    unsafe { com_release(object) };
+    ok
 }

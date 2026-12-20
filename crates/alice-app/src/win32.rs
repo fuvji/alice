@@ -59,7 +59,16 @@ pub struct TRACKMOUSEEVENT {
     pub hover_time: u32,
 }
 
+#[repr(C)]
+pub struct LASTINPUTINFO {
+    pub cb_size: u32,
+    pub tick_count: u32,
+}
+
 pub const TME_LEAVE: u32 = 0x0000_0002;
+pub const WM_TIMER: u32 = 0x0113;
+pub const WM_ACTIVATE: u32 = 0x0006;
+pub const WA_INACTIVE: usize = 0;
 
 #[repr(C)]
 pub struct WNDCLASSW {
@@ -173,6 +182,7 @@ pub const DEFAULT_CHARSET: u32 = 1;
 pub const CLEARTYPE_QUALITY: u32 = 5;
 pub const FF_DONTCARE: u32 = 0;
 pub const DEFAULT_PITCH: u32 = 0;
+pub const FW_LIGHT: i32 = 300;
 pub const FW_NORMAL: i32 = 400;
 pub const FW_SEMIBOLD: i32 = 600;
 
@@ -272,6 +282,11 @@ unsafe extern "system" {
         hwnd: HWND,
         rect: *const RECT,
     ) -> i32;
+    pub fn SetTimer(hwnd: HWND, id: usize, elapse: u32, func: *mut c_void) -> usize;
+    pub fn KillTimer(hwnd: HWND, id: usize) -> i32;
+    pub fn GetLastInputInfo(info: *mut LASTINPUTINFO) -> i32;
+    pub fn GetForegroundWindow() -> HWND;
+    pub fn IsIconic(hwnd: HWND) -> i32;
 }
 
 #[link(name = "gdi32")]
@@ -337,6 +352,8 @@ unsafe extern "system" {
     pub fn CreateMutexW(attributes: *mut c_void, owner: i32, name: *const u16) -> HANDLE;
     pub fn GetLastError() -> u32;
     pub fn CloseHandle(handle: HANDLE) -> i32;
+    pub fn GetTickCount() -> u32;
+    pub fn GetTickCount64() -> u64;
 }
 
 #[link(name = "shell32")]
@@ -348,6 +365,7 @@ unsafe extern "system" {
 unsafe extern "system" {
     pub fn CoInitializeEx(reserved: *mut c_void, flags: u32) -> HRESULT;
     pub fn CoUninitialize();
+    pub fn CoTaskMemAlloc(bytes: usize) -> *mut c_void;
     pub fn CoTaskMemFree(ptr: *mut c_void);
 }
 

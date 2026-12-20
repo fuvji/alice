@@ -360,7 +360,7 @@
           <a class="btn btn-quiet" href="#numbers">Read the numbers</a>
         </div>
         <dl class="facts">
-          <div><dt>Hosts refused</dt><dd>4,767<span>rules</span></dd></div>
+          <div><dt>Hosts refused</dt><dd>3,657<span>rules</span></dd></div>
           <div><dt>Core dependencies</dt><dd>0<span>crates</span></dd></div>
           <div><dt>Telemetry endpoints</dt><dd>0<span>ever</span></dd></div>
         </dl>
@@ -405,9 +405,9 @@
                 <div class="session">ephemeral session</div>
               </div>
               <div class="tiles">
-                <div class="tile"><div class="k">Blocked</div><div class="v">4,767<small>rules</small></div></div>
+                <div class="tile"><div class="k">Blocked</div><div class="v">3,657<small>rules</small></div></div>
                 <div class="tile"><div class="k">Trackers sent</div><div class="v">0<small>bytes</small></div></div>
-                <div class="tile"><div class="k">Decision</div><div class="v">17<small>ns</small></div></div>
+                <div class="tile"><div class="k">Decision</div><div class="v">20<small>ns</small></div></div>
               </div>
               <div class="refused">
                 <div class="k">Refused before the socket</div>
@@ -431,7 +431,7 @@
       <div class="metrics glass reveal">
         <div class="metric"><div class="n">0</div><div class="l">Accounts</div><div class="s">nothing to sign into</div></div>
         <div class="metric"><div class="n">0</div><div class="l">Dependencies</div><div class="s">in the policy engine</div></div>
-        <div class="metric"><div class="n">17<span style="font-size:13px"> ns</span></div><div class="l">Blocked-host decision</div><div class="s">measured on this machine</div></div>
+        <div class="metric"><div class="n">26<span style="font-size:13px"> ns</span></div><div class="l">Blocked-host decision</div><div class="s">measured on this machine</div></div>
         <div class="metric"><div class="n">100%</div><div class="l">Local filtering</div><div class="s">no remote rule service</div></div>
       </div>
     </div>
@@ -444,7 +444,7 @@
           <div class="kicker">Engine</div>
           <h2>Speed you can<br>measure.</h2>
         </div>
-        <p>The engine has no runtime, no IPC hop and no dependency tree. A clean host is decided in 17 ns and a blocked one answered in 34 ns, on the machine that built this page.</p>
+        <p>The engine has no runtime, no IPC hop and no dependency tree. A clean host is decided in 20 ns and a blocked one answered in 26 ns, on the machine that built this page.</p>
       </div>
 
       <div class="cards">
@@ -458,8 +458,8 @@
         <article class="card glass reveal">
           <div class="icon"><svg viewBox="0 0 20 20" fill="none" stroke="currentColor" stroke-width="1.3" aria-hidden="true"><path d="M3 10h4l2-5 2 10 2-5h4" stroke-linecap="round" stroke-linejoin="round"/></svg></div>
           <h3>One pass per request</h3>
-          <p>Upgrade, strip, decide and shape headers in one pass. A clean subresource is decided in 60 ns, and it borrows its URL instead of copying one.</p>
-          <div class="foot">clean intercept · 60 ns</div>
+          <p>Upgrade, strip, decide and shape headers in one pass. A clean subresource is decided in 52 ns, and it borrows its URL instead of copying one.</p>
+          <div class="foot">clean intercept · 52 ns</div>
         </article>
 
         <article class="card glass reveal">
@@ -487,7 +487,7 @@
         <div class="stack">
           <div class="item glass-soft reveal">
             <div class="icon"><svg viewBox="0 0 20 20" fill="none" stroke="currentColor" stroke-width="1.3" aria-hidden="true"><circle cx="10" cy="10" r="7"/><path d="M6 6l8 8" stroke-linecap="round"/></svg></div>
-            <div><h4>Ads, trackers and pixels</h4><p>4,767 uBlock-compatible host rules cover every subdomain. The decision happens in the engine, before a connection is ever opened.</p></div>
+            <div><h4>Ads, trackers and pixels</h4><p>3,657 uBlock-compatible host rules cover every subdomain, and 1,860 site-scoped cosmetic rules hide cookie notices and overlays. The decision happens in the engine, before a connection is ever opened.</p></div>
             <span class="tag">refused</span>
           </div>
 
@@ -529,16 +529,19 @@
             <tr><th>Operation</th><th>Engine path</th><th>Time</th><th>Throughput</th></tr>
           </thead>
           <tbody>
-            <tr><td>Filter decision — blocked host</td><td>one gate probe answers shallow rules</td><td class="num">34.4 ns</td><td class="num">29.1 M/s</td></tr>
-            <tr><td>Filter decision — clean host</td><td>one gate probe, no allocation</td><td class="num">17.1 ns</td><td class="num">58.5 M/s</td></tr>
-            <tr><td>URL parse</td><td>path and query in one owned target buffer</td><td class="num">233 ns</td><td class="num">4.3 M/s</td></tr>
-            <tr><td>Intercept — rewritten navigation</td><td>owned target copy, strip in place, upgrade, decide</td><td class="num">174 ns</td><td class="num">5.8 M/s</td></tr>
-            <tr><td>Intercept — clean subresource</td><td>borrowed URL, decide, headers, partition</td><td class="num">60.1 ns</td><td class="num">16.6 M/s</td></tr>
-            <tr><td>Cache hit — internal page</td><td>hash probe, recycled arena key, no allocation</td><td class="num">43.0 ns</td><td class="num">23.3 M/s</td></tr>
+            <tr><td>Filter decision — blocked host</td><td>one gate probe answers shallow rules</td><td class="num">26.5 ns</td><td class="num">37.8 M/s</td></tr>
+            <tr><td>Filter decision — clean host</td><td>one gate probe, no allocation</td><td class="num">19.8 ns</td><td class="num">50.5 M/s</td></tr>
+            <tr><td>Filter decision — deep listed host</td><td>suffix walk under a populated subtree</td><td class="num">27.1 ns</td><td class="num">36.9 M/s</td></tr>
+            <tr><td>URL parse</td><td>path and query in one owned target buffer</td><td class="num">194 ns</td><td class="num">5.2 M/s</td></tr>
+            <tr><td>Intercept — rewritten navigation</td><td>owned target copy, strip in place, upgrade, decide</td><td class="num">193 ns</td><td class="num">5.2 M/s</td></tr>
+            <tr><td>Intercept — clean subresource</td><td>borrowed URL, decide, headers, partition</td><td class="num">51.6 ns</td><td class="num">19.4 M/s</td></tr>
+            <tr><td>Omnibox resolve — search query</td><td>engine selection and query encode, no regex</td><td class="num">171 ns</td><td class="num">5.8 M/s</td></tr>
+            <tr><td>Cosmetic stylesheet — site page</td><td>generic plus site-scoped rules, one pass</td><td class="num">173 ns</td><td class="num">5.77 M/s</td></tr>
+            <tr><td>Cache hit — internal page</td><td>hash probe, recycled arena key, no allocation</td><td class="num">40.7 ns</td><td class="num">24.6 M/s</td></tr>
           </tbody>
         </table>
       </div>
-      <p class="method reveal">Host <span class="dotg"><i></i>Windows · x86_64</span>, Rust 1.99.1, release profile. Each row runs 200,000–2,000,000 iterations after a 10% warm-up; three runs at high process priority, median published. Reproduce with <code>cargo run --release -p alice-core --bin alice-bench</code>. Your machine will differ; the method will not.</p>
+      <p class="method reveal">Host <span class="dotg"><i></i>Windows · x86_64</span>, Rust 1.100.1, release profile. Each row runs 200,000–2,000,000 iterations after a 10% warm-up; three runs at high process priority, median published. Reproduce with <code>cargo run --release -p alice-core --bin alice-bench</code>. Your machine will differ; the method will not.</p>
     </div>
   </section>
 

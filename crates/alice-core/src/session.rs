@@ -152,6 +152,9 @@ impl Decision<'_> {
 pub struct SessionStats {
     pub requests: u64,
     pub blocked: u64,
+    pub blocked_ads: u64,
+    pub blocked_trackers: u64,
+    pub blocked_telemetry: u64,
     pub trackers_removed: u64,
     pub upgraded: u64,
 }
@@ -210,6 +213,13 @@ impl Session {
         self.run(Cow::Borrowed(url), resource, initiator)
     }
 
+    /// Header plan for a top-level document request on `host` served under
+    /// `top`. Shares the referrer switch with the subresource path so both
+    /// agree on what a cross-site request may carry.
+    pub fn document_headers(&self, host: &str, top: &str) -> HeaderPlan {
+        privacy::header_plan(self.settings.strict_referrer && privacy::is_third_party(host, top))
+    }
+
     /// Intercept a request the caller already owns — the navigation path.
     /// Rewriting happens in place, with no copy of the original URL.
     pub fn intercept_owned(
@@ -258,18 +268,20 @@ impl Session {
         let cross_site = initiator
             .map(|from| privacy::is_third_party(&target.host, from))
             .unwrap_or(false);
-        let headers = privacy::header_plan(cross_site);
+        let headers = privacy::header_plan(cross_site && self.settings.strict_referrer);
 
         if self.settings.strict_referrer && cross_site {
             notes.push(Note::ReferrerWithheld);
         }
 
-        if verdict.is_blocked() {
+        if let Verdict::Block(reason) = verdict {
             self.stats.blocked += 1;
-            notes.push(Note::Blocked(match verdict {
-                Verdict::Block(reason) => reason,
-                Verdict::Allow => unreachable!(),
-            }));
+            match reason {
+                BlockReason::Ad => self.stats.blocked_ads += 1,
+                BlockReason::Tracker => self.stats.blocked_trackers += 1,
+                BlockReason::Telemetry => self.stats.blocked_telemetry += 1,
+            }
+            notes.push(Note::Blocked(reason));
         } else if !self.top_level.is_empty() {
             notes.push(Note::StoragePartitioned);
         }
@@ -295,10 +307,20 @@ impl Session {
         Some(self.intercept_owned(url, resource, None))
     }
 
-    /// Cosmetic stylesheet for injection after a document commits.
+    /// Generic cosmetic stylesheet for injection after a document commits.
     pub fn cosmetic_css(&self) -> String {
         if self.settings.cosmetic_css {
             self.filter.cosmetic_css()
+        } else {
+            String::new()
+        }
+    }
+
+    /// Cosmetic stylesheet for a page on `host`: generic rules plus the
+    /// site-scoped cookie-banner and overlay rules for that site.
+    pub fn cosmetic_css_for(&self, host: &str) -> String {
+        if self.settings.cosmetic_css {
+            self.filter.cosmetic_css_for(host)
         } else {
             String::new()
         }
@@ -416,6 +438,65 @@ mod tests {
         }
         assert_eq!(notes.len(), 6);
         assert!(notes.contains(&Note::UpgradedToHttps));
+    }
+
+    #[test]
+    fn stats_split_blocks_by_category() {
+        let mut s = strict();
+        for (raw, kind) in [
+            ("https://securepubads.g.doubleclick.net/tag/js/gpt.js", ResourceType::Script),
+            ("https://www.google-analytics.com/collect?v=1", ResourceType::Image),
+            ("https://incoming.telemetry.mozilla.org/x", ResourceType::Xhr),
+        ] {
+            let url = Url::parse(raw).unwrap();
+            assert!(s.intercept(&url, kind, Some("news.example")).is_blocked());
+        }
+        let stats = s.stats();
+        assert_eq!(stats.blocked, 3);
+        assert_eq!(stats.blocked_ads, 1);
+        assert_eq!(stats.blocked_trackers, 1);
+        assert_eq!(stats.blocked_telemetry, 1);
+    }
+
+    #[test]
+    fn section_cosmetic_rules_follow_the_top_level_site() {
+        let mut s = Session::with_filter(
+            Settings::strict(),
+            FilterEngine::from_text("##.ad-slot\nnews.example##.cookie-wall\n"),
+        );
+        let css = s.cosmetic_css_for("www.news.example");
+        assert!(css.contains(".cookie-wall"));
+        assert!(css.contains(".ad-slot"));
+        assert!(!s.cosmetic_css_for("other.example").contains(".cookie-wall"));
+        s.wipe();
+    }
+
+    #[test]
+    fn referrer_switch_governs_subresources_and_documents() {
+        let mut strict = Settings::strict();
+        strict.strict_referrer = true;
+        let cross = Url::parse("https://cdn.other.test/app.js").unwrap();
+        let mut on = Session::with_filter(strict, FilterEngine::from_text(""));
+        assert!(on
+            .intercept(&cross, ResourceType::Script, Some("news.example"))
+            .headers
+            .remove
+            .contains(&"referer"));
+        assert!(on.document_headers("other.test", "news.example").remove.contains(&"referer"));
+        assert!(!on.document_headers("cdn.news.example", "news.example").remove.contains(&"referer"));
+
+        let mut relaxed = Settings::strict();
+        relaxed.strict_referrer = false;
+        let mut off = Session::with_filter(relaxed, FilterEngine::from_text(""));
+        let plan = off
+            .intercept(&cross, ResourceType::Script, Some("news.example"))
+            .headers;
+        assert!(!plan.remove.contains(&"referer"));
+        assert!(plan.remove.contains(&"sec-ch-ua"));
+        assert!(!off.document_headers("other.test", "news.example").remove.contains(&"referer"));
+        assert!(off.document_headers("other.test", "news.example").remove.contains(&"sec-ch-ua"));
+        off.wipe();
+        on.wipe();
     }
 
     #[test]

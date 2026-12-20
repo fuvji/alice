@@ -11,7 +11,10 @@ use std::path::PathBuf;
 use std::ptr;
 use std::time::{SystemTime, UNIX_EPOCH};
 
-use alice_core::{resolve, BlockReason, Resolution, ResourceType, Session, Settings, Url, Verdict};
+use alice_core::{
+    engine, next_engine, resolve, resolve_with, BlockReason,
+    HeaderPlan, Resolution, ResourceType, SearchEngine, Session, Settings, Url, Verdict,
+};
 
 use crate::webview2;
 use crate::win32::*;
@@ -19,13 +22,36 @@ use crate::win32::*;
 const LOADER: &[u8] = include_bytes!("../../../runtime/WebView2Loader.dll");
 const ICON: &[u8] = include_bytes!("../../../runtime/alice.ico");
 
-const TABS: i32 = 34;
-const TOOLBAR: i32 = 44;
-const BOOKS: i32 = 32;
-const BUTTON: i32 = 32;
+const TABS: i32 = 32;
+const TOOLBAR: i32 = 42;
+const BOOKS: i32 = 30;
+const BUTTON: i32 = 30;
 const GAP: i32 = 6;
 const PAD: i32 = 8;
-const FIELD: i32 = 28;
+const FIELD: i32 = 26;
+
+/// Idle governor: a hidden tab lowers its memory target at once and is
+/// suspended after a short grace period. In a foreground window it sleeps
+/// after 90 s; when Alice is minimized, in the background or the user has
+/// been idle for a minute, the grace period drops to 15 s.
+const TIMER_IDLE: usize = 1;
+const IDLE_TICK_MS: u32 = 5_000;
+const USER_IDLE_MS: u32 = 60_000;
+const SLEEP_FOREGROUND_MS: u64 = 90_000;
+const SLEEP_BACKGROUND_MS: u64 = 15_000;
+const SIZE_MINIMIZED: usize = 1;
+
+/// Runtime check timings (`--idle-check`): hidden warm-up, suspended quiet
+/// window, post-resume observation, and the suspend-confirmation timeout.
+const TIMER_CHECK: usize = 2;
+const CHECK_TICK_MS: u32 = 100;
+const IDLE_WARMUP_MS: u64 = 1_800;
+const IDLE_QUIET_MS: u64 = 2_000;
+const IDLE_RESUME_MS: u64 = 1_500;
+const IDLE_TIMEOUT_MS: u64 = 8_000;
+/// The cosmetic runtime check maps this host to loopback so the bundled site
+/// rule for it applies to a local fixture page.
+const COSMETIC_CHECK_HOST: &str = "24ur.com";
 const ADDRESS_HINT: &str = "Search or enter address";
 const NEW_TAB: i32 = 30;
 const TAB_MIN: i32 = 64;
@@ -47,6 +73,7 @@ const WM_APP_CLOSE_TAB: u32 = 0x8002;
 const WM_APP_CYCLE_TAB: u32 = 0x8003;
 const WM_APP_BOOKMARKS: u32 = 0x8004;
 const WM_APP_HISTORY: u32 = 0x8005;
+const WM_APP_REOPEN_TAB: u32 = 0x8006;
 
 const MENU_NEW_TAB: usize = 101;
 const MENU_BOOKMARK: usize = 102;
@@ -89,6 +116,42 @@ struct Tab {
     title: String,
     url: String,
     pending_document: String,
+    /// Tick count when the tab was last active.
+    last_active: u64,
+    /// Hidden controller suspended through `ICoreWebView2_3::TrySuspend`.
+    suspended: bool,
+    /// A `TrySuspend` request is waiting for its completion handler.
+    suspend_pending: bool,
+    /// Renderer currently asked to use its low memory target level.
+    memory_low: bool,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Check {
+    None,
+    Find,
+    Cosmetic,
+    Idle,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum IdleStage {
+    WaitFirst,
+    WaitSecond,
+    Warmup,
+    WaitSuspend,
+    Quiet,
+    Resume,
+}
+
+struct IdleCheck {
+    second: String,
+    first_id: usize,
+    second_id: usize,
+    first_url: String,
+    stage: IdleStage,
+    since: u64,
+    suspended: bool,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -129,8 +192,11 @@ struct App {
     dpi: u32,
     initial: String,
     show_books: bool,
-    find_check: bool,
-    find_ready: bool,
+    engine_key: String,
+    closed: Vec<String>,
+    check: Check,
+    check_ready: bool,
+    idle_check: Option<IdleCheck>,
 }
 
 struct TabHit {
@@ -225,19 +291,36 @@ fn active_core(app: &App) -> *mut c_void {
 
 pub fn run() {
     let args: Vec<String> = std::env::args().skip(1).collect();
-    let mut find_check = false;
-    let mut target = String::new();
+    let mut check = Check::None;
+    let mut targets: Vec<String> = Vec::new();
     for arg in &args {
-        if arg == "--find-check" {
-            find_check = true;
-        } else if !arg.starts_with('-') && target.is_empty() {
-            target = arg.clone();
+        match arg.as_str() {
+            "--find-check" => check = Check::Find,
+            "--cosmetic-check" => check = Check::Cosmetic,
+            "--idle-check" => check = Check::Idle,
+            _ if arg.starts_with('-') => {}
+            _ => targets.push(arg.clone()),
         }
     }
-    if find_check && !target.contains("://") && !target.is_empty() {
+    let mut target = targets.first().cloned().unwrap_or_default();
+    if check == Check::Find && !target.contains("://") && !target.is_empty() {
         target = file_url(&target);
     }
-    let initial = initial_url(&target);
+    let mut prefs = load_preferences();
+    if check == Check::Cosmetic {
+        // The cosmetic proof serves a plain HTTP fixture on a mapped host.
+        prefs.settings.https_upgrade = false;
+    }
+    let initial = initial_url(&target, engine(&prefs.engine_key));
+    let idle_check = (check == Check::Idle).then(|| IdleCheck {
+        second: targets.get(1).cloned().unwrap_or_default(),
+        first_id: 0,
+        second_id: 0,
+        first_url: initial.clone(),
+        stage: IdleStage::WaitFirst,
+        since: 0,
+        suspended: false,
+    });
 
     unsafe {
         SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
@@ -247,8 +330,8 @@ pub fn run() {
 
         // One Alice per desktop. A second launch restores the window it finds
         // instead of paying for another WebView2 environment. The isolated
-        // find-check run skips the guard so it can never steal a real window.
-        if !find_check {
+        // check runs skip the guard so they can never steal a real window.
+        if check == Check::None {
             let mutex_name = wide("Local\\AliceBrowser.SingleInstance");
             let mutex = CreateMutexW(ptr::null_mut(), 0, mutex_name.as_ptr());
             if !mutex.is_null() && GetLastError() == ERROR_ALREADY_EXISTS {
@@ -319,22 +402,23 @@ pub fn run() {
         }
 
         let face_ui = wide("Segoe UI");
-        let settings = load_settings();
+        let settings = prefs.settings;
         let session = Session::new(settings);
         let bookmarks = load_bookmarks();
         let history = load_history();
-        let show_books = load_books_bar();
+        let show_books = prefs.show_books;
         let mut app = Box::new(App {
             hwnd,
             edit: ptr::null_mut(),
             hover: None,
             pressed: None,
+            // Thin chrome type, like macOS / Helium title bars.
             font_ui: CreateFontW(
-                -(15 * dpi as i32 / 96),
+                -(14 * dpi as i32 / 96),
                 0,
                 0,
                 0,
-                FW_NORMAL,
+                FW_LIGHT,
                 0,
                 0,
                 0,
@@ -364,19 +448,27 @@ pub fn run() {
             dpi,
             initial,
             show_books,
-            find_check,
-            find_ready: false,
+            engine_key: prefs.engine_key,
+            closed: Vec::new(),
+            check,
+            check_ready: false,
+            idle_check,
         });
 
         APP = &mut *app;
         build_chrome(&mut app);
         layout(&mut app);
+        SetTimer(hwnd, TIMER_IDLE, IDLE_TICK_MS, ptr::null_mut());
+        if check == Check::Idle {
+            SetTimer(hwnd, TIMER_CHECK, CHECK_TICK_MS, ptr::null_mut());
+        }
 
         ShowWindow(hwnd, SW_SHOW);
         UpdateWindow(hwnd);
-        if app.settings.ephemeral {
+        if app.settings.ephemeral && check == Check::None {
             // The previous launch's cookies, cache and storage are erased before
-            // a new engine starts, so the next session begins from zero.
+            // a new engine starts, so the next session begins from zero. Check
+            // runs never erase a profile, even without ALICE_DATA_DIR.
             purge_profile();
         }
         start_engine(&mut app);
@@ -391,7 +483,7 @@ pub fn run() {
     }
 }
 
-fn initial_url(target: &str) -> String {
+fn initial_url(target: &str, engine: &SearchEngine) -> String {
     let target = target.trim();
     if target.is_empty() {
         return String::new();
@@ -399,7 +491,7 @@ fn initial_url(target: &str) -> String {
     if target.starts_with("file:///") {
         return target.to_string();
     }
-    match resolve(target) {
+    match resolve_with(target, engine) {
         Some(Resolution::Navigate(url)) => url.to_string(),
         Some(Resolution::Search { url, .. }) => url.to_string(),
         None => String::new(),
@@ -711,21 +803,62 @@ const FIND_CHECK_SCRIPT: &str = r#"
 })();
 "#;
 
-fn new_tab_html() -> String {
+/// Polls the live page until the injected stylesheet hides the two fixture
+/// elements, then reports through the document title.
+/// `--cosmetic-check` writes that JSON to the profile directory and exits.
+const COSMETIC_CHECK_SCRIPT: &str = r#"
+(() => {
+  const result = { error: null, genericHidden: null, siteHidden: null, otherSiteVisible: null, contentVisible: null };
+  let tries = 0;
+  function display(id) {
+    const el = document.getElementById(id);
+    return el ? getComputedStyle(el).display : null;
+  }
+  function report() {
+    document.title = 'ALICE_COSMETIC_RESULT ' + JSON.stringify(result);
+  }
+  function run() {
+    try {
+      const generic = display('generic-ad');
+      const site = display('site-cookie');
+      const other = display('cookie-consent-wrapper');
+      const keep = display('keep-me');
+      if ((generic !== 'none' || site !== 'none') && tries++ < 40) {
+        return setTimeout(run, 50);
+      }
+      result.genericHidden = generic === 'none';
+      result.siteHidden = site === 'none';
+      result.otherSiteVisible = other !== null && other !== 'none';
+      result.contentVisible = keep !== null && keep !== 'none';
+    } catch (error) {
+      result.error = String(error);
+    }
+    report();
+  }
+  run();
+})();
+"#;
+
+fn new_tab_html(engine: &SearchEngine) -> String {
     let origin = alice_core::site_origin();
     let mark = ALICE_MARK;
+    let action = escape_html(&engine.action());
+    let query_key = escape_html(engine.query_key);
+    let engine_name = escape_html(engine.name);
     format!(
         "<!doctype html><meta charset=\"utf-8\"><title>New Tab</title>\
-         <style>html,body{{height:100%;margin:0}}body{{background:radial-gradient(900px 620px at 50% -12%,#2a3550 0,#17171a 58%);color:#f2f2f4;font-family:'Segoe UI Variable Display','Segoe UI',system-ui;display:grid;place-items:center;min-height:100vh}}\
-         main{{width:min(640px,86vw);text-align:center;padding:32px 0}}.brand{{display:flex;align-items:center;justify-content:center;gap:12px;margin-bottom:12px}}.logo{{display:grid;place-items:center;width:38px;height:38px;color:#9aa4ff;filter:drop-shadow(0 0 18px rgba(111,124,255,.45))}}.logo svg{{display:block;width:100%;height:100%}}\
-         .wordmark{{font-size:25px;font-weight:300;letter-spacing:.16em;color:#f2f2f4}}.tagline{{color:#a9abb4;font-size:14px;letter-spacing:.02em;margin:0 0 30px}}\
-         form{{display:flex;background:rgba(42,44,49,.82);border:1px solid rgba(255,255,255,.12);border-radius:999px;padding:6px 7px 6px 20px;box-shadow:0 18px 50px -24px rgba(0,0,0,.85),inset 0 1px 0 rgba(255,255,255,.06)}}input{{flex:1;min-width:0;background:transparent;border:0;outline:0;color:#f2f2f4;font:16px 'Segoe UI',system-ui;padding:10px 4px}}input::placeholder{{color:#7d808a}}\
-         button{{background:linear-gradient(150deg,#8b96ff,#5d6cff);color:#101116;border:0;border-radius:999px;padding:0 21px;font:600 13px 'Segoe UI',system-ui;cursor:pointer;box-shadow:0 8px 22px -12px rgba(111,124,255,.9)}}button:hover{{filter:brightness(1.08)}}\
-         .links{{margin-top:24px;display:flex;gap:10px;justify-content:center;flex-wrap:wrap;font-size:13px}}a{{color:#a9abb4;text-decoration:none;padding:8px 15px;border-radius:999px;border:1px solid rgba(255,255,255,.08);background:rgba(255,255,255,.025);transition:background .2s,color .2s}}a:hover{{color:#f2f2f4;background:rgba(255,255,255,.08)}}\
+         <style>html,body{{height:100%;margin:0}}body{{background:radial-gradient(900px 620px at 50% -12%,#232a3c 0,#121216 60%);color:#f2f2f4;font-family:'Segoe UI Variable Display','Segoe UI',system-ui;font-weight:300;display:grid;place-items:center;min-height:100vh}}\
+         main{{width:min(620px,86vw);text-align:center;padding:28px 0}}.brand{{display:flex;align-items:center;justify-content:center;gap:10px;margin-bottom:8px}}.logo{{display:grid;place-items:center;width:34px;height:34px;color:#9aa4ff;filter:drop-shadow(0 0 16px rgba(111,124,255,.4))}}.logo svg{{display:block;width:100%;height:100%}}\
+         .wordmark{{font-size:23px;font-weight:300;letter-spacing:.18em;color:#f2f2f4}}.tagline{{color:#9b9eab;font-size:13px;letter-spacing:.02em;margin:0 0 26px}}\
+         form{{display:flex;background:rgba(36,38,45,.82);border:1px solid rgba(255,255,255,.1);border-radius:999px;padding:5px 5px 5px 18px;box-shadow:0 18px 48px -24px rgba(0,0,0,.85),inset 0 1px 0 rgba(255,255,255,.05)}}input{{flex:1;min-width:0;background:transparent;border:0;outline:0;color:#f2f2f4;font:300 15px 'Segoe UI',system-ui;padding:9px 4px}}input::placeholder{{color:#7d808a}}\
+         button{{background:linear-gradient(150deg,#8792ff,#5d6cff);color:#0f1015;border:0;border-radius:999px;padding:0 19px;font:400 13px 'Segoe UI',system-ui;cursor:pointer;box-shadow:0 8px 20px -12px rgba(111,124,255,.85)}}button:hover{{filter:brightness(1.08)}}\
+         .links{{margin-top:22px;display:flex;gap:8px;justify-content:center;flex-wrap:wrap;font-size:12.5px}}a{{color:#9b9eab;text-decoration:none;padding:7px 14px;border-radius:999px;border:1px solid rgba(255,255,255,.08);background:rgba(255,255,255,.02);transition:background .2s,color .2s}}a:hover{{color:#f2f2f4;background:rgba(255,255,255,.07)}}\
+         .engine{{margin-top:16px;color:#6f7280;font-size:11px;letter-spacing:.08em;text-transform:uppercase}}\
          :focus-visible{{outline:2px solid #9aa4ff;outline-offset:3px}}@media (prefers-reduced-motion:reduce){{*{{transition:none!important;animation:none!important}}}}\
          </style><main><div class=\"brand\"><span class=\"logo\">{mark}</span><span class=\"wordmark\">alice</span></div><p class=\"tagline\">Nothing between you and the page.</p>\
-         <form action=\"https://duckduckgo.com/\" method=\"get\"><input name=\"q\" autofocus placeholder=\"Search or enter an address\" aria-label=\"Search\"><button>Search</button></form>\
-         <div class=\"links\"><a href=\"{origin}\">Alice</a><a href=\"https://github.com/fuvji/alice\">GitHub</a></div></main>"
+         <form action=\"{action}\" method=\"get\"><input name=\"{query_key}\" autofocus placeholder=\"Search or enter an address\" aria-label=\"Search\"><button>Search</button></form>\
+         <div class=\"links\"><a href=\"{origin}\">Alice</a><a href=\"https://github.com/fuvji/alice\">GitHub</a></div>\
+         <div class=\"engine\">Searching with {engine_name}</div></main>"
     )
 }
 
@@ -770,52 +903,54 @@ fn history_path() -> PathBuf {
     app_dir().join("history.tsv")
 }
 
-fn load_settings() -> Settings {
-    let mut settings = Settings::strict();
+struct Preferences {
+    settings: Settings,
+    show_books: bool,
+    engine_key: String,
+}
+
+fn load_preferences() -> Preferences {
+    let mut prefs = Preferences {
+        settings: Settings::strict(),
+        show_books: true,
+        engine_key: "ddg".to_string(),
+    };
     let Ok(text) = fs::read_to_string(settings_path()) else {
-        return settings;
+        return prefs;
     };
     for line in text.lines() {
         let Some((key, value)) = line.split_once('=') else {
             continue;
         };
-        let on = matches!(value.trim(), "1" | "true" | "yes" | "on");
+        let value = value.trim();
+        let on = matches!(value, "1" | "true" | "yes" | "on");
         match key.trim() {
-            "block_ads" => settings.block_ads = on,
-            "strip_trackers" => settings.strip_trackers = on,
-            "https_upgrade" => settings.https_upgrade = on,
-            "strict_referrer" => settings.strict_referrer = on,
-            "ephemeral" => settings.ephemeral = on,
+            "block_ads" => prefs.settings.block_ads = on,
+            "strip_trackers" => prefs.settings.strip_trackers = on,
+            "https_upgrade" => prefs.settings.https_upgrade = on,
+            "strict_referrer" => prefs.settings.strict_referrer = on,
+            "ephemeral" => prefs.settings.ephemeral = on,
+            "bookmarks_bar" => prefs.show_books = on,
+            "search_engine" => prefs.engine_key = value.to_ascii_lowercase(),
             _ => {}
         }
     }
-    settings
+    prefs
 }
 
-fn load_books_bar() -> bool {
-    let Ok(text) = fs::read_to_string(settings_path()) else {
-        return true;
-    };
-    for line in text.lines() {
-        if let Some(value) = line.strip_prefix("bookmarks_bar=") {
-            return matches!(value.trim(), "1" | "true" | "yes" | "on");
-        }
-    }
-    true
-}
-
-fn save_settings(settings: Settings, show_books: bool) {
+fn save_preferences(settings: Settings, show_books: bool, engine_key: &str) {
     let _ = fs::create_dir_all(app_dir());
     let _ = fs::write(
         settings_path(),
         format!(
-            "block_ads={}\nstrip_trackers={}\nhttps_upgrade={}\nstrict_referrer={}\nephemeral={}\nbookmarks_bar={}\n",
+            "block_ads={}\nstrip_trackers={}\nhttps_upgrade={}\nstrict_referrer={}\nephemeral={}\nbookmarks_bar={}\nsearch_engine={}\n",
             settings.block_ads as u8,
             settings.strip_trackers as u8,
             settings.https_upgrade as u8,
             settings.strict_referrer as u8,
             settings.ephemeral as u8,
             show_books as u8,
+            engine_key,
         ),
     );
 }
@@ -1046,6 +1181,9 @@ unsafe fn apply_settings_command(app: &mut App, index: usize, uri: &str) {
         }
         ("toggle", "ephemeral") => app.settings.ephemeral = !app.settings.ephemeral,
         ("toggle", "bookmarks_bar") => app.show_books = !app.show_books,
+        ("engine", "next") => {
+            app.engine_key = next_engine(&app.engine_key).key.to_string();
+        }
         ("clear", "history") => {
             app.history.clear();
             save_history(&app.history);
@@ -1053,7 +1191,7 @@ unsafe fn apply_settings_command(app: &mut App, index: usize, uri: &str) {
         ("clear", "cache") => app.session.wipe(),
         _ => return,
     }
-    save_settings(app.settings, app.show_books);
+    save_preferences(app.settings, app.show_books, &app.engine_key);
     app.session = Session::new(app.settings);
     if let Some(active) = active_index(app) {
         if let Some(url) = Url::parse(&app.tabs[active].url) {
@@ -1078,7 +1216,7 @@ unsafe fn apply_settings_command(app: &mut App, index: usize, uri: &str) {
 
 fn toggle_row(label: &str, detail: &str, key: &str, on: bool) -> String {
     format!(
-        "<a class=\"row\" href=\"alice:settings?toggle={}\"><span class=\"copy\"><b>{}</b><small>{}</small></span><span class=\"switch{}\"><i></i></span></a>",
+        "<a class=\"row\" href=\"alice:settings?toggle={}\"><span class=\"copy\"><span class=\"label\">{}</span><small>{}</small></span><span class=\"switch{}\"><i></i></span></a>",
         key,
         escape_html(label),
         escape_html(detail),
@@ -1100,14 +1238,14 @@ fn page_shell(title: &str, body: &str) -> String {
          .empty{{color:#a9abb4;padding:22px;border-radius:18px;background:rgba(255,255,255,.03);border:1px solid rgba(255,255,255,.06)}}\
          .on{{color:#8ee6a8}} .off{{color:#ff9d9d}} :focus-visible{{outline:2px solid #9aa4ff;outline-offset:3px}}\
          .rows{{display:flex;flex-direction:column;gap:2px;border:1px solid rgba(255,255,255,.07);border-radius:22px;overflow:hidden;background:rgba(255,255,255,.025)}}\
-         a.row,.row{{display:flex;align-items:center;gap:18px;padding:15px 18px;color:inherit;text-decoration:none;border-bottom:1px solid rgba(255,255,255,.055);transition:background .18s ease}}\
+         a.row,.row{{display:flex;align-items:center;gap:18px;padding:14px 18px;color:inherit;text-decoration:none;border-bottom:1px solid rgba(255,255,255,.055);transition:background .18s ease}}\
          a.row:last-child,.row:last-child{{border-bottom:0}}a.row:hover{{background:rgba(255,255,255,.055);text-decoration:none}}\
-         .row .copy{{display:flex;flex-direction:column;gap:3px;min-width:0}}.row b{{font-weight:400;font-size:14px}}.row small{{color:#8c8f9b;font-size:12px;line-height:1.45}}\
+         .row .copy{{display:flex;flex-direction:column;gap:2px;min-width:0}}.row .label{{font-weight:400;font-size:14px}}.row small{{color:#8c8f9b;font-size:12px;line-height:1.45}}.row .value{{margin-left:auto;color:#b4b7c3;font-size:13px;white-space:nowrap}}\
          .switch{{margin-left:auto;flex:none;width:38px;height:22px;border-radius:999px;background:rgba(255,255,255,.12);position:relative;transition:background .2s ease}}\
          .switch i{{position:absolute;left:3px;top:3px;width:16px;height:16px;border-radius:50%;background:#b9bcc8;transition:transform .2s ease,background .2s ease}}\
          .switch.on{{background:rgba(124,140,255,.85)}}.switch.on i{{transform:translateX(16px);background:#fff}}\
-         .stats{{display:grid;grid-template-columns:repeat(3,1fr);gap:10px}}.stat{{padding:16px 18px;border-radius:18px;background:rgba(255,255,255,.035);border:1px solid rgba(255,255,255,.07)}}\
-         .stat span{{display:block;font-size:10.5px;letter-spacing:.1em;text-transform:uppercase;color:#7f828e}}.stat b{{display:block;font-weight:300;font-size:24px;letter-spacing:-.03em;margin-top:4px;font-variant-numeric:tabular-nums}}\
+         .stats{{display:grid;grid-template-columns:repeat(4,1fr);gap:10px}}.stat{{padding:15px 18px;border-radius:18px;background:rgba(255,255,255,.035);border:1px solid rgba(255,255,255,.07)}}\
+         .stat span{{display:block;font-size:10.5px;letter-spacing:.1em;text-transform:uppercase;color:#7f828e}}.stat .v{{display:block;font-weight:200;font-size:23px;letter-spacing:-.03em;margin-top:3px;font-variant-numeric:tabular-nums}}.host{{color:#f2f2f4;font-weight:400}}\
          .actions{{display:flex;gap:8px;flex-wrap:wrap;margin-top:14px}}.mini{{font-size:12.5px;color:#c9cdd8;padding:9px 15px;border-radius:999px;border:1px solid rgba(255,255,255,.1);background:rgba(255,255,255,.04);text-decoration:none}}\
          .mini:hover{{background:rgba(255,255,255,.09);color:#fff;text-decoration:none}}\
          @media (max-width:560px){{.stats{{grid-template-columns:1fr 1fr}}}}\
@@ -1156,19 +1294,26 @@ fn internal_page_html(app: &App, page: &str) -> String {
         }
         "alice:settings" => {
             let stats = app.session.filter_stats();
+            let counters = app.session.stats();
+            let current = engine(&app.engine_key);
             let body = format!(
-                "<h2>Protection</h2><div class=\"rows\">{}{}{}{}</div>\
-                 <h2>Performance</h2><div class=\"rows\">{}{}</div>\
-                 <h2>Session</h2><div class=\"stats\"><div class=\"stat\"><span>Rules</span><b>{}</b></div><div class=\"stat\"><span>Bookmarks</span><b>{}</b></div><div class=\"stat\"><span>History</span><b>{}</b></div></div>\
+                "<h2>Search</h2><div class=\"rows\"><a class=\"row\" href=\"alice:settings?engine=next\"><span class=\"copy\"><span class=\"label\">Default search engine</span><small>Used by the address bar and New Tab. Type !g, !gh, !w or !yt for one-off bangs.</small></span><span class=\"value\">{}</span></a></div>\
+                 <h2>Protection</h2><div class=\"rows\">{}{}{}{}{}</div>\
+                 <h2>Interface</h2><div class=\"rows\">{}</div>\
+                 <h2>Session</h2><div class=\"stats\"><div class=\"stat\"><span>Host rules</span><span class=\"v\">{}</span></div><div class=\"stat\"><span>Site rules</span><span class=\"v\">{}</span></div><div class=\"stat\"><span>Blocked</span><span class=\"v\">{}</span></div><div class=\"stat\"><span>Requests</span><span class=\"v\">{}</span></div></div>\
                  <div class=\"actions\"><a class=\"mini\" href=\"alice:settings?clear=history\">Clear history</a><a class=\"mini\" href=\"alice:settings?clear=cache\">Wipe session cache</a></div>\
-                 <h2>Where</h2><p class=\"sub\">Everything local to this Windows account under <code>%LOCALAPPDATA%\\Alice</code>. The profile is erased on every launch while <b>Erase session data</b> is on. WebView2 does not load extensions, so uBlock-compatible host rules are compiled into the engine instead.</p>",
-                toggle_row("Block ads, trackers & telemetry", "uBlock-compatible host rules answer in nanoseconds, before a socket opens.", "block_ads", app.settings.block_ads),
+                 <h2>Where</h2><p class=\"sub\">Everything local to this Windows account under <code>%LOCALAPPDATA%\\Alice</code> — {} bookmarks, {} history entries. The profile is erased on every launch while <span class=\"label\">Erase session data</span> is on. WebView2 cannot load Chromium extensions, so uBlock Origin's host, privacy, badware, annoyances and cosmetic rules are compiled into the engine. Requests lose client hints and cross-site referrers, and hidden tabs sleep after a short idle time.</p>",
+                escape_html(current.name),
+                toggle_row("Block ads, trackers & telemetry", "uBlock Origin host rules answer before a socket opens; site rules hide cookie notices and overlays.", "block_ads", app.settings.block_ads),
                 toggle_row("Upgrade links to HTTPS", "Plain HTTP is rewritten before the request leaves the app.", "https_upgrade", app.settings.https_upgrade),
-                toggle_row("Strip tracking parameters", "utm_*, fbclid, gclid and 40 other identifiers are removed in place.", "strip_trackers", app.settings.strip_trackers),
+                toggle_row("Strip tracking parameters", "utm_*, fbclid, gclid and 53 other identifiers are removed in place.", "strip_trackers", app.settings.strip_trackers),
                 toggle_row("Withhold cross-site referrers", "Other sites never learn which page sent you.", "strict_referrer", app.settings.strict_referrer),
                 toggle_row("Erase session data", "Cookies, cache and storage are deleted before each launch.", "ephemeral", app.settings.ephemeral),
                 toggle_row("Bookmarks bar", "A compact Helium-style strip under the toolbar.", "bookmarks_bar", app.show_books),
                 stats.rules,
+                stats.site_cosmetic,
+                counters.blocked,
+                counters.requests,
                 app.bookmarks.len(),
                 app.history.len(),
             );
@@ -1186,7 +1331,7 @@ unsafe fn open_internal(app: &mut App, page: &str) {
 }
 
 fn save_settings_action(app: &mut App) {
-    save_settings(app.settings, app.show_books);
+    save_preferences(app.settings, app.show_books, &app.engine_key);
     app.session = Session::new(app.settings);
     if let Some(index) = active_index(app) {
         if let Some(url) = Url::parse(&app.tabs[index].url) {
@@ -1374,7 +1519,7 @@ unsafe fn bookmark_click(app: &mut App, x: i32, y: i32, width: i32) {
 
 unsafe fn toggle_books_bar(app: &mut App) {
     app.show_books = !app.show_books;
-    save_settings(app.settings, app.show_books);
+    save_preferences(app.settings, app.show_books, &app.engine_key);
     unsafe {
         layout(app);
         InvalidateRect(app.hwnd, ptr::null(), 1);
@@ -2019,7 +2164,35 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, w: WPARAM, l: LPARAM) ->
         match msg {
             WM_SIZE => {
                 if !APP.is_null() {
-                    layout(app());
+                    let app = app();
+                    layout(app);
+                    if w == SIZE_MINIMIZED {
+                        idle_tick(app);
+                    }
+                }
+                0
+            }
+            WM_TIMER => {
+                if !APP.is_null() {
+                    let app = app();
+                    if w == TIMER_IDLE {
+                        idle_tick(app);
+                    } else if w == TIMER_CHECK {
+                        idle_check_tick(app);
+                    }
+                }
+                0
+            }
+            WM_ACTIVATE => {
+                let result = DefWindowProcW(hwnd, msg, w, l);
+                if !APP.is_null() {
+                    idle_tick(app());
+                }
+                result
+            }
+            WM_APP_REOPEN_TAB => {
+                if !APP.is_null() {
+                    reopen_closed_tab(app());
                 }
                 0
             }
@@ -2226,6 +2399,10 @@ unsafe fn new_tab(app: &mut App, url: String, activate: bool) -> usize {
         title: "New Tab".to_string(),
         url,
         pending_document: String::new(),
+        last_active: GetTickCount64(),
+        suspended: false,
+        suspend_pending: false,
+        memory_low: false,
     });
     log(&format!("tab {id} opened"));
     let index = app.tabs.len() - 1;
@@ -2253,19 +2430,51 @@ unsafe fn new_tab(app: &mut App, url: String, activate: bool) -> usize {
     id
 }
 
+/// Ask the renderer for its normal or low memory target and remember the
+/// state only when the engine accepted the change.
+unsafe fn set_tab_memory_low(tab: &mut Tab, low: bool) {
+    if low != tab.memory_low
+        && !tab.core.is_null()
+        && webview2::core_set_memory_low(tab.core, low)
+    {
+        tab.memory_low = low;
+    }
+}
+
 unsafe fn activate_tab(app: &mut App, id: usize) {
     let Some(index) = tab_index(app, id) else {
         return;
     };
+    let now = GetTickCount64();
+    let previous = app.active;
     app.active = index;
-    for (position, tab) in app.tabs.iter().enumerate() {
-        if !tab.controller.is_null() {
-            webview2::controller_put_visible(tab.controller, position == index);
+    for position in 0..app.tabs.len() {
+        let tab = &mut app.tabs[position];
+        if tab.controller.is_null() {
+            continue;
         }
-    }
-    let controller = app.tabs[index].controller;
-    if !controller.is_null() {
-        webview2::controller_put_visible(controller, true);
+        if position == index {
+            if tab.suspended || tab.suspend_pending {
+                if webview2::core_resume(tab.core) {
+                    if tab.suspended {
+                        log(&format!("tab {} resumed", tab.id));
+                    }
+                    tab.suspended = false;
+                    tab.suspend_pending = false;
+                }
+            }
+            webview2::controller_put_visible(tab.controller, true);
+            set_tab_memory_low(tab, false);
+            tab.last_active = now;
+        } else {
+            webview2::controller_put_visible(tab.controller, false);
+            set_tab_memory_low(tab, true);
+            // The tab that just lost visibility begins its grace period now;
+            // otherwise a long-lived tab would sleep on the very next tick.
+            if position == previous {
+                tab.last_active = now;
+            }
+        }
     }
     let url = app.tabs[index].url.clone();
     show_address(app, &url);
@@ -2299,6 +2508,14 @@ unsafe fn close_tab(app: &mut App, id: usize) {
         return;
     }
 
+    // Ctrl+Shift+T reopens the tab that was closed last.
+    if !tab.url.is_empty() && !tab.url.starts_with("alice:") {
+        app.closed.push(tab.url.clone());
+        if app.closed.len() > 24 {
+            app.closed.remove(0);
+        }
+    }
+
     if was_active {
         let next = index.min(app.tabs.len() - 1);
         let next_id = app.tabs[next].id;
@@ -2321,6 +2538,218 @@ unsafe fn cycle_tab(app: &mut App, delta: i32) {
     let next = (current + delta as isize).rem_euclid(count) as usize;
     let id = app.tabs[next].id;
     activate_tab(app, id);
+}
+
+unsafe fn reopen_closed_tab(app: &mut App) {
+    let Some(url) = app.closed.pop() else {
+        return;
+    };
+    log("reopen closed tab");
+    new_tab(app, url, true);
+}
+
+/// True when Alice is minimized, in the background, or the user has been idle
+/// for a minute. Thresholds are pure so the policy is unit-testable.
+fn is_background(minimized: bool, foreground: bool, idle_ms: u32) -> bool {
+    minimized || !foreground || idle_ms >= USER_IDLE_MS
+}
+
+fn sleep_threshold_ms(background: bool) -> u64 {
+    if background {
+        SLEEP_BACKGROUND_MS
+    } else {
+        SLEEP_FOREGROUND_MS
+    }
+}
+
+unsafe fn user_idle_ms() -> u32 {
+    let mut info = LASTINPUTINFO {
+        cb_size: std::mem::size_of::<LASTINPUTINFO>() as u32,
+        tick_count: 0,
+    };
+    if GetLastInputInfo(&mut info) == 0 {
+        return 0;
+    }
+    GetTickCount().wrapping_sub(info.tick_count)
+}
+
+/// The idle governor. Every tick it:
+/// - asks the active renderer for its normal memory target only while Alice is
+///   in the foreground and the user is present,
+/// - keeps every hidden tab on the low memory target, and
+/// - suspends hidden tabs that have been inactive past the grace period, so
+///   their scripts stop and their renderer resources are released.
+/// A suspended tab resumes in place the moment it is activated again; its
+/// page state, history and URL are kept.
+unsafe fn idle_tick(app: &mut App) {
+    let now = GetTickCount64();
+    let minimized = IsIconic(app.hwnd) != 0;
+    let foreground = GetForegroundWindow() == app.hwnd;
+    let background = is_background(minimized, foreground, user_idle_ms());
+    let threshold = sleep_threshold_ms(background);
+    let active = active_index(app);
+    let app_ptr = app as *mut App as *mut c_void;
+
+    for index in 0..app.tabs.len() {
+        let core = app.tabs[index].core;
+        if core.is_null() {
+            continue;
+        }
+        let is_active = Some(index) == active;
+        set_tab_memory_low(&mut app.tabs[index], !is_active || background);
+        let tab = &mut app.tabs[index];
+        if !is_active
+            && !tab.suspended
+            && !tab.suspend_pending
+            && !tab.controller.is_null()
+            && now.saturating_sub(tab.last_active) >= threshold
+        {
+            let tag = tab.id;
+            if webview2::core_try_suspend(core, app_ptr, tag, on_suspend_result) {
+                tab.suspend_pending = true;
+            }
+        }
+    }
+}
+
+/// Completion handler for `TrySuspend`. A tab that became visible again while
+/// the request was in flight is resumed at once.
+unsafe extern "system" fn on_suspend_result(app_ptr: *mut c_void, tag: usize, ok: bool) {
+    if app_ptr.is_null() {
+        return;
+    }
+    unsafe {
+        let app = &mut *(app_ptr as *mut App);
+        let Some(index) = tab_index(app, tag) else {
+            return;
+        };
+        app.tabs[index].suspend_pending = false;
+        if !ok {
+            log(&format!("tab {tag} suspend failed"));
+            return;
+        }
+        if active_id(app) == Some(tag) {
+            if webview2::core_resume(app.tabs[index].core) {
+                log(&format!("tab {tag} resumed"));
+                app.tabs[index].suspended = false;
+            } else {
+                // The view is still suspended; keep the state so the next
+                // activation retries Resume.
+                app.tabs[index].suspended = true;
+            }
+            return;
+        }
+        app.tabs[index].suspended = true;
+        log(&format!("tab {tag} sleeping"));
+    }
+}
+
+/// `--idle-check`: open a second tab, let the real idle governor suspend the
+/// hidden first tab, then activate it again and write what happened to
+/// `idle-check.json`.
+unsafe fn idle_check_navigation(app: &mut App, tag: usize) {
+    let Some(stage) = app.idle_check.as_ref().map(|state| state.stage) else {
+        return;
+    };
+    let now = GetTickCount64();
+    match stage {
+        IdleStage::WaitFirst => {
+            let Some(state) = app.idle_check.as_mut() else {
+                return;
+            };
+            state.first_id = tag;
+            state.stage = IdleStage::WaitSecond;
+            state.since = now;
+            let second = state.second.clone();
+            let id = new_tab(app, second, true);
+            if let Some(state) = app.idle_check.as_mut() {
+                state.second_id = id;
+            }
+        }
+        IdleStage::WaitSecond if app.idle_check.as_ref().map(|s| s.second_id) == Some(tag) => {
+            if let Some(state) = app.idle_check.as_mut() {
+                state.stage = IdleStage::Warmup;
+                state.since = now;
+            }
+        }
+        _ => {}
+    }
+}
+
+unsafe fn idle_check_tick(app: &mut App) {
+    let Some(state) = app.idle_check.as_ref() else {
+        return;
+    };
+    let (stage, since, first_id) = (state.stage, state.since, state.first_id);
+    let now = GetTickCount64();
+    let elapsed = now.saturating_sub(since);
+    match stage {
+        IdleStage::Warmup if elapsed >= IDLE_WARMUP_MS => {
+            // Simulate an expired grace period instead of waiting 90 s.
+            if let Some(index) = tab_index(app, first_id) {
+                app.tabs[index].last_active = now.saturating_sub(SLEEP_FOREGROUND_MS + 1);
+            }
+            if let Some(state) = app.idle_check.as_mut() {
+                state.stage = IdleStage::WaitSuspend;
+                state.since = now;
+            }
+            idle_tick(app);
+        }
+        IdleStage::WaitSuspend => {
+            let suspended = tab_index(app, first_id)
+                .map(|index| app.tabs[index].suspended)
+                .unwrap_or(false);
+            if suspended {
+                if let Some(state) = app.idle_check.as_mut() {
+                    state.suspended = true;
+                    state.stage = IdleStage::Quiet;
+                    state.since = now;
+                }
+            } else if elapsed >= IDLE_TIMEOUT_MS {
+                finish_idle_check(app, Some("tab did not suspend"));
+            }
+        }
+        IdleStage::Quiet if elapsed >= IDLE_QUIET_MS => {
+            if let Some(state) = app.idle_check.as_mut() {
+                state.stage = IdleStage::Resume;
+                state.since = now;
+            }
+            activate_tab(app, first_id);
+        }
+        IdleStage::Resume if elapsed >= IDLE_RESUME_MS => {
+            finish_idle_check(app, None);
+        }
+        _ => {}
+    }
+}
+
+unsafe fn finish_idle_check(app: &mut App, error: Option<&str>) {
+    let Some(state) = app.idle_check.take() else {
+        return;
+    };
+    let tab = tab_index(app, state.first_id).map(|index| &app.tabs[index]);
+    let resumed = state.suspended && tab.map(|tab| !tab.suspended).unwrap_or(false);
+    let url_kept = tab.map(|tab| tab.url == state.first_url).unwrap_or(false);
+    let title = tab.map(|tab| tab.title.clone()).unwrap_or_default();
+    let error = match error {
+        Some(message) => js_string(message),
+        None => "null".to_string(),
+    };
+    let body = format!(
+        "{{\"suspended\":{},\"resumed\":{},\"urlKept\":{},\"title\":{},\"error\":{}}}\n",
+        state.suspended,
+        resumed,
+        url_kept,
+        js_string(&title),
+        error,
+    );
+    let _ = fs::create_dir_all(app_dir());
+    let _ = fs::write(app_dir().join("idle-check.json"), body);
+    log(&format!(
+        "idle check · suspended={} resumed={}",
+        state.suspended, resumed
+    ));
+    PostMessageW(app.hwnd, WM_CLOSE, 0, 0);
 }
 
 unsafe fn focus_address(app: &App) {
@@ -2436,6 +2865,14 @@ unsafe fn handle_shortcut(app: &mut App, key: i32, page_focus: bool) -> bool {
         reload_active(app);
         return true;
     }
+    if ctrl && shift && key == VK_T {
+        if page_focus {
+            unsafe { PostMessageW(app.hwnd, WM_APP_REOPEN_TAB, 0, 0) };
+        } else {
+            reopen_closed_tab(app);
+        }
+        return true;
+    }
     if ctrl && key == VK_T {
         if page_focus {
             unsafe { PostMessageW(app.hwnd, WM_APP_NEW_TAB, 0, 0) };
@@ -2544,7 +2981,7 @@ unsafe fn navigate_from_edit(app: &mut App) {
         open_internal(app, typed);
         return;
     }
-    let Some(resolution) = resolve(&input) else {
+    let Some(resolution) = resolve_with(&input, engine(&app.engine_key)) else {
         return;
     };
     let url = match resolution {
@@ -2583,7 +3020,7 @@ unsafe fn navigate_url(app: &mut App, url: &Url) {
 unsafe fn show_blocked(app: &mut App, index: usize, host: &str) {
     let host = escape_html(host);
     let body = format!(
-        "<h2>Alice policy</h2><div class=\"empty\"><b style=\"color:#f2f2f4\">{host}</b> matches Alice's tracker, ad or telemetry filter set. Nothing was requested from it.<br><br>Type another address above, or press Reload to try again.</div>"
+        "<h2>Alice policy</h2><div class=\"empty\"><span class=\"host\">{host}</span> matches Alice's tracker, ad or telemetry filter set. Nothing was requested from it.<br><br>Type another address above, or press Reload to try again.</div>"
     );
     let html = page_shell("Blocked", &body);
     app.tabs[index].title = "Blocked".to_string();
@@ -2772,7 +3209,29 @@ unsafe fn start_engine(app: &mut App) {
             .unwrap_or_else(|| "system default".to_string())
     ));
     let handler = webview2::env_handler(app as *mut App as *mut c_void, env_created);
-    let hr = create(runtime_ptr, data.as_ptr(), ptr::null_mut(), handler);
+    // The runtime folder is named after its version; the loader wants a target
+    // compatible browser version and rejects a missing one. Using the exact
+    // runtime on disk keeps the target valid on every machine.
+    let target_version = runtime
+        .as_ref()
+        .and_then(|path| path.file_name())
+        .and_then(|name| name.to_str())
+        .filter(|name| {
+            !name.is_empty() && name.chars().all(|c| c.is_ascii_digit() || c == '.')
+        })
+        .unwrap_or("100.0.0.0");
+    let arguments = if app.check == Check::Cosmetic {
+        format!(
+            "{} --host-resolver-rules=\"MAP {} 127.0.0.1\"",
+            webview2::ENGINE_ARGUMENTS,
+            COSMETIC_CHECK_HOST
+        )
+    } else {
+        webview2::ENGINE_ARGUMENTS.to_string()
+    };
+    let options = webview2::env_options(&arguments, target_version);
+    let hr = create(runtime_ptr, data.as_ptr(), options as *mut c_void, handler);
+    webview2::com_release(options as *mut c_void);
     if hr < 0 {
         fatal(&format!(
             "Alice could not start its engine (WebView2 0x{:08X}).",
@@ -2863,6 +3322,8 @@ unsafe extern "system" fn controller_created(
         webview2::controller_put_visible(controller, is_active);
         if is_active {
             layout(app);
+        } else {
+            set_tab_memory_low(&mut app.tabs[index], true);
         }
 
         let url = app.tabs[index].url.clone();
@@ -2877,7 +3338,7 @@ unsafe extern "system" fn controller_created(
                 update_window_title(app);
             }
         } else if url.is_empty() {
-            let html = new_tab_html();
+            let html = new_tab_html(engine(&app.engine_key));
             webview2::core_navigate_to_string(core, &html);
             if is_active {
                 show_address(app, "");
@@ -2949,32 +3410,58 @@ unsafe extern "system" fn on_event(
             }
             webview2::EVENT_WEB_RESOURCE => {
                 let uri = webview2::web_resource_uri(args);
-                if uri.is_empty() || app.tabs[index].pending_document == uri {
+                if uri.is_empty() {
                     return;
                 }
                 let Some(url) = Url::parse(&uri) else {
                     return;
                 };
+                if url.scheme != "http" && url.scheme != "https" {
+                    return;
+                }
                 let top = host_of(&app.tabs[index].url);
-                if let Some(reason) = subresource_block(&mut app.session, &url, &top) {
-                    webview2::web_resource_block(args, app.env);
-                    log(&format!("blocked subresource · {} · {reason:?}", url.host));
+                if app.tabs[index].pending_document == uri {
+                    // Top-level document: strip client hints and (when the
+                    // switch is on and the target is cross-site) the referrer.
+                    let plan = app.session.document_headers(&url.host, &top);
+                    webview2::web_resource_shape(args, &plan);
+                    return;
+                }
+                match subresource_policy(&mut app.session, &url, &top) {
+                    SubresourcePolicy::Block(reason) => {
+                        webview2::web_resource_block(args, app.env);
+                        log(&format!("blocked subresource · {} · {reason:?}", url.host));
+                    }
+                    SubresourcePolicy::Allow(plan) => {
+                        webview2::web_resource_shape(args, &plan);
+                    }
                 }
             }
             webview2::EVENT_NAVIGATION_COMPLETED => {
                 app.tabs[index].pending_document.clear();
                 record_history(app, index);
                 update_star(app);
+                idle_check_navigation(app, tag);
                 let core = app.tabs[index].core;
                 if !core.is_null() {
-                    let css = app.session.cosmetic_css();
+                    let host = host_of(&app.tabs[index].url);
+                    let css = app.session.cosmetic_css_for(&host);
                     if !css.is_empty() {
                         webview2::core_execute_script(core, &cosmetic_script(&css));
                     }
-                    if app.find_check && !app.find_ready {
-                        app.find_ready = true;
-                        webview2::core_execute_script(core, FIND_SCRIPT);
-                        webview2::core_execute_script(core, FIND_CHECK_SCRIPT);
+                    if !app.check_ready {
+                        let script = match app.check {
+                            Check::Find => Some(FIND_CHECK_SCRIPT),
+                            Check::Cosmetic => Some(COSMETIC_CHECK_SCRIPT),
+                            _ => None,
+                        };
+                        if let Some(script) = script {
+                            app.check_ready = true;
+                            if app.check == Check::Find {
+                                webview2::core_execute_script(core, FIND_SCRIPT);
+                            }
+                            webview2::core_execute_script(core, script);
+                        }
                     }
                 }
             }
@@ -2991,13 +3478,20 @@ unsafe extern "system" fn on_event(
             }
             webview2::EVENT_TITLE_CHANGED => {
                 let title = webview2::core_title(sender);
-                if app.find_check {
-                    if let Some(payload) = title.strip_prefix("ALICE_FIND_RESULT ") {
-                        let _ = fs::create_dir_all(app_dir());
-                        let _ = fs::write(app_dir().join("find-check.json"), payload);
-                        PostMessageW(app.hwnd, WM_CLOSE, 0, 0);
-                        return;
-                    }
+                let result = match app.check {
+                    Check::Find => title
+                        .strip_prefix("ALICE_FIND_RESULT ")
+                        .map(|payload| ("find-check.json", payload)),
+                    Check::Cosmetic => title
+                        .strip_prefix("ALICE_COSMETIC_RESULT ")
+                        .map(|payload| ("cosmetic-check.json", payload)),
+                    _ => None,
+                };
+                if let Some((file, payload)) = result {
+                    let _ = fs::create_dir_all(app_dir());
+                    let _ = fs::write(app_dir().join(file), payload);
+                    PostMessageW(app.hwnd, WM_CLOSE, 0, 0);
+                    return;
                 }
                 app.tabs[index].title = if title.is_empty() {
                     "New Tab".to_string()
@@ -3063,12 +3557,17 @@ fn top_level_policy(session: &mut Session, uri: &str) -> NavPolicy {
     }
 }
 
-fn subresource_block(session: &mut Session, url: &Url, top_level: &str) -> Option<BlockReason> {
+enum SubresourcePolicy {
+    Allow(HeaderPlan),
+    Block(BlockReason),
+}
+
+fn subresource_policy(session: &mut Session, url: &Url, top_level: &str) -> SubresourcePolicy {
     session.set_top_level(top_level);
     let decision = session.intercept(url, ResourceType::Other, Some(top_level));
     match decision.verdict {
-        Verdict::Block(reason) => Some(reason),
-        Verdict::Allow => None,
+        Verdict::Block(reason) => SubresourcePolicy::Block(reason),
+        Verdict::Allow => SubresourcePolicy::Allow(decision.headers),
     }
 }
 
@@ -3081,6 +3580,14 @@ fn host_of(uri: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use alice_core::header_plan;
+
+    fn blocked(policy: SubresourcePolicy) -> Option<BlockReason> {
+        match policy {
+            SubresourcePolicy::Block(reason) => Some(reason),
+            SubresourcePolicy::Allow(_) => None,
+        }
+    }
 
     #[test]
     fn native_policy_blocks_ad_tracker_and_telemetry_subresources() {
@@ -3091,11 +3598,55 @@ mod tests {
             "https://incoming.telemetry.mozilla.org/x",
         ] {
             let url = Url::parse(uri).unwrap();
-            let reason = subresource_block(&mut session, &url, "news.example");
+            let reason = blocked(subresource_policy(&mut session, &url, "news.example"));
             assert!(reason.is_some(), "expected native policy to block {uri}");
         }
         let clean = Url::parse("https://cdn.example.net/app.js").unwrap();
-        assert!(subresource_block(&mut session, &clean, "news.example").is_none());
+        assert!(blocked(subresource_policy(&mut session, &clean, "news.example")).is_none());
+    }
+
+    #[test]
+    fn native_policy_shapes_subresource_headers() {
+        let mut session = Session::new(Settings::strict());
+        let same = Url::parse("https://cdn.news.example/app.js").unwrap();
+        let SubresourcePolicy::Allow(same_plan) =
+            subresource_policy(&mut session, &same, "news.example")
+        else {
+            panic!("same-site subresource must be allowed");
+        };
+        assert_eq!(same_plan.set, header_plan(false).set);
+        assert!(same_plan.remove.contains(&"sec-ch-ua"));
+        assert!(!same_plan.remove.contains(&"referer"));
+
+        let cross = Url::parse("https://cdn.other.test/app.js").unwrap();
+        let SubresourcePolicy::Allow(cross_plan) =
+            subresource_policy(&mut session, &cross, "news.example")
+        else {
+            panic!("clean cross-site subresource must be allowed");
+        };
+        assert!(cross_plan.remove.contains(&"referer"));
+        assert!(cross_plan.remove.contains(&"sec-ch-prefers-color-scheme"));
+    }
+
+    #[test]
+    fn new_tab_form_follows_the_selected_engine() {
+        let brave = new_tab_html(engine("brave"));
+        assert!(brave.contains("action=\"https://search.brave.com/search\""));
+        assert!(brave.contains("name=\"q\""));
+        assert!(brave.contains("Searching with Brave Search"));
+        let startpage = new_tab_html(engine("startpage"));
+        assert!(startpage.contains("action=\"https://www.startpage.com/sp/search\""));
+        assert!(startpage.contains("name=\"query\""));
+        assert!(!brave.contains("<b>"));
+    }
+
+    #[test]
+    fn idle_policy_sleeps_hidden_tabs_sooner_in_the_background() {
+        assert!(sleep_threshold_ms(true) < sleep_threshold_ms(false));
+        assert!(is_background(true, true, 0));
+        assert!(is_background(false, false, 0));
+        assert!(is_background(false, true, USER_IDLE_MS));
+        assert!(!is_background(false, true, USER_IDLE_MS - 1));
     }
 
     #[test]

@@ -1,10 +1,11 @@
 #!/usr/bin/env bash
-# Refresh the bundled host rules from the lists uBlock Origin itself consumes.
+# Refresh the bundled rules from the lists uBlock Origin itself consumes.
 #
 # This is the only outbound request Alice's tooling makes, it is manual, and it
 # sends no identifier. Hand-written rules above the generated marker survive
-# every update. Output is host-anchored and compiled into alice-core, because
-# WebView2 cannot load a browser extension.
+# every update. Output is compiled into alice-core, because WebView2 cannot load
+# a browser extension: host rules block requests before a socket opens, and
+# site-scoped cosmetic rules hide cookie notices and paywall overlays.
 set -euo pipefail
 
 ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
@@ -12,15 +13,25 @@ TARGET="$ROOT/crates/alice-core/assets/blocklist.txt"
 TMP="$(mktemp -d)"
 trap 'rm -rf "$TMP"' EXIT
 
-# uBlock Origin's own list set. EasyList's full hosts file contains well over
-# a hundred thousand entries once combined with StevenBlack; compiling that
-# would trade startup latency for marginal coverage, so Alice ships the focused
-# uBO set and keeps its hand-curated ad/telemetry rules above it.
+UASSETS="https://raw.githubusercontent.com/uBlockOrigin/uAssets/master/filters"
+
+# Host rules: uBlock Origin's filters, privacy, badware and resource-abuse.
+# The full EasyList hosts file has well over a hundred thousand entries; Alice
+# ships the focused uBO network set so startup stays instant.
 TRACKERS=(
-  "https://raw.githubusercontent.com/uBlockOrigin/uAssets/master/filters/filters.txt"
-  "https://raw.githubusercontent.com/uBlockOrigin/uAssets/master/filters/privacy.txt"
-  "https://raw.githubusercontent.com/uBlockOrigin/uAssets/master/filters/badware.txt"
-  "https://raw.githubusercontent.com/uBlockOrigin/uAssets/master/filters/resource-abuse.txt"
+  "$UASSETS/filters.txt"
+  "$UASSETS/privacy.txt"
+  "$UASSETS/badware.txt"
+  "$UASSETS/resource-abuse.txt"
+)
+
+# Cosmetic rules: uBO's own filter list plus the two annoyances lists. Only
+# plain-CSS domain-scoped selectors are extracted; scriptlets and procedural
+# operators are skipped instead of being widened or injected broken.
+COSMETIC=(
+  "$UASSETS/filters.txt"
+  "$UASSETS/annoyances-cookies.txt"
+  "$UASSETS/annoyances-others.txt"
 )
 
 fetch() {
@@ -35,9 +46,14 @@ fetch() {
   done
 }
 
-extract() {
-  # Hosts-file lines and EasyList host anchors only. Path, wildcard and
-  # exception rules are deliberately dropped rather than widened.
+extract_hosts() {
+  # Hosts-file lines and `||host^` anchors. A rule with options is kept only
+  # when every option leaves the host scope intact: importance (`important`),
+  # request party (`third-party`, `3p`, `strict3p`) or whole-page scope (`all`,
+  # `doc`, `document`). Rules scoped by resource type (`$script`, `$image`),
+  # domain, path, redirect, CSP or removeparam, and `@@` exceptions, are
+  # dropped rather than widened: uBO keeps those narrow, and turning them into
+  # global host blocks would break pages uBO keeps working.
   cat "$1"/*.txt 2>/dev/null |
     sed -e 's/\r$//' |
     awk '
@@ -47,10 +63,24 @@ extract() {
       /^@@/ { next }
       /^\|\|/ {
         s = substr($0, 3)
-        sub(/\^.*$/, "", s)
-        sub(/\$.*$/, "", s)
-        sub(/\/.*$/, "", s)
-        if (s ~ /^[a-z0-9][a-z0-9.-]*\.[a-z]{2,}$/) print s
+        host = s
+        opt = ""
+        if (match(s, /[\^\/$]/)) {
+          host = substr(s, 1, RSTART - 1)
+          opt = substr(s, RSTART)
+        }
+        if (host !~ /^[a-z0-9][a-z0-9.-]*\.[a-z]{2,}$/) next
+        if (opt == "" || opt == "^") { print host; next }
+        if (opt ~ /^\^?\$/) {
+          o = opt
+          sub(/^\^?\$/, "", o)
+          n = split(o, a, ",")
+          ok = 1
+          for (i = 1; i <= n; i++) {
+            if (a[i] !~ /^(all|doc|document|important|third-party|3p|strict3p)$/) ok = 0
+          }
+          if (ok) print host
+        }
         next
       }
       /^[0-9]+\.[0-9]+\.[0-9]+\.[0-9]+[[:space:]]+/ { print $2; next }
@@ -58,12 +88,45 @@ extract() {
     ' | tr 'A-Z' 'a-z' | sort -u
 }
 
+extract_cosmetic() {
+  # `domain,domain##selector`, plain CSS only. Procedural operators such as
+  # `:has-text(` need a script engine and are skipped; braces and `+js(`
+  # scriptlets are refused so one list line can never break the stylesheet.
+  cat "$1"/*.txt 2>/dev/null |
+    sed -e 's/\r$//' |
+    awk '
+      function plain_host(h) {
+        return h ~ /^[a-z0-9][a-z0-9_-]*(\.[a-z0-9_-]+)+$/
+      }
+      /^!/ { next }
+      /^\[/ { next }
+      /^@@/ { next }
+      {
+        i = index($0, "##")
+        if (i <= 1) next
+        domains = substr($0, 1, i - 1)
+        sel = substr($0, i + 2)
+        if (sel == "" || length(sel) > 200) next
+        if (sel ~ /^[+^]/ || sel ~ /[{}]/ || sel ~ /-abp-/) next
+        if (sel ~ /:(has-text|upward|xpath|style|remove|remove-attr|remove-class|matches-css|matches-css-before|matches-css-after|matches-attr|matches-path|matches-media|matches-prop|min-text-length|watch-attr|others|nth-ancestor|compiled|spath|shadow)\(/) next
+        if (domains ~ /[~*:\/]/ || domains ~ /[A-Z]/) next
+        n = split(domains, parts, ",")
+        if (n > 6) next
+        for (j = 1; j <= n; j++) if (!plain_host(parts[j])) next
+        print $0
+      }
+    ' | sort -u
+}
+
 echo "fetching uBlock Origin filter lists"
 fetch "$TMP/trackers" "${TRACKERS[@]}"
+fetch "$TMP/cosmetic" "${COSMETIC[@]}"
 
-extract "$TMP/trackers" > "$TMP/trackers.txt"
-trackers_count="$(wc -l < "$TMP/trackers.txt")"
-echo "extracted $trackers_count host rules"
+extract_hosts "$TMP/trackers" > "$TMP/trackers.txt"
+echo "extracted $(wc -l < "$TMP/trackers.txt") host rules"
+
+extract_cosmetic "$TMP/cosmetic" > "$TMP/cosmetic.txt"
+echo "extracted $(wc -l < "$TMP/cosmetic.txt") site cosmetic rules"
 
 # Keep every hand-curated section, drop an older generated block.
 awk '/^! --- generated/{exit} {print}' "$TARGET" > "$TMP/head.txt"
@@ -85,20 +148,21 @@ awk '
   }
 ' "$TMP/hand.txt" "$TMP/trackers.txt" > "$TMP/trackers-filtered.txt"
 mv "$TMP/trackers-filtered.txt" "$TMP/trackers.txt"
-trackers_count="$(wc -l < "$TMP/trackers.txt")"
-echo "kept $trackers_count rules after hand-rule deduplication"
+echo "kept $(wc -l < "$TMP/trackers.txt") host rules after hand-rule deduplication"
 
 {
   echo ""
   echo "! --- generated by scripts/update-filters.sh — do not edit below this line ---"
-  echo "! uBlock Origin filters: filters, privacy, badware, resource-abuse"
+  echo "! uBlock Origin filters: filters, privacy, badware, resource-abuse, annoyances-cookies, annoyances-others"
   echo "! generated $(date -u +%Y-%m-%dT%H:%M:%SZ)"
   echo "! [trackers]"
   # Hand-curated sections above win on duplicates because the engine keeps the
   # first category it sees for a host.
   sed 's/^/||/; s/$/^/' "$TMP/trackers.txt"
+  echo "! [cosmetic-site]"
+  cat "$TMP/cosmetic.txt"
 } >> "$TMP/head.txt"
 
 mv "$TMP/head.txt" "$TARGET"
-echo "wrote $TARGET ($(wc -l < "$TARGET") lines)"
+echo "wrote $TARGET ($(wc -l < "$TARGET") lines, $(wc -c < "$TARGET") bytes)"
 echo "run: scripts/build.sh test"

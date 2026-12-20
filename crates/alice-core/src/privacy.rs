@@ -54,40 +54,44 @@ const TRACKING_PARAMS: &[&str] = &[
     "elqtrackid",
     "elqtrack",
     "trkcampaign",
+    "srsltid",
+    "_openstat",
+    "epik",
+    "rdt_cid",
+    "mibextid",
+    "_branch_match_id",
+    "_branch_referrer",
+    "irclickid",
+    "irgwc",
 ];
 
 /// Headers Alice always asserts.
 pub const HEADER_SET: &[(&str, &str)] = &[("dnt", "1"), ("sec-gpc", "1")];
 
-/// Headers stripped from every request.
-pub const HEADER_REMOVE: &[&str] = &[
-    "x-client-data",
-    "sec-ch-ua",
-    "sec-ch-ua-mobile",
-    "sec-ch-ua-platform",
-    "sec-ch-ua-arch",
-    "sec-ch-ua-model",
-    "sec-ch-ua-bitness",
-    "sec-ch-ua-full-version",
-    "sec-ch-ua-full-version-list",
-    "sec-ch-ua-platform-version",
-    "sec-ch-ua-wow64",
-];
-
-/// Cross-site requests additionally lose the referrer.
-pub const HEADER_REMOVE_CROSS_SITE: &[&str] = &[
-    "x-client-data",
-    "sec-ch-ua",
-    "sec-ch-ua-mobile",
-    "sec-ch-ua-platform",
-    "sec-ch-ua-arch",
-    "sec-ch-ua-model",
-    "sec-ch-ua-bitness",
-    "sec-ch-ua-full-version",
-    "sec-ch-ua-full-version-list",
-    "sec-ch-ua-platform-version",
-    "sec-ch-ua-wow64",
+/// Headers stripped from every request; `referer` sits first so the cross-site
+/// plan can reuse the same list. Every `Sec-CH-*` hint narrows the device
+/// fingerprint, and `x-client-data` is Chromium's experiment payload.
+pub const HEADER_REMOVE_ALL: &[&str] = &[
     "referer",
+    "x-client-data",
+    "sec-ch-ua",
+    "sec-ch-ua-mobile",
+    "sec-ch-ua-platform",
+    "sec-ch-ua-arch",
+    "sec-ch-ua-model",
+    "sec-ch-ua-bitness",
+    "sec-ch-ua-full-version",
+    "sec-ch-ua-full-version-list",
+    "sec-ch-ua-platform-version",
+    "sec-ch-ua-wow64",
+    "sec-ch-ua-form-factors",
+    "sec-ch-prefers-color-scheme",
+    "sec-ch-prefers-reduced-motion",
+    "sec-ch-prefers-contrast",
+    "sec-ch-viewport-width",
+    "sec-ch-viewport-height",
+    "sec-ch-device-memory",
+    "sec-ch-dpr",
 ];
 
 /// Headers the shell must not send, and the ones it always sends.
@@ -109,10 +113,12 @@ pub struct HeaderPlan {
 pub fn header_plan(cross_site: bool) -> HeaderPlan {
     HeaderPlan {
         set: HEADER_SET,
+        // Same-site requests keep the referrer; cross-site requests take the
+        // whole list. One list keeps the two plans from drifting apart.
         remove: if cross_site {
-            HEADER_REMOVE_CROSS_SITE
+            HEADER_REMOVE_ALL
         } else {
-            HEADER_REMOVE
+            &HEADER_REMOVE_ALL[1..]
         },
     }
 }
@@ -285,8 +291,30 @@ mod tests {
         let plan = header_plan(true);
         assert!(plan.remove.contains(&"referer"));
         assert!(plan.remove.contains(&"sec-ch-ua-platform"));
+        assert!(plan.remove.contains(&"sec-ch-prefers-color-scheme"));
         assert!(plan.set.contains(&("dnt", "1")));
+        assert!(plan.set.contains(&("sec-gpc", "1")));
         assert!(!header_plan(false).remove.contains(&"referer"));
+    }
+
+    #[test]
+    fn cross_site_plan_removes_every_same_site_header_plus_referer() {
+        let cross = header_plan(true);
+        let same = header_plan(false);
+        for name in same.remove {
+            assert!(cross.remove.contains(name), "cross-site plan dropped {name}");
+        }
+        assert_eq!(cross.remove.len(), same.remove.len() + 1);
+    }
+
+    #[test]
+    fn strips_newer_click_and_share_identifiers() {
+        let mut url = Url::parse(
+            "https://shop.test/p?srsltid=abc&rdt_cid=1&mibextid=2&epik=3&id=4&_openstat=x",
+        )
+        .unwrap();
+        assert_eq!(strip_tracking(&mut url), 5);
+        assert_eq!(url.query(), Some("id=4"));
     }
 
     #[test]

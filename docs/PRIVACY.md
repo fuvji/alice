@@ -16,8 +16,9 @@ short, because Alice collects nothing.
 | Ad, tracker or telemetry requests | refused by the engine for top-level documents and every WebView2 subresource |
 | Third-party cookies | platform WebView2 default within a session; the profile is erased before the next launch |
 | Location, camera, microphone, notifications, clipboard, sensors | every WebView2 permission request is denied |
-| Fingerprint-enriching client hints | removed by the engine for typed navigations; native request interception is partial |
-| Referrer to another site | withheld by the engine for typed navigations; native request interception is partial |
+| Fingerprint-enriching client hints | `Sec-CH-*` and `x-client-data` stripped from every document and subresource before it leaves the app |
+| Referrer to another site | withheld on every cross-site request; same-site referrers are kept |
+| Background engine services | disabled by launch switches: background networking, component updates, crash upload, pings, field trials, sync, domain reliability, client-side phishing lookups, Edge identity/shopping/on-ramp features; OS single sign-on refused |
 | Bookmarks and history | local files only; never uploaded |
 | Background update check | none in the binary |
 
@@ -32,12 +33,16 @@ The `alice-core` engine applies this policy to a request:
    `Sec-CH-UA-*` client hints.
 
 In the native app, every top-level document and every WebView2 subresource
-(image, script, frame, XHR/event stream) runs steps 1–3. Clicked top-level
+(image, script, frame, XHR/event stream) runs steps 1–4. Clicked top-level
 links are rewritten before the real request when HTTPS upgrade or tracking
 removal applies; refused documents get a local policy page instead of a network
-request. Steps 4 and the storage partition are not yet wired into WebView2, so
-header shaping remains partial. The **Honest limits** section of the README
-lists this accurately.
+request, and refused subresources get a synthetic 403 without a connection.
+Step 4 is applied to live requests through `WebResourceRequested`: `DNT: 1` and
+`Sec-GPC: 1` are added, client hints are removed, and a cross-site `Referer` is
+set to an empty value (Chromium drops it on the wire). `scripts/test-headers.ps1`
+asserts this against a raw local socket. Step 5 remains an engine API used by
+the CLI and audit; WebView2 owns its cookie jar inside the profile, which is
+erased before the next launch by default.
 
 Permissions are denied in the engine host: the `PermissionRequested` event sets
 `DENY` for location, notifications, camera, microphone, clipboard reads and
@@ -51,16 +56,21 @@ and carry no identifier. The resulting host rules are compiled into
 
 ## What the operating system still does
 
-Alice uses the platform webview. The OS may update that webview on its own
-schedule, and OS-level services are outside Alice's control. Alice does not
-configure WebView2's own telemetry or update behavior; it does not pretend to
-contain the operating system.
+Alice uses the platform webview. Alice creates it with switches that turn off
+background networking, component updates, crash upload, pings, field trials,
+sync, domain reliability, client-side phishing detection and Edge's identity,
+shopping and on-ramp features, refuses OS single sign-on, and turns off web
+messages, script dialogs, host objects, password autofill and SmartScreen
+reputation lookups in its settings. The OS can still update the runtime on its
+own schedule, and OS-level services are outside Alice's control; Alice does
+not pretend to contain the operating system.
 
 ## Fingerprinting
 
-The engine reduces the surface it can control: client hints are removed, the
-referrer is withheld cross-site, storage is partitioned per top-level site, and
-cosmetic filtering does not depend on remote rules. The native shell does not
+The engine reduces the surface it can control: client hints are removed on
+every request, the referrer is withheld cross-site, `DNT` and `Sec-GPC` are
+sent, storage is partitioned per top-level site in the engine, and cosmetic
+filtering does not depend on remote rules. The native shell does not
 spoof the user agent or canvas output, because inconsistent spoofing is itself
 a fingerprint and it breaks sites. Real resistance to fingerprinting requires
 Tor Browser-style uniformity across all users; Alice does not claim it.
@@ -96,5 +106,6 @@ Every engine claim above maps to code in `crates/alice-core`:
 The engine has no dependencies, so there is nothing else to audit. The native
 app is a separate, small Win32/WebView2 shell in `crates/alice-app`; its
 `WebResourceRequested` path and navigation rewrite are covered by
-`scripts/test-traffic.ps1`, which checks the real app log. Where it does not
-yet wire an engine feature, this document says so explicitly.
+`scripts/test-traffic.ps1`, and the headers that reach a live socket are
+covered by `scripts/test-headers.ps1`. Where it does not yet wire an engine
+feature, this document says so explicitly.

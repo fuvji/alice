@@ -22,7 +22,7 @@ fn bench<F: FnMut()>(name: &str, iters: u64, mut f: F) -> f64 {
     }
     let ns = start.elapsed().as_nanos() as f64 / iters as f64;
     println!(
-        "{:<38} {:>10.1} ns/op {:>12.2} Mops/s",
+        "{:<40} {:>10.1} ns/op {:>12.2} Mops/s",
         name,
         ns,
         1000.0 / ns
@@ -35,13 +35,21 @@ fn main() {
     println!("host: {} {}", std::env::consts::OS, std::env::consts::ARCH);
     println!();
 
+    // Time the one-time parse that every later session shares.
+    let parse_start = Instant::now();
     let filter = FilterEngine::bundled();
+    let parse_ms = parse_start.elapsed().as_secs_f64() * 1000.0;
     let stats = filter.stats();
     println!(
-        "filter set: {} hosts, {} exceptions, {} cosmetic rules",
-        stats.rules, stats.exceptions, stats.cosmetic
+        "filter set: {} hosts, {} exceptions, {} generic cosmetic, {} site cosmetic rules",
+        stats.rules, stats.exceptions, stats.cosmetic, stats.site_cosmetic
     );
+    println!("bundled parse (once per process): {:.2} ms", parse_ms);
     println!();
+
+    bench("session::new (shared filter set)", 200_000, || {
+        black_box(Session::new(black_box(Settings::strict())));
+    });
 
     bench("url parse", 2_000_000, || {
         black_box(
@@ -61,6 +69,10 @@ fn main() {
 
     bench("filter decision: clean host", 2_000_000, || {
         black_box(filter.decide(black_box("cdn.example.com"), ResourceType::Image));
+    });
+
+    bench("filter decision: deep listed host", 2_000_000, || {
+        black_box(filter.decide(black_box("pagead2.googlesyndication.com"), ResourceType::Xhr));
     });
 
     bench("header plan (cross-site)", 2_000_000, || {
@@ -105,12 +117,20 @@ fn main() {
         black_box(resolve(black_box("helium.computer")).is_some());
     });
 
-    bench("cosmetic stylesheet build", 200_000, || {
+    bench("omnibox resolve: bang", 1_000_000, || {
+        black_box(resolve(black_box("!gh alice")).is_some());
+    });
+
+    bench("cosmetic stylesheet build (generic)", 200_000, || {
         black_box(filter.cosmetic_css().len());
     });
 
+    bench("cosmetic stylesheet build (site page)", 200_000, || {
+        black_box(filter.cosmetic_css_for(black_box("www.nytimes.com")).len());
+    });
+
     println!();
-    println!("cosmetic stylesheet: {} bytes", session.cosmetic_css().len());
+    println!("generic cosmetic stylesheet: {} bytes", session.cosmetic_css().len());
     println!(
         "session: {} requests, {} blocked",
         session.stats().requests,

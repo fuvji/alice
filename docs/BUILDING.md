@@ -27,6 +27,10 @@ On Windows, after a release build:
 ```powershell
 ./scripts/install.ps1         # per-user Start Menu + App Paths + Windows search
 ./scripts/test-find.ps1       # repeatable find-in-page runtime proof
+./scripts/test-traffic.ps1    # ad/tracker/telemetry + rewrite proof
+./scripts/test-headers.ps1    # header-shaping proof against a raw socket
+./scripts/test-idle.ps1       # tab suspend/resume + script pause proof
+./scripts/test-cosmetic.ps1   # live cosmetic-rule hiding proof
 ./scripts/update.ps1          # pull, rebuild and reinstall
 ```
 
@@ -37,7 +41,8 @@ It needs no administrator rights. Windows search indexes the shortcut.
 
 `test-find.ps1` runs the app with an isolated `ALICE_DATA_DIR` and the
 `--find-check` flag, so it never touches the real profile and skips the
-single-instance guard.
+single-instance guard. `test-cosmetic.ps1` uses `--cosmetic-check` the same
+way, and `test-idle.ps1` uses `--idle-check` with two local URLs.
 
 The native app is `target/release/alice-app.exe`; the audit/self-check CLI is
 `target/release/alice.exe`. **Alice Browser.lnk** (through the console-free
@@ -100,11 +105,18 @@ a decision engine.
 ```
 
 `scripts/update-filters.sh` merges uBlock Origin's `filters`, `privacy`,
-`badware` and `resource-abuse` lists into host-anchored rules. It keeps the
+`badware` and `resource-abuse` lists into host-anchored rules and compiles
+plain-CSS site-scoped cosmetic rules (`domain##selector`) from the annoyances
+lists, so cookie notices and overlays are hidden per site. It keeps the
 hand-written Alice sections above the generated marker and drops generated
 subdomains already covered by a hand rule, which keeps the first-category
 answer stable and the startup parse small. Path and wildcard rules are skipped,
-never widened.
+never widened; procedural cosmetic selectors are skipped too. A network rule
+is kept only when its options leave the host scope intact (`$all`, `$doc`,
+`$important`, `$third-party`, `$3p`); rules scoped by resource type, domain,
+path, redirect, CSP or removeparam and `@@` exceptions are skipped. The current
+set is 3,657 host rules (273 hand-written, 3,384 from the lists), 12 generic
+selectors and 1,860 site-scoped rules.
 
 ## Icon
 

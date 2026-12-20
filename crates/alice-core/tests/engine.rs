@@ -1,7 +1,8 @@
 //! End-to-end policy tests against the public engine API.
 
 use alice_core::{
-    resolve, FilterEngine, Note, Resolution, ResourceType, Session, Settings, Url, Verdict,
+    engine, next_engine, resolve, resolve_with, FilterEngine, Note, Resolution, ResourceType,
+    Session, Settings, Url, Verdict, BRAVE, GOOGLE,
 };
 
 fn session() -> Session {
@@ -86,6 +87,49 @@ fn omnibox_feeds_the_engine() {
 }
 
 #[test]
+fn selected_engine_and_bangs_reach_the_right_host() {
+    let mut s = session();
+    let google = resolve_with("quiet browser", &GOOGLE).unwrap();
+    let Resolution::Search { url, .. } = google else {
+        panic!("expected search");
+    };
+    let decision = s.intercept(&url, ResourceType::Document, None);
+    assert_eq!(decision.url.host, "www.google.com");
+    assert_eq!(
+        decision.url.request_target(),
+        "/search?q=quiet+browser"
+    );
+
+    let bang = resolve("!gh alice").unwrap();
+    let Resolution::Navigate(url) = bang else {
+        panic!("expected navigation");
+    };
+    assert_eq!(url.host, "github.com");
+    assert_eq!(url.request_target(), "/search?q=alice&type=repositories");
+
+    assert_eq!(engine("brave").key, BRAVE.key);
+    assert_eq!(next_engine("ddg").key, "brave");
+}
+
+#[test]
+fn bundled_cosmetic_rules_hide_cookie_notices_by_site() {
+    let filter = FilterEngine::bundled();
+    let stats = filter.stats();
+    assert!(
+        stats.site_cosmetic > 500,
+        "site cosmetic rules: {}",
+        stats.site_cosmetic
+    );
+    let s = Session::with_filter(Settings::strict(), FilterEngine::bundled());
+    // Built-in generic rules are always present.
+    assert!(s.cosmetic_css().contains("display:none"));
+    assert!(s.cosmetic_css_for("example.com").contains("display:none"));
+    // Unknown hosts do not receive the whole site database.
+    let unknown = s.cosmetic_css_for("unlisted.invalid");
+    assert!(unknown.len() < 8 * 1024, "unexpected css: {} bytes", unknown.len());
+}
+
+#[test]
 fn cache_is_bounded_and_wipable() {
     let mut s = Session::new(Settings::strict());
     let cache = s.cache();
@@ -102,4 +146,93 @@ fn strict_settings_are_the_default() {
     let s = session();
     assert!(s.cosmetic_css().contains("display:none"));
     assert!(s.filter_stats().rules > 100);
+}
+
+/// Deterministic xorshift so the fuzz loops are reproducible in CI.
+struct Rng(u64);
+
+impl Rng {
+    fn next(&mut self) -> u64 {
+        let mut x = self.0;
+        x ^= x << 13;
+        x ^= x >> 7;
+        x ^= x << 17;
+        self.0 = x;
+        x
+    }
+
+    fn pick<'a, T>(&mut self, items: &'a [T]) -> &'a T {
+        &items[(self.next() as usize) % items.len()]
+    }
+}
+
+#[test]
+fn fuzz_url_parser_never_panics_and_round_trips() {
+    const PIECES: &[&str] = &[
+        "http://", "https://", "alice:", "about:", "file:///", "localhost:80", "a.b", "example.com",
+        "/p", "?q=1", "&utm_source=x", "#frag", "@user", ":8080", "[::1]", "..", "%20", "é", " ",
+        "\t", "\\", "|", "<", ">", "\"", "127.0.0.1", "?", "&&", "=", "/", ".", "-", "_", "0",
+    ];
+    let mut rng = Rng(0x9e37_79b9_7f4a_7c15);
+    for _ in 0..20_000 {
+        let count = (rng.next() % 7) as usize + 1;
+        let mut input = String::new();
+        for _ in 0..count {
+            input.push_str(rng.pick(PIECES));
+        }
+        let Some(url) = Url::parse(&input) else {
+            continue;
+        };
+        // A parsed URL must print and re-parse to the same value.
+        let printed = url.to_string();
+        let reparsed = Url::parse(&printed).expect("serialized URL must parse");
+        assert_eq!(url, reparsed, "round trip failed for {input:?}");
+
+        // Hierarchical URLs always carry a rooted target; no target holds whitespace.
+        if !url.host.is_empty() {
+            assert!(url.request_target().starts_with('/'), "target for {input:?}");
+        }
+        assert!(!url.request_target().contains(char::is_whitespace));
+        // The funnel must accept any parsed URL without panicking.
+        let mut s = Session::new(Settings::strict());
+        let _ = s.intercept(&url, ResourceType::Document, Some("initiator.test"));
+        let _ = resolve(&input);
+    }
+}
+
+#[test]
+fn fuzz_filter_parser_never_panics() {
+    const RULES: &[&str] = &[
+        "! [ads]", "! [trackers]", "! [telemetry]", "##.ad-slot", "||doubleclick.net^",
+        "||a.b.c.test^", "@@||good.test^", "||ads.test^$third-party", "||*.bad^",
+        "example.com##.cookie", "example.com,news.test##.wall:has-text(x)", "||site.test/path/*",
+        "0.0.0.0 hosts.test", "##+js(x)", "example.com##}body{", "||UPPER.test^", "||x.test:8080^",
+        "||", "@@||", "##", "! comment", "[Adblock]", "||tracker.test^",
+    ];
+    const HOSTS: &[&str] = &[
+        "doubleclick.net", "a.doubleclick.net", "b.a.b.c.test", "good.test", "bad.good.test",
+        ".", "..", "", "x", "ads.test", "news.test", "example.com", "UPPER.test", "x.test",
+        "cdn.example.org", "-._", "a.b.c.d.e.f",
+    ];
+    let mut rng = Rng(0x1234_5678_9abc_def0);
+    for _ in 0..600 {
+        let mut text = String::new();
+        for _ in 0..(rng.next() % 12 + 1) {
+            text.push_str(rng.pick(RULES));
+            text.push('\n');
+        }
+        let engine = FilterEngine::from_text(&text);
+        for _ in 0..12 {
+            let host = *rng.pick(HOSTS);
+            let category = engine.category_of(host);
+            assert_eq!(category, engine.category_of(host));
+            let _ = engine.decide(host, ResourceType::Script);
+            let _ = engine.decide(host, ResourceType::Document);
+            let css = engine.cosmetic_css_for(host);
+            assert!(css.len() <= 128 * 1024 + 64);
+        }
+        let stats = engine.stats();
+        assert!(stats.rules < 1000);
+        assert!(stats.site_cosmetic < 1000);
+    }
 }

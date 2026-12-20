@@ -45,10 +45,11 @@ fn main() -> ExitCode {
         Some("--stats") => {
             let session = Session::new(Settings::strict());
             let stats = session.filter_stats();
-            println!("filter rules       {}", stats.rules);
-            println!("exceptions         {}", stats.exceptions);
-            println!("cosmetic selectors {}", stats.cosmetic);
-            println!("skipped rules      {}", stats.unsupported);
+            println!("filter rules        {}", stats.rules);
+            println!("exceptions          {}", stats.exceptions);
+            println!("cosmetic selectors  {}", stats.cosmetic);
+            println!("site cosmetic rules {}", stats.site_cosmetic);
+            println!("skipped rules       {}", stats.unsupported);
             ExitCode::SUCCESS
         }
         Some("--audit") => match args.get(1) {
@@ -393,8 +394,11 @@ fn self_check() -> ExitCode {
 
     let filters = session.filter_stats();
     check(
-        &format!("filter set loaded ({} hosts, {} cosmetic)", filters.rules, filters.cosmetic),
-        filters.rules > 250 && filters.cosmetic > 0,
+        &format!(
+            "filter set loaded ({} hosts, {} cosmetic, {} site rules)",
+            filters.rules, filters.cosmetic, filters.site_cosmetic
+        ),
+        filters.rules > 250 && filters.cosmetic > 0 && filters.site_cosmetic > 100,
     );
 
     let ad = Url::parse("https://securepubads.g.doubleclick.net/tag/js/gpt.js").unwrap();
@@ -448,6 +452,30 @@ fn self_check() -> ExitCode {
     session.wipe();
     check("wipe clears the cache", session.cache().get("internal:home").is_none());
 
+    let bang = resolve("!gh alice");
+    check(
+        "bangs resolve locally",
+        matches!(
+            bang,
+            Some(Resolution::Navigate(url))
+                if url.host.as_str() == "github.com"
+                    && url.request_target().contains("q=alice")
+        ),
+    );
+    let engine = alice_core::engine("brave");
+    check(
+        "search engine selection",
+        matches!(
+            alice_core::resolve_with("quiet browser", engine),
+            Some(Resolution::Search { url, .. }) if url.host.as_str() == "search.brave.com"
+        ),
+    );
+    let cookie_css = session.cosmetic_css_for("www.nytimes.com");
+    check(
+        "site cosmetic rules follow the site",
+        cookie_css.len() >= session.cosmetic_css().len() && cookie_css.contains("display:none"),
+    );
+
     if failures == 0 {
         println!("PASS — engine and bundled data behave as specified");
         ExitCode::SUCCESS
@@ -494,7 +522,10 @@ fn audit(target: &str) -> ExitCode {
     let stats = session.stats();
     let filters = session.filter_stats();
     println!();
-    println!("filter set   {} hosts · {} cosmetic", filters.rules, filters.cosmetic);
+    println!(
+        "filter set   {} hosts · {} cosmetic · {} site rules",
+        filters.rules, filters.cosmetic, filters.site_cosmetic
+    );
     println!(
         "session      {} requests · {} blocked · {} trackers removed · {} upgraded",
         stats.requests, stats.blocked, stats.trackers_removed, stats.upgraded
