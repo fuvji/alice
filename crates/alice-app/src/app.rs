@@ -22,6 +22,8 @@ use crate::win32::*;
 
 mod check;
 use check::Check;
+mod pages;
+use pages::{blocked_html, cosmetic_script, internal_page_html, new_tab_html, FIND_SCRIPT};
 
 const LOADER: &[u8] = include_bytes!("../../../runtime/WebView2Loader.dll");
 const ICON: &[u8] = include_bytes!("../../../runtime/alice.ico");
@@ -50,12 +52,12 @@ const NEW_TAB: i32 = 30;
 const TAB_MIN: i32 = 64;
 const TAB_MAX: i32 = 210;
 
-const BG: u32 = rgb(0x12, 0x13, 0x17);
-const BAR: u32 = rgb(0x17, 0x18, 0x1d);
-const BOOKS_BG: u32 = rgb(0x14, 0x15, 0x1a);
-const BUTTON_BG: u32 = rgb(0x23, 0x25, 0x2b);
-const BUTTON_HOT: u32 = rgb(0x30, 0x33, 0x3c);
-const FIELD_BG: u32 = rgb(0x20, 0x22, 0x28);
+const BG: u32 = rgb(0x10, 0x11, 0x15);
+const BAR: u32 = rgb(0x16, 0x17, 0x1c);
+const BOOKS_BG: u32 = rgb(0x13, 0x14, 0x19);
+const BUTTON_BG: u32 = rgb(0x22, 0x24, 0x2b);
+const BUTTON_HOT: u32 = rgb(0x2e, 0x31, 0x3a);
+const FIELD_BG: u32 = rgb(0x1d, 0x1f, 0x25);
 const TEXT: u32 = rgb(0xf4, 0xf5, 0xf8);
 const TEXT_DIM: u32 = rgb(0x9b, 0x9e, 0xab);
 const ACCENT: u32 = rgb(0x7c, 0x8c, 0xff);
@@ -82,7 +84,6 @@ const MENU_SETTINGS: usize = 111;
 const MENU_CLEAR_HISTORY: usize = 112;
 const MENU_ABOUT: usize = 113;
 const MENU_FIND: usize = 114;
-const MENU_TOGGLE_BOOKS: usize = 115;
 const MENU_UPDATE: usize = 116;
 const EM_SETMARGINS: u32 = 0xD3;
 
@@ -144,7 +145,7 @@ struct App {
     history: Vec<HistoryEntry>,
     dpi: u32,
     initial: String,
-    show_books: bool,
+    edit_focused: bool,
     engine_key: String,
     closed: Vec<String>,
     check: check::Runtime,
@@ -159,6 +160,7 @@ struct TabHit {
 struct BookHit {
     rect: RECT,
     url: String,
+    label: String,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -333,7 +335,6 @@ pub fn run() {
         let session = Session::new(settings);
         let bookmarks = load_bookmarks();
         let history = load_history();
-        let show_books = prefs.show_books;
         let mut app = Box::new(App {
             hwnd,
             edit: ptr::null_mut(),
@@ -374,7 +375,7 @@ pub fn run() {
             history,
             dpi,
             initial,
-            show_books,
+            edit_focused: false,
             engine_key: prefs.engine_key,
             closed: Vec::new(),
             check: runtime,
@@ -445,269 +446,6 @@ fn purge_profile() {
     }
 }
 
-const ALICE_MARK: &str = r#"<svg viewBox="4 6 22 22" aria-hidden="true"><path d="M6 25c1.4-9.4 6.4-15 11.4-15 3.4 0 5.4 2.3 5.4 5.6 0 4.8-3.9 9-8.8 9" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round"/><circle cx="22.6" cy="9.2" r="1.8" fill="currentColor"/></svg>"#;
-
-const FIND_SCRIPT: &str = r#"
-(() => {
-  const existing = window.__aliceFind;
-  if (existing) { existing.open(); return; }
-  const host = document.createElement('div');
-  host.id = 'alice-find-root';
-  host.style.cssText = 'position:fixed;top:14px;right:18px;z-index:2147483647;display:block';
-  const shadow = host.attachShadow({ mode: 'closed' });
-  const css = `
-    :host{all:initial}
-    .bar{display:flex;align-items:center;gap:6px;padding:7px 9px 7px 12px;border-radius:999px;
-      background:rgba(20,21,27,.94);border:1px solid rgba(255,255,255,.14);color:#f4f4f7;
-      box-shadow:0 18px 46px -20px rgba(0,0,0,.82),inset 0 1px 0 rgba(255,255,255,.09);
-      font:300 13px 'Segoe UI',system-ui,sans-serif;font-synthesis:none;backdrop-filter:blur(18px) saturate(150%);
-      -webkit-backdrop-filter:blur(18px) saturate(150%);max-width:calc(100vw - 36px)}
-    .mk{width:18px;height:18px;flex:none;color:#9aa4ff}
-    input{width:220px;min-width:90px;background:rgba(255,255,255,.07);border:1px solid transparent;
-      border-radius:999px;color:inherit;font:inherit;padding:7px 12px;outline:none}
-    input::placeholder{color:#858894}
-    input:focus{border-color:rgba(154,164,255,.65);background:rgba(255,255,255,.1)}
-    .count{min-width:42px;text-align:center;color:#a9abb4;font-variant-numeric:tabular-nums;font-size:11px;font-weight:300}
-    button{border:0;width:27px;height:27px;border-radius:50%;background:transparent;color:#a9abb4;
-      cursor:pointer;display:grid;place-items:center;padding:0}
-    button svg{width:15px;height:15px;display:block}
-    button:hover{background:rgba(255,255,255,.12);color:#fff}
-    button:focus-visible{outline:2px solid #9aa4ff;outline-offset:1px}
-    ::selection{background:rgba(111,124,255,.45)}
-    @media (max-width:560px){input{width:120px}.bar{gap:4px;padding-left:9px}}
-    @media (prefers-reduced-motion:reduce){*{transition:none!important;animation:none!important}}
-  `;
-  try {
-    const sheet = new CSSStyleSheet();
-    sheet.replaceSync(css);
-    shadow.adoptedStyleSheets = [sheet];
-  } catch (_) {
-    const style = document.createElement('style');
-    style.textContent = css;
-    shadow.appendChild(style);
-  }
-  const bar = document.createElement('div');
-  bar.className = 'bar';
-  bar.setAttribute('role', 'search');
-  bar.setAttribute('aria-label', 'Find in page');
-  const svg = document.createElementNS('http://www.w3.org/2000/svg', 'svg');
-  svg.setAttribute('class', 'mk');
-  svg.setAttribute('viewBox', '4 6 22 22');
-  svg.setAttribute('aria-hidden', 'true');
-  const arc = document.createElementNS('http://www.w3.org/2000/svg', 'path');
-  arc.setAttribute('d', 'M6 25c1.4-9.4 6.4-15 11.4-15 3.4 0 5.4 2.3 5.4 5.6 0 4.8-3.9 9-8.8 9');
-  arc.setAttribute('fill', 'none');
-  arc.setAttribute('stroke', 'currentColor');
-  arc.setAttribute('stroke-width', '1.8');
-  arc.setAttribute('stroke-linecap', 'round');
-  const dot = document.createElementNS('http://www.w3.org/2000/svg', 'circle');
-  dot.setAttribute('cx', '22.6');
-  dot.setAttribute('cy', '9.2');
-  dot.setAttribute('r', '1.9');
-  dot.setAttribute('fill', 'currentColor');
-  svg.append(arc, dot);
-  const input = document.createElement('input');
-  input.id = 'alice-find-input';
-  input.type = 'text';
-  input.placeholder = 'Find in page';
-  input.spellcheck = false;
-  input.setAttribute('autocomplete', 'off');
-  input.setAttribute('aria-label', 'Find in page');
-  const count = document.createElement('span');
-  count.id = 'alice-find-count';
-  count.className = 'count';
-  count.setAttribute('aria-live', 'polite');
-  count.textContent = '0/0';
-  function makeButton(id, path, label) {
-    const button = document.createElement('button');
-    button.id = id;
-    button.type = 'button';
-    button.title = label;
-    button.setAttribute('aria-label', label);
-    const icon = document.createElementNS('http://www.w3.org/2000/svg', 'svg');
-    icon.setAttribute('viewBox', '0 0 24 24');
-    icon.setAttribute('aria-hidden', 'true');
-    const stroke = document.createElementNS('http://www.w3.org/2000/svg', 'path');
-    stroke.setAttribute('d', path);
-    stroke.setAttribute('fill', 'none');
-    stroke.setAttribute('stroke', 'currentColor');
-    stroke.setAttribute('stroke-width', '1.9');
-    stroke.setAttribute('stroke-linecap', 'round');
-    stroke.setAttribute('stroke-linejoin', 'round');
-    icon.appendChild(stroke);
-    button.appendChild(icon);
-    return button;
-  }
-  const previous = makeButton('alice-find-prev', 'M6 14.5l6-6 6 6', 'Previous match');
-  const next = makeButton('alice-find-next', 'M6 9.5l6 6 6-6', 'Next match');
-  const closeButton = makeButton('alice-find-close', 'M7 7l10 10M17 7L7 17', 'Close find');
-  bar.append(svg, input, count, previous, next, closeButton);
-  shadow.appendChild(bar);
-  const skip = 'script,style,noscript,textarea,select,option,[contenteditable="true"],[data-alice-find]';
-  let marks = [];
-  let active = -1;
-  let query = '';
-
-  function clearHighlights() {
-    for (const mark of marks) {
-      const parent = mark.parentNode;
-      if (!parent) continue;
-      parent.replaceChild(document.createTextNode(mark.textContent || ''), mark);
-      if (parent.normalize) parent.normalize();
-    }
-    marks = [];
-    active = -1;
-  }
-
-  function setActive(index) {
-    if (!marks.length) {
-      count.textContent = '0/0';
-      return;
-    }
-    active = (index + marks.length) % marks.length;
-    marks.forEach((mark, at) => {
-      const current = at === active;
-      mark.classList.toggle('current', current);
-      mark.style.background = current ? '#6f7cff' : 'rgba(111,124,255,.34)';
-      mark.style.color = current ? '#101116' : 'inherit';
-      mark.style.boxShadow = current ? '0 0 0 1px rgba(255,255,255,.18)' : 'none';
-    });
-    const mark = marks[active];
-    try { mark.scrollIntoView({ block: 'center', inline: 'nearest' }); } catch (_) {}
-    count.textContent = (active + 1) + '/' + marks.length;
-  }
-
-  function step(delta) {
-    if (marks.length) setActive(active + delta);
-  }
-
-  function search() {
-    clearHighlights();
-    query = input.value.trim();
-    if (!query) {
-      count.textContent = '0/0';
-      return;
-    }
-    const needle = query.toLocaleLowerCase();
-    const walker = document.createTreeWalker(document.body || document.documentElement, NodeFilter.SHOW_TEXT, {
-      acceptNode(node) {
-        if (!node.nodeValue || !node.nodeValue.trim()) return NodeFilter.FILTER_REJECT;
-        const parent = node.parentElement;
-        if (!parent || parent.closest(skip)) return NodeFilter.FILTER_REJECT;
-        return NodeFilter.FILTER_ACCEPT;
-      }
-    });
-    const nodes = [];
-    while (walker.nextNode()) nodes.push(walker.currentNode);
-    for (const node of nodes) {
-      const value = node.nodeValue;
-      const hay = value.toLocaleLowerCase();
-      const positions = [];
-      let at = 0;
-      while (at <= hay.length) {
-        const found = hay.indexOf(needle, at);
-        if (found < 0) break;
-        positions.push(found);
-        at = found + Math.max(needle.length, 1);
-      }
-      if (!positions.length) continue;
-      const fragment = document.createDocumentFragment();
-      let last = 0;
-      for (const position of positions) {
-        if (position > last) fragment.appendChild(document.createTextNode(value.slice(last, position)));
-        const mark = document.createElement('mark');
-        mark.className = 'alice-hit';
-        mark.style.cssText = 'background:rgba(111,124,255,.34);color:inherit;border-radius:4px;padding:0 2px;box-decoration-break:clone';
-        mark.textContent = value.slice(position, position + query.length);
-        fragment.appendChild(mark);
-        marks.push(mark);
-        last = position + query.length;
-      }
-      if (last < value.length) fragment.appendChild(document.createTextNode(value.slice(last)));
-      node.parentNode.replaceChild(fragment, node);
-    }
-    if (marks.length) setActive(0); else count.textContent = '0/0';
-  }
-
-  function open() {
-    if (!host.isConnected) document.documentElement.appendChild(host);
-    input.focus();
-    input.select();
-  }
-
-  function close() {
-    clearHighlights();
-    host.remove();
-    input.value = '';
-    count.textContent = '0/0';
-  }
-
-  input.addEventListener('input', search);
-  input.addEventListener('keydown', (event) => {
-    if (event.key === 'Escape') { event.preventDefault(); close(); }
-    else if (event.key === 'Enter') { event.preventDefault(); step(event.shiftKey ? -1 : 1); }
-  });
-  previous.addEventListener('click', () => step(-1));
-  next.addEventListener('click', () => step(1));
-  closeButton.addEventListener('click', close);
-  document.addEventListener('keydown', (event) => {
-    if (event.key === 'Escape' && host.isConnected) {
-      event.preventDefault();
-      close();
-      return;
-    }
-    if ((event.ctrlKey || event.metaKey) && event.key.toLowerCase() === 'f') {
-      event.preventDefault();
-      open();
-    }
-  }, true);
-  // The find bar is one closed shadow root, so the runtime check drives the
-  // same functions the buttons and key handlers use rather than poking at DOM.
-  window.__aliceFind = {
-    open,
-    close,
-    type(value) {
-      input.value = value;
-      input.dispatchEvent(new Event('input', { bubbles: true }));
-    },
-    next() { step(1); },
-    previous() { step(-1); },
-    state() {
-      return {
-        open: host.isConnected,
-        count: marks.length,
-        active,
-        query: input.value,
-        highlights: document.querySelectorAll('mark.alice-hit').length
-      };
-    }
-  };
-  open();
-})();
-"#;
-
-fn new_tab_html(engine: &SearchEngine) -> String {
-    let origin = alice_core::site_origin();
-    let mark = ALICE_MARK;
-    let action = escape_html(&engine.action());
-    let query_key = escape_html(engine.query_key);
-    let engine_name = escape_html(engine.name);
-    format!(
-        "<!doctype html><meta charset=\"utf-8\"><title>New Tab</title>\
-         <style>html,body{{height:100%;margin:0}}body{{background:radial-gradient(900px 620px at 50% -12%,#232a3c 0,#121216 60%);color:#f2f2f4;font-family:'Segoe UI Variable Display','Segoe UI',system-ui;font-weight:300;font-synthesis:none;display:grid;place-items:center;min-height:100vh}}\
-         main{{width:min(620px,86vw);text-align:center;padding:28px 0}}.brand{{display:flex;align-items:center;justify-content:center;gap:10px;margin-bottom:8px}}.logo{{display:grid;place-items:center;width:34px;height:34px;color:#9aa4ff;filter:drop-shadow(0 0 16px rgba(111,124,255,.4))}}.logo svg{{display:block;width:100%;height:100%}}\
-         .wordmark{{font-size:23px;font-weight:300;letter-spacing:.18em;color:#f2f2f4}}.tagline{{color:#9b9eab;font-size:13px;letter-spacing:.02em;margin:0 0 26px}}\
-         form{{display:flex;background:rgba(36,38,45,.82);border:1px solid rgba(255,255,255,.1);border-radius:999px;padding:5px 5px 5px 18px;box-shadow:0 18px 48px -24px rgba(0,0,0,.85),inset 0 1px 0 rgba(255,255,255,.05)}}input{{flex:1;min-width:0;background:transparent;border:0;outline:0;color:#f2f2f4;font:300 15px 'Segoe UI',system-ui;padding:9px 4px}}input::placeholder{{color:#7d808a}}\
-         button{{background:linear-gradient(150deg,#8792ff,#5d6cff);color:#0f1015;border:0;border-radius:999px;padding:0 19px;font:300 13px 'Segoe UI',system-ui;cursor:pointer;box-shadow:0 8px 20px -12px rgba(111,124,255,.85)}}button:hover{{filter:brightness(1.08)}}\
-         .links{{margin-top:22px;display:flex;gap:8px;justify-content:center;flex-wrap:wrap;font-size:12.5px}}a{{color:#9b9eab;text-decoration:none;padding:7px 14px;border-radius:999px;border:1px solid rgba(255,255,255,.08);background:rgba(255,255,255,.02);transition:background .2s,color .2s}}a:hover{{color:#f2f2f4;background:rgba(255,255,255,.07)}}\
-         .engine{{margin-top:16px;color:#6f7280;font-size:11px;letter-spacing:.08em;text-transform:uppercase}}\
-         :focus-visible{{outline:2px solid #9aa4ff;outline-offset:3px}}@media (prefers-reduced-motion:reduce){{*{{transition:none!important;animation:none!important}}}}\
-         </style><main><div class=\"brand\"><span class=\"logo\">{mark}</span><span class=\"wordmark\">alice</span></div><p class=\"tagline\">Nothing between you and the page.</p>\
-         <form action=\"{action}\" method=\"get\"><input name=\"{query_key}\" autofocus placeholder=\"Search or enter an address\" aria-label=\"Search\"><button>Search</button></form>\
-         <div class=\"links\"><a href=\"{origin}\">Alice</a><a href=\"https://github.com/fuvji/alice\">GitHub</a></div>\
-         <div class=\"engine\">Searching with {engine_name}</div></main>"
-    )
-}
 
 fn reset_log() {
     if std::env::var_os("ALICE_TRACE").is_none() {
@@ -752,14 +490,12 @@ fn history_path() -> PathBuf {
 
 struct Preferences {
     settings: Settings,
-    show_books: bool,
     engine_key: String,
 }
 
 fn load_preferences() -> Preferences {
     let mut prefs = Preferences {
         settings: Settings::strict(),
-        show_books: true,
         engine_key: "ddg".to_string(),
     };
     let Ok(text) = fs::read_to_string(settings_path()) else {
@@ -777,7 +513,6 @@ fn load_preferences() -> Preferences {
             "https_upgrade" => prefs.settings.https_upgrade = on,
             "strict_referrer" => prefs.settings.strict_referrer = on,
             "ephemeral" => prefs.settings.ephemeral = on,
-            "bookmarks_bar" => prefs.show_books = on,
             "search_engine" => prefs.engine_key = value.to_ascii_lowercase(),
             _ => {}
         }
@@ -785,18 +520,17 @@ fn load_preferences() -> Preferences {
     prefs
 }
 
-fn save_preferences(settings: Settings, show_books: bool, engine_key: &str) {
+fn save_preferences(settings: Settings, engine_key: &str) {
     let _ = fs::create_dir_all(app_dir());
     let _ = fs::write(
         settings_path(),
         format!(
-            "block_ads={}\nstrip_trackers={}\nhttps_upgrade={}\nstrict_referrer={}\nephemeral={}\nbookmarks_bar={}\nsearch_engine={}\n",
+            "block_ads={}\nstrip_trackers={}\nhttps_upgrade={}\nstrict_referrer={}\nephemeral={}\nsearch_engine={}\n",
             settings.block_ads as u8,
             settings.strip_trackers as u8,
             settings.https_upgrade as u8,
             settings.strict_referrer as u8,
             settings.ephemeral as u8,
-            show_books as u8,
             engine_key,
         ),
     );
@@ -982,35 +716,6 @@ fn internal_title(page: &str) -> &'static str {
     }
 }
 
-/// Quote a string for a JavaScript literal. `<` is escaped so an injected
-/// stylesheet can never close a script context.
-fn js_string(value: &str) -> String {
-    let mut out = String::with_capacity(value.len() + 2);
-    out.push('"');
-    for ch in value.chars() {
-        match ch {
-            '"' => out.push_str("\\\""),
-            '\\' => out.push_str("\\\\"),
-            '\n' => out.push_str("\\n"),
-            '\r' => out.push_str("\\r"),
-            '\t' => out.push_str("\\t"),
-            '\u{2028}' => out.push_str("\\u2028"),
-            '\u{2029}' => out.push_str("\\u2029"),
-            '<' => out.push_str("\\u003c"),
-            ch => out.push(ch),
-        }
-    }
-    out.push('"');
-    out
-}
-
-fn cosmetic_script(css: &str) -> String {
-    format!(
-        "(()=>{{const s=document.createElement('style');s.textContent={};document.documentElement.appendChild(s);}})()",
-        js_string(css)
-    )
-}
-
 /// Apply a toggle or action from the settings page. The click cancels the
 /// navigation and re-renders the internal page in place, so the settings tab
 /// never turns into a failed `alice:` load.
@@ -1027,7 +732,6 @@ unsafe fn apply_settings_command(app: &mut App, index: usize, uri: &str) {
             app.settings.strict_referrer = !app.settings.strict_referrer
         }
         ("toggle", "ephemeral") => app.settings.ephemeral = !app.settings.ephemeral,
-        ("toggle", "bookmarks_bar") => app.show_books = !app.show_books,
         ("engine", "next") => {
             app.engine_key = next_engine(&app.engine_key).key.to_string();
         }
@@ -1038,7 +742,7 @@ unsafe fn apply_settings_command(app: &mut App, index: usize, uri: &str) {
         ("clear", "cache") => app.session.wipe(),
         _ => return,
     }
-    save_preferences(app.settings, app.show_books, &app.engine_key);
+    save_preferences(app.settings, &app.engine_key);
     app.session = Session::new(app.settings);
     if let Some(active) = active_index(app) {
         if let Some(url) = Url::parse(&app.tabs[active].url) {
@@ -1061,114 +765,6 @@ unsafe fn apply_settings_command(app: &mut App, index: usize, uri: &str) {
     InvalidateRect(app.hwnd, ptr::null(), 1);
 }
 
-fn toggle_row(label: &str, detail: &str, key: &str, on: bool) -> String {
-    format!(
-        "<a class=\"row\" href=\"alice:settings?toggle={}\"><span class=\"copy\"><span class=\"label\">{}</span><small>{}</small></span><span class=\"switch{}\"><i></i></span></a>",
-        key,
-        escape_html(label),
-        escape_html(detail),
-        if on { " on" } else { "" },
-    )
-}
-
-fn page_shell(title: &str, body: &str) -> String {
-    let mark = ALICE_MARK;
-    format!(
-        "<!doctype html><meta charset=\"utf-8\"><title>{title}</title>\
-         <style>html,body{{margin:0;background:radial-gradient(900px 620px at 18% -18%,#252f48 0,#17171a 55%);color:#f2f2f4;font-family:'Segoe UI Variable Display','Segoe UI',system-ui;font-weight:300;font-synthesis:none;min-height:100%}}\
-         main{{max-width:820px;margin:0 auto;padding:48px 28px 84px}}.brand{{display:flex;align-items:center;gap:11px;margin-bottom:46px;color:#9aa4ff}}.brand>span{{display:inline-flex}}.brand svg{{width:28px;height:28px;filter:drop-shadow(0 0 14px rgba(111,124,255,.4))}}.brand .name{{font-size:18px;font-weight:300;letter-spacing:.16em;color:#f2f2f4}}.brand .crumb{{margin-left:auto;color:#686b75;font-size:12px;letter-spacing:.04em}}\
-         h1{{font-size:34px;font-weight:300;letter-spacing:-.015em;margin:0 0 8px}}h2{{font-size:11px;font-weight:300;text-transform:uppercase;letter-spacing:.14em;color:#9aa4ff;margin:32px 0 10px}}\
-         .sub{{color:#a9abb4;font-size:13.5px;line-height:1.65;margin:0 0 28px}}.sub code{{color:#c8ccff;background:rgba(255,255,255,.06);padding:2px 7px;border-radius:8px}}\
-         a{{color:#aeb6ff;text-decoration:none}}a:hover{{color:#fff;text-decoration:underline;text-underline-offset:3px}}\
-         ul{{list-style:none;padding:0;margin:0;display:flex;flex-direction:column;gap:9px}}li{{background:rgba(255,255,255,.035);border:1px solid rgba(255,255,255,.075);border-radius:18px;padding:15px 18px;transition:background .2s,border-color .2s}}li:hover{{background:rgba(255,255,255,.065);border-color:rgba(154,164,255,.25)}}\
-         li a{{font-size:15px}}li .u{{display:block;color:#747781;font-size:12px;margin-top:5px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}}\
-         .empty{{color:#a9abb4;padding:22px;border-radius:18px;background:rgba(255,255,255,.03);border:1px solid rgba(255,255,255,.06)}}\
-         .on{{color:#8ee6a8}} .off{{color:#ff9d9d}} :focus-visible{{outline:2px solid #9aa4ff;outline-offset:3px}}\
-         .rows{{display:flex;flex-direction:column;gap:2px;border:1px solid rgba(255,255,255,.07);border-radius:22px;overflow:hidden;background:rgba(255,255,255,.025)}}\
-         a.row,.row{{display:flex;align-items:center;gap:18px;padding:14px 18px;color:inherit;text-decoration:none;border-bottom:1px solid rgba(255,255,255,.055);transition:background .18s ease}}\
-         a.row:last-child,.row:last-child{{border-bottom:0}}a.row:hover{{background:rgba(255,255,255,.055);text-decoration:none}}\
-         .row .copy{{display:flex;flex-direction:column;gap:2px;min-width:0}}.row .label{{font-weight:300;font-size:14px}}.row small{{color:#8c8f9b;font-size:12px;line-height:1.45}}.row .value{{margin-left:auto;color:#b4b7c3;font-size:13px;white-space:nowrap}}\
-         .switch{{margin-left:auto;flex:none;width:38px;height:22px;border-radius:999px;background:rgba(255,255,255,.12);position:relative;transition:background .2s ease}}\
-         .switch i{{position:absolute;left:3px;top:3px;width:16px;height:16px;border-radius:50%;background:#b9bcc8;transition:transform .2s ease,background .2s ease}}\
-         .switch.on{{background:rgba(124,140,255,.85)}}.switch.on i{{transform:translateX(16px);background:#fff}}\
-         .stats{{display:grid;grid-template-columns:repeat(4,1fr);gap:10px}}.stat{{padding:15px 18px;border-radius:18px;background:rgba(255,255,255,.035);border:1px solid rgba(255,255,255,.07)}}\
-         .stat span{{display:block;font-size:10.5px;letter-spacing:.1em;text-transform:uppercase;color:#7f828e}}.stat .v{{display:block;font-weight:200;font-size:23px;letter-spacing:-.03em;margin-top:3px;font-variant-numeric:tabular-nums}}.host{{color:#f2f2f4;font-weight:300}}\
-         .actions{{display:flex;gap:8px;flex-wrap:wrap;margin-top:14px}}.mini{{font-size:12.5px;color:#c9cdd8;padding:9px 15px;border-radius:999px;border:1px solid rgba(255,255,255,.1);background:rgba(255,255,255,.04);text-decoration:none}}\
-         .mini:hover{{background:rgba(255,255,255,.09);color:#fff;text-decoration:none}}\
-         @media (max-width:560px){{.stats{{grid-template-columns:1fr 1fr}}}}\
-         @media (prefers-reduced-motion:reduce){{*{{transition:none!important;animation:none!important}}}}\
-         </style>\
-         <main><div class=\"brand\"><span>{mark}</span><span class=\"name\">alice</span><span class=\"crumb\">{title}</span></div><h1>{title}</h1><div class=\"sub\">{}</div>{body}</main>",
-        escape_html(&format!("{} / {}", alice_core::CODENAME, alice_core::VERSION)),
-    )
-}
-
-fn internal_page_html(app: &App, page: &str) -> String {
-    match page {
-        "alice:bookmarks" => {
-            let mut list = String::new();
-            for bookmark in &app.bookmarks {
-                list.push_str(&format!(
-                    "<li><a href=\"{}\">{}</a><span class=\"u\">{}</span></li>",
-                    escape_html(&bookmark.url),
-                    escape_html(&bookmark.title),
-                    escape_html(&bookmark.url),
-                ));
-            }
-            let body = if list.is_empty() {
-                "<div class=\"empty\">No bookmarks yet. Open a page and press the star button in the toolbar.</div>".to_string()
-            } else {
-                format!("<ul>{list}</ul>")
-            };
-            page_shell("Bookmarks", &body)
-        }
-        "alice:history" => {
-            let mut list = String::new();
-            for entry in &app.history {
-                list.push_str(&format!(
-                    "<li><a href=\"{}\">{}</a><span class=\"u\">{}</span></li>",
-                    escape_html(&entry.url),
-                    escape_html(&entry.title),
-                    escape_html(&entry.url),
-                ));
-            }
-            let body = if list.is_empty() {
-                "<div class=\"empty\">No history yet. Pages you visit are listed here, newest first.</div>".to_string()
-            } else {
-                format!("<ul>{list}</ul>")
-            };
-            page_shell("History", &body)
-        }
-        "alice:settings" => {
-            let stats = app.session.filter_stats();
-            let counters = app.session.stats();
-            let current = engine(&app.engine_key);
-            let body = format!(
-                "<h2>Search</h2><div class=\"rows\"><a class=\"row\" href=\"alice:settings?engine=next\"><span class=\"copy\"><span class=\"label\">Default search engine</span><small>Used by the address bar and New Tab. Type !g, !gh, !w or !yt for one-off bangs.</small></span><span class=\"value\">{}</span></a></div>\
-                 <h2>Protection</h2><div class=\"rows\">{}{}{}{}{}</div>\
-                 <h2>Interface</h2><div class=\"rows\">{}</div>\
-                 <h2>Session</h2><div class=\"stats\"><div class=\"stat\"><span>Host rules</span><span class=\"v\">{}</span></div><div class=\"stat\"><span>Site rules</span><span class=\"v\">{}</span></div><div class=\"stat\"><span>Blocked</span><span class=\"v\">{}</span></div><div class=\"stat\"><span>Requests</span><span class=\"v\">{}</span></div></div>\
-                 <div class=\"actions\"><a class=\"mini\" href=\"alice:settings?clear=history\">Clear history</a><a class=\"mini\" href=\"alice:settings?clear=cache\">Wipe session cache</a></div>\
-                 <h2>Where</h2><p class=\"sub\">Everything local to this Windows account under <code>%LOCALAPPDATA%\\Alice</code> — {} bookmarks, {} history entries. The profile is erased on every launch while <span class=\"label\">Erase session data</span> is on. WebView2 cannot load Chromium extensions, so uBlock Origin's host, privacy, badware, annoyances and cosmetic rules are compiled into the engine. Requests lose client hints and cross-site referrers, and hidden tabs sleep after a short idle time.</p>",
-                escape_html(current.name),
-                toggle_row("Block ads, trackers & telemetry", "uBlock Origin host rules answer before a socket opens; site rules hide cookie notices and overlays.", "block_ads", app.settings.block_ads),
-                toggle_row("Upgrade links to HTTPS", "Plain HTTP is rewritten before the request leaves the app.", "https_upgrade", app.settings.https_upgrade),
-                toggle_row("Strip tracking parameters", "utm_*, fbclid, gclid and 53 other identifiers are removed in place.", "strip_trackers", app.settings.strip_trackers),
-                toggle_row("Withhold cross-site referrers", "Other sites never learn which page sent you.", "strict_referrer", app.settings.strict_referrer),
-                toggle_row("Erase session data", "Cookies, cache and storage are deleted before each launch.", "ephemeral", app.settings.ephemeral),
-                toggle_row("Bookmarks bar", "A compact Helium-style strip under the toolbar.", "bookmarks_bar", app.show_books),
-                stats.rules,
-                stats.site_cosmetic,
-                counters.blocked,
-                counters.requests,
-                app.bookmarks.len(),
-                app.history.len(),
-            );
-            page_shell("Settings", &body)
-        }
-        _ => page_shell("Alice", "<div class=\"empty\">Unknown internal page.</div>"),
-    }
-}
 
 unsafe fn open_internal(app: &mut App, page: &str) {
     let id = new_tab(app, page.to_string(), true);
@@ -1178,7 +774,7 @@ unsafe fn open_internal(app: &mut App, page: &str) {
 }
 
 fn save_settings_action(app: &mut App) {
-    save_preferences(app.settings, app.show_books, &app.engine_key);
+    save_preferences(app.settings, &app.engine_key);
     app.session = Session::new(app.settings);
     if let Some(index) = active_index(app) {
         if let Some(url) = Url::parse(&app.tabs[index].url) {
@@ -1211,7 +807,6 @@ unsafe fn show_app_menu(app: &mut App) {
     );
     add(MENU_BOOKMARKS, "Bookmarks");
     add(MENU_HISTORY, "History");
-    add(MENU_TOGGLE_BOOKS, "Bookmarks bar");
     unsafe { AppendMenuW(menu, MF_SEPARATOR, 0, ptr::null()) };
     add(MENU_ZOOM_IN, "Zoom in");
     add(MENU_ZOOM_OUT, "Zoom out");
@@ -1226,9 +821,6 @@ unsafe fn show_app_menu(app: &mut App) {
     add(MENU_CLEAR_HISTORY, "Clear history");
     add(MENU_ABOUT, "About Alice");
     unsafe {
-        if app.show_books {
-            CheckMenuItem(menu, MENU_TOGGLE_BOOKS as u32, MF_CHECKED);
-        }
         if app.settings.block_ads {
             CheckMenuItem(menu, MENU_TOGGLE_ADS as u32, MF_CHECKED);
         }
@@ -1278,7 +870,6 @@ unsafe fn handle_menu_command(app: &mut App, command: usize) {
         MENU_BOOKMARK => toggle_bookmark(app),
         MENU_BOOKMARKS => open_internal(app, "alice:bookmarks"),
         MENU_HISTORY => open_internal(app, "alice:history"),
-        MENU_TOGGLE_BOOKS => toggle_books_bar(app),
         MENU_UPDATE => {
             new_tab(
                 app,
@@ -1313,13 +904,13 @@ unsafe fn handle_menu_command(app: &mut App, command: usize) {
     }
 }
 
-/// The bookmarks strip is drawn by the same paint pass that owns the tabs, so
-/// it never adds a child window or a layout pass of its own.
+/// The always-on bookmarks bar is drawn by the same paint pass that owns the
+/// tabs, so it never adds a child window or a layout pass of its own.
 fn book_hits(app: &App, width: i32) -> Vec<BookHit> {
     let pad = scaled(app, PAD);
     let gap = scaled(app, 6);
     let top = scaled(app, TABS + TOOLBAR + 5);
-    let bottom = top + scaled(app, BOOKS - 11);
+    let bottom = top + scaled(app, BOOKS - 10);
     let mut hits = Vec::with_capacity(app.bookmarks.len());
     let mut x = pad;
     for bookmark in app.bookmarks.iter().take(24) {
@@ -1328,8 +919,8 @@ fn book_hits(app: &App, width: i32) -> Vec<BookHit> {
         } else {
             &bookmark.title
         };
-        let text_width = label.chars().count() as i32 * scaled(app, 7);
-        let item_width = (text_width + scaled(app, 22)).clamp(scaled(app, 58), scaled(app, 190));
+        let text_width = label.chars().count() as i32 * scaled(app, 8);
+        let item_width = (text_width + scaled(app, 38)).clamp(scaled(app, 76), scaled(app, 204));
         if x + item_width > width - pad {
             break;
         }
@@ -1341,6 +932,7 @@ fn book_hits(app: &App, width: i32) -> Vec<BookHit> {
                 bottom,
             },
             url: bookmark.url.clone(),
+            label: label.to_string(),
         });
         x += item_width + gap;
     }
@@ -1361,15 +953,6 @@ unsafe fn bookmark_click(app: &mut App, x: i32, y: i32, width: i32) {
             navigate_url(app, &url);
             return;
         }
-    }
-}
-
-unsafe fn toggle_books_bar(app: &mut App) {
-    app.show_books = !app.show_books;
-    save_preferences(app.settings, app.show_books, &app.engine_key);
-    unsafe {
-        layout(app);
-        InvalidateRect(app.hwnd, ptr::null(), 1);
     }
 }
 
@@ -1569,13 +1152,7 @@ unsafe fn layout(app: &mut App) {
         if !controller.is_null() {
             let bounds = RECT {
                 left: 0,
-                top: tabs
-                    + toolbar
-                    + if app.show_books {
-                        scaled(app, BOOKS)
-                    } else {
-                        0
-                    },
+                top: tabs + toolbar + scaled(app, BOOKS),
                 right: client.right,
                 bottom: client.bottom,
             };
@@ -1639,16 +1216,22 @@ unsafe fn paint(hwnd: HWND) {
     FillRect(dc, &line, app.brush_line);
 
     let bar = toolbar_layout(app, client.right);
-    // A one-pixel rounded outline behind the edit makes the address pill read
-    // clearly against the toolbar; the edit's own rounded region leaves it visible.
+    // A rounded outline sits behind the edit, which has its own rounded region;
+    // the ring doubles in accent when the search bar has keyboard focus.
     if !app.edit.is_null() {
+        let ring = if app.edit_focused { 2 } else { 1 };
         let outline = RECT {
-            left: bar.edit.left - 1,
-            top: bar.edit.top - 1,
-            right: bar.edit.right + 1,
-            bottom: bar.edit.bottom + 1,
+            left: bar.edit.left - ring,
+            top: bar.edit.top - ring,
+            right: bar.edit.right + ring,
+            bottom: bar.edit.bottom + ring,
         };
-        fill_round(dc, &outline, app.brush_line, scaled(app, FIELD) / 2 + 1);
+        let brush = if app.edit_focused {
+            app.brush_accent
+        } else {
+            app.brush_line
+        };
+        fill_round(dc, &outline, brush, scaled(app, FIELD) / 2 + ring);
     }
     for (tool, icon) in [
         (Tool::Back, Icon::Back),
@@ -1686,75 +1269,70 @@ unsafe fn paint(hwnd: HWND) {
         icons::draw(dc, icon, &rect, color);
     }
 
-    if app.show_books {
-        let books_bar = RECT {
-            left: 0,
-            top: tabs + toolbar,
-            right: client.right,
-            bottom: tabs + toolbar + scaled(app, BOOKS),
-        };
-        FillRect(dc, &books_bar, app.brush_books);
-        let footer = RECT {
-            left: 0,
-            top: books_bar.bottom - 1,
-            right: client.right,
+    let books_bar = RECT {
+        left: 0,
+        top: tabs + toolbar,
+        right: client.right,
+        bottom: tabs + toolbar + scaled(app, BOOKS),
+    };
+    FillRect(dc, &books_bar, app.brush_books);
+    let footer = RECT {
+        left: 0,
+        top: books_bar.bottom - 1,
+        right: client.right,
+        bottom: books_bar.bottom,
+    };
+    FillRect(dc, &footer, app.brush_line);
+
+    let books = book_hits(app, client.right);
+    let old_font = SelectObject(dc, app.font_ui as *mut c_void);
+    SetBkMode(dc, 1);
+    if books.is_empty() {
+        let hint = wide("Bookmark a page with Ctrl+D to pin it here");
+        let mut hint_rect = RECT {
+            left: scaled(app, PAD) + 10,
+            top: books_bar.top,
+            right: client.right - scaled(app, PAD),
             bottom: books_bar.bottom,
         };
-        FillRect(dc, &footer, app.brush_line);
-
-        let books = book_hits(app, client.right);
-        let old_font = SelectObject(dc, app.font_ui as *mut c_void);
-        SetBkMode(dc, 1);
-        if books.is_empty() {
-            let hint = wide("Bookmark a page with Ctrl+D to pin it here");
-            let mut hint_rect = RECT {
-                left: scaled(app, PAD) + 6,
-                top: books_bar.top,
-                right: client.right - scaled(app, PAD),
-                bottom: books_bar.bottom,
+        SetTextColor(dc, TEXT_DIM);
+        DrawTextW(
+            dc,
+            hint.as_ptr(),
+            -1,
+            &mut hint_rect,
+            DT_LEFT | DT_VCENTER | DT_SINGLELINE,
+        );
+    } else {
+        for hit in &books {
+            fill_round(dc, &hit.rect, app.brush_button, scaled(app, 11));
+            let dot = scaled(app, 4);
+            let middle = (hit.rect.top + hit.rect.bottom) / 2;
+            let dot_rect = RECT {
+                left: hit.rect.left + scaled(app, 11),
+                top: middle - dot / 2,
+                right: hit.rect.left + scaled(app, 11) + dot,
+                bottom: middle - dot / 2 + dot,
             };
-            SetTextColor(dc, TEXT_DIM);
+            fill_round(dc, &dot_rect, app.brush_accent, dot / 2 + 1);
+            let text = wide(&hit.label);
+            let mut text_rect = RECT {
+                left: hit.rect.left + scaled(app, 22),
+                top: hit.rect.top,
+                right: hit.rect.right - scaled(app, 9),
+                bottom: hit.rect.bottom,
+            };
+            SetTextColor(dc, TEXT);
             DrawTextW(
                 dc,
-                hint.as_ptr(),
+                text.as_ptr(),
                 -1,
-                &mut hint_rect,
-                DT_LEFT | DT_VCENTER | DT_SINGLELINE,
+                &mut text_rect,
+                DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS,
             );
-        } else {
-            for hit in &books {
-                fill_round(dc, &hit.rect, app.brush_button, scaled(app, 10));
-                let label = app
-                    .bookmarks
-                    .iter()
-                    .find(|bookmark| bookmark.url == hit.url)
-                    .map(|bookmark| {
-                        if bookmark.title.is_empty() {
-                            bookmark.url.clone()
-                        } else {
-                            bookmark.title.clone()
-                        }
-                    })
-                    .unwrap_or_else(|| hit.url.clone());
-                let text = wide(&label);
-                let mut text_rect = RECT {
-                    left: hit.rect.left + scaled(app, 9),
-                    top: hit.rect.top,
-                    right: hit.rect.right - scaled(app, 7),
-                    bottom: hit.rect.bottom,
-                };
-                SetTextColor(dc, TEXT);
-                DrawTextW(
-                    dc,
-                    text.as_ptr(),
-                    -1,
-                    &mut text_rect,
-                    DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS,
-                );
-            }
         }
-        SelectObject(dc, old_font);
     }
+    SelectObject(dc, old_font);
 
     let (hits, new_tab) = tab_hits(app, client.right);
     let active = active_id(app);
@@ -1766,15 +1344,15 @@ unsafe fn paint(hwnd: HWND) {
         if is_active {
             let tab_fill = RECT {
                 left: hit.rect.left + 2,
-                top: hit.rect.top + 4,
+                top: hit.rect.top + 3,
                 right: hit.rect.right - 2,
-                bottom: hit.rect.bottom - 2,
+                bottom: hit.rect.bottom - 3,
             };
-            fill_round(dc, &tab_fill, app.brush_button, scaled(app, 10));
+            fill_round(dc, &tab_fill, app.brush_button, scaled(app, 9));
             let underline = RECT {
-                left: hit.rect.left + 12,
+                left: hit.rect.left + 14,
                 top: hit.rect.bottom - 4,
-                right: hit.rect.right - 12,
+                right: hit.rect.right - 14,
                 bottom: hit.rect.bottom - 1,
             };
             fill_round(dc, &underline, app.brush_accent, scaled(app, 2));
@@ -2052,11 +1630,9 @@ unsafe fn tab_click(x: i32, y: i32) {
     let mut client: RECT = std::mem::zeroed();
     GetClientRect(app.hwnd, &mut client);
     if y >= tabs {
-        if app.show_books {
-            let books_top = tabs + scaled(app, TOOLBAR);
-            if y >= books_top && y < books_top + scaled(app, BOOKS) {
-                bookmark_click(app, x, y, client.right);
-            }
+        let books_top = tabs + scaled(app, TOOLBAR);
+        if y >= books_top && y < books_top + scaled(app, BOOKS) {
+            bookmark_click(app, x, y, client.right);
         }
         return;
     }
@@ -2367,7 +1943,11 @@ unsafe fn focus_address(app: &App) {
 unsafe fn show_address(app: &App, url: &str) {
     unsafe {
         if url.is_empty() {
-            set_text(app.edit, ADDRESS_HINT);
+            // Keep a focused, cleared bar empty: writing the hint into it would
+            // turn the placeholder into real text that the next keystroke edits.
+            if !app.edit_focused {
+                set_text(app.edit, ADDRESS_HINT);
+            }
         } else {
             set_text(app.edit, url);
         }
@@ -2410,7 +1990,12 @@ unsafe fn close_active(app: &mut App, deferred: bool) {
 unsafe fn restore_address(app: &App) {
     if let Some(index) = active_index(app) {
         let url = app.tabs[index].url.clone();
-        show_address(app, &url);
+        if url.is_empty() {
+            // Esc on a New Tab clears a typed query instead of leaving it there.
+            set_text(app.edit, if app.edit_focused { "" } else { ADDRESS_HINT });
+        } else {
+            show_address(app, &url);
+        }
     }
 }
 
@@ -2445,10 +2030,6 @@ unsafe fn handle_shortcut(app: &mut App, key: i32, page_focus: bool) -> bool {
         } else {
             open_internal(app, "alice:bookmarks");
         }
-        return true;
-    }
-    if ctrl && shift && key == 0x42 {
-        toggle_books_bar(app);
         return true;
     }
     if ctrl && (key == 0xBB || key == 0x6B) {
@@ -2557,14 +2138,21 @@ unsafe extern "system" fn edit_proc(hwnd: HWND, msg: u32, w: WPARAM, l: LPARAM) 
                 set_text(hwnd, "");
             }
             SendMessageW(hwnd, EM_SETSEL, 0, -1);
+            if !APP.is_null() {
+                let app = app();
+                app.edit_focused = true;
+                InvalidateRect(app.hwnd, ptr::null(), 0);
+            }
         }
         if msg == WM_KILLFOCUS && !APP.is_null() {
             let app = app();
+            app.edit_focused = false;
             if get_text(hwnd).is_empty()
                 && active_index(app).map_or(true, |index| app.tabs[index].url.is_empty())
             {
                 set_text(hwnd, ADDRESS_HINT);
             }
+            InvalidateRect(app.hwnd, ptr::null(), 0);
         }
         result
     }
@@ -2581,9 +2169,10 @@ unsafe fn navigate_from_edit(app: &mut App) {
         "alice:bookmarks" | "alice:history" | "alice:settings"
     ) {
         open_internal(app, typed);
+        focus_page(app);
         return;
     }
-    let Some(resolution) = resolve_with(&input, engine(&app.engine_key)) else {
+    let Some(resolution) = resolve_with(typed, engine(&app.engine_key)) else {
         return;
     };
     let url = match resolution {
@@ -2591,6 +2180,20 @@ unsafe fn navigate_from_edit(app: &mut App) {
         Resolution::Search { url, .. } => url,
     };
     navigate_url(app, &url);
+    focus_page(app);
+}
+
+/// Hand keyboard focus back to the page after a search or address jump, so
+/// typing and scrolling reach the document instead of staying in the bar.
+unsafe fn focus_page(app: &App) {
+    let controller = active_index(app)
+        .map(|index| app.tabs[index].controller)
+        .unwrap_or(ptr::null_mut());
+    if controller.is_null() {
+        unsafe { SetFocus(app.hwnd) };
+    } else {
+        unsafe { webview2::controller_move_focus(controller, 0) };
+    }
 }
 
 unsafe fn navigate_url(app: &mut App, url: &Url) {
@@ -2620,11 +2223,7 @@ unsafe fn navigate_url(app: &mut App, url: &Url) {
 }
 
 unsafe fn show_blocked(app: &mut App, index: usize, host: &str) {
-    let host = escape_html(host);
-    let body = format!(
-        "<h2>Alice policy</h2><div class=\"empty\"><span class=\"host\">{host}</span> matches Alice's tracker, ad or telemetry filter set. Nothing was requested from it.<br><br>Type another address above, or press Reload to try again.</div>"
-    );
-    let html = page_shell("Blocked", &body);
+    let html = blocked_html(host);
     app.tabs[index].title = "Blocked".to_string();
     if active_index(app) == Some(index) {
         update_window_title(app);
@@ -2633,13 +2232,6 @@ unsafe fn show_blocked(app: &mut App, index: usize, host: &str) {
     if !core.is_null() {
         webview2::core_navigate_to_string(core, &html);
     }
-}
-
-fn escape_html(text: &str) -> String {
-    text.replace('&', "&amp;")
-        .replace('<', "&lt;")
-        .replace('>', "&gt;")
-        .replace('"', "&quot;")
 }
 
 unsafe fn get_text(hwnd: HWND) -> String {
@@ -3062,7 +2654,9 @@ unsafe extern "system" fn on_event(
                 if !source.is_empty() && source != "about:blank" {
                     app.tabs[index].url = source.clone();
                     if is_active {
-                        show_address(app, &source);
+                        if !app.edit_focused {
+                            show_address(app, &source);
+                        }
                         update_star(app);
                     }
                     InvalidateRect(app.hwnd, ptr::null(), 1);

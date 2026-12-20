@@ -7,6 +7,7 @@
 
 use std::ffi::c_void;
 
+use super::pages::{js_string, FIND_SCRIPT};
 use super::*;
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -166,7 +167,7 @@ pub(super) unsafe fn inject(app: &mut App, core: *mut c_void) {
     };
     app.check.ready = true;
     if app.check.mode == Check::Find {
-        unsafe { webview2::core_execute_script(core, super::FIND_SCRIPT) };
+        unsafe { webview2::core_execute_script(core, FIND_SCRIPT) };
     }
     unsafe { webview2::core_execute_script(core, script) };
 }

@@ -69,14 +69,19 @@ and show a soft circular fill on hover or press. The window uses DWM rounded
 corners and a caption color that matches the dark chrome where Windows 11
 supports it. Chrome type is Segoe UI Light (`FW_LIGHT`); internal pages and
 the find bar use weight 300 (200 for display numbers) with `font-synthesis`
-disabled, so no view ever renders bold. A compact bookmarks strip sits under
-the toolbar and is one more painted hit region, not another child window.
+disabled, so no view ever renders bold. An always-on bookmarks bar sits under
+the toolbar and is one more painted hit region, not another child window. The
+address pill draws an accent ring while the edit has keyboard focus, keeps
+typed text when a page changes source meanwhile, and moves focus back to the
+page after a search or address jump.
 
 The window code is split by concern: `crates/alice-app/src/app.rs` owns the
 frame, tabs and events; `app/check.rs` holds the isolated runtime check modes
-(`--find-check`, `--cosmetic-check`, `--idle-check`); `icons.rs` draws the
-toolbar glyphs. The check modes share the normal window and event path and add
-only their scripts, timers and result files.
+(`--find-check`, `--cosmetic-check`, `--idle-check`); `app/pages.rs` holds the
+embedded HTML/CSS/JS templates for the find bar, New Tab, the internal
+`alice:` pages and the blocked page; `icons.rs` draws the toolbar glyphs. The
+check modes share the normal window and event path and add only their scripts,
+timers and result files.
 
 There are two keyboard paths. Window and address-bar keys go through `WM_KEYDOWN`
 and the edit subclass. Page-focused keys go through
@@ -137,8 +142,8 @@ reports the observed state through the document title; a native handler writes
 that JSON and closes the isolated run. `scripts/test-find.ps1` asserts it.
 
 The window owns one `Session`, shared by every tab. Bookmarks (☆/Ctrl+D),
-history (`Ctrl+H`), the native ⋮ menu, protection toggles, the bookmarks strip
-and zoom are app state; bookmarks, history and settings are written to
+history (`Ctrl+H`), the native ⋮ menu, protection toggles, the always-on
+bookmarks bar and zoom are app state; bookmarks, history and settings are written to
 `%LOCALAPPDATA%\Alice` and reloaded on the next launch. Internal
 `alice:bookmarks`, `alice:history` and `alice:settings` pages use the same
 controller and are rendered with `NavigateToString`. Settings switches are
@@ -298,8 +303,8 @@ engine. That means:
   visible for a frame on slow pages.
 - There is no password manager, sync, private mode or download manager, and
   WebView2 cannot load arbitrary Chromium extensions.
-- Zoom, five protection switches, ephemeral-profile control and the bookmarks
-  strip are available; there is no full settings surface for every WebView2
+- Zoom, five protection switches, ephemeral-profile control and the always-on
+  bookmarks bar are available; there is no full settings surface for every WebView2
   policy.
 - Alice does not perform TLS interception and never will.
 - A browser is not a sandbox boundary by itself. Alice relies on the OS

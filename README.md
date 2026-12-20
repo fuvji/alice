@@ -34,7 +34,8 @@ checks) and cosmetic-rule hiding (8 checks).
 
 Native app: `alice-app.exe` is a Win32 browser window with a compact dark tab
 strip, anti-aliased thin-line icons (no icon-font dependency), a rounded address
-bar, rounded window corners and a Helium-style bookmarks strip. Tabs open with **+** or `Ctrl+T`, close with
+bar that highlights on focus and hands focus back to the page after a search,
+rounded window corners and an always-on bookmarks bar. Tabs open with **+** or `Ctrl+T`, close with
 the tab's **×**, `Ctrl+W` or a middle-click, and switch by click, `Ctrl+Tab` or
 `Ctrl+Shift+Tab`. Each tab owns a separate WebView2 controller and page view;
 inactive views are hidden, placed on WebView2's low memory target and, after a
@@ -67,7 +68,8 @@ field trials, sync, domain reliability, client-side phishing detection and
 Edge's identity, shopping and on-ramp features, and it refuses OS single
 sign-on. Runtime settings turn off web messages, script dialogs, host objects,
 password autofill and SmartScreen reputation lookups. The app has
-persistent **bookmarks** (☆ toolbar button or `Ctrl+D`), a **history** page
+persistent **bookmarks** (☆ toolbar button or `Ctrl+D`) shown on the
+always-on bookmarks bar under the toolbar, a **history** page
 (`Ctrl+H`), a native **⋮ menu** with protection toggles, zoom and find-in-page,
 and a Helium-style Settings page whose switches take effect in place. Every
 permission request — location, notifications, camera, microphone, clipboard,
@@ -267,6 +269,7 @@ crates/alice-app/        native Win32 window + raw WebView2 COM
   src/main.rs           native window entry point (Windows; engine/CLI portable)
   src/app.rs            window, tabs, menu, bookmarks, history, traffic policy
   src/app/check.rs      isolated runtime check modes and their injected scripts
+  src/app/pages.rs      embedded HTML/CSS/JS templates: New Tab, internal and blocked pages, find bar
   src/icons.rs          anti-aliased thin-line toolbar icons (GDI+)
   src/webview2.rs       environment, per-tab controllers, events
   src/win32.rs          minimal user32/gdi32/ole32 bindings

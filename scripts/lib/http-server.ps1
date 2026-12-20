@@ -73,9 +73,13 @@ function Send-AliceHttpResponse {
     $head = "HTTP/1.1 $Status`r`nContent-Type: $ContentType`r`nContent-Length: $($bytes.Length)`r`nCache-Control: no-store`r`nConnection: close`r`n`r`n"
     $headBytes = [System.Text.Encoding]::ASCII.GetBytes($head)
     $stream = $Request.Stream
-    $stream.Write($headBytes, 0, $headBytes.Length)
-    if ($bytes.Length -gt 0) { $stream.Write($bytes, 0, $bytes.Length) }
-    $stream.Flush()
+    try {
+        $stream.Write($headBytes, 0, $headBytes.Length)
+        if ($bytes.Length -gt 0) { $stream.Write($bytes, 0, $bytes.Length) }
+        $stream.Flush()
+    } catch {
+        # The browser can close a connection before the response lands.
+    }
 }
 
 function Receive-AliceHttpRequest {
