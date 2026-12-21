@@ -22,6 +22,17 @@ pub enum Icon {
     More,
     Close,
     Plus,
+    Search,
+    History,
+    ZoomIn,
+    ZoomOut,
+    Bookmark,
+    Shield,
+    Lock,
+    Tag,
+    Settings,
+    Download,
+    Check,
 }
 
 #[repr(C)]
@@ -208,6 +219,22 @@ unsafe fn paint_shape(
     let fill = |brush: *mut Brush, shape: &[PointF]| unsafe {
         (api.fill_polygon)(graphics, brush, shape.as_ptr(), shape.len() as i32, 0);
     };
+    let dot = |cx: f32, cy: f32, radius: f32| {
+        let mut brush: *mut Brush = ptr::null_mut();
+        if unsafe { (api.create_fill)(argb(color), &mut brush) } == 0 && !brush.is_null() {
+            unsafe {
+                (api.fill_ellipse)(
+                    graphics,
+                    brush,
+                    x(cx - radius),
+                    y(cy - radius),
+                    radius * 2.0 * unit,
+                    radius * 2.0 * unit,
+                );
+                (api.delete_brush)(brush);
+            }
+        }
+    };
 
     match icon {
         Icon::Back | Icon::Forward => {
@@ -311,6 +338,148 @@ unsafe fn paint_shape(
         Icon::Plus => {
             line(12.0, 5.6, 12.0, 18.4);
             line(5.6, 12.0, 18.4, 12.0);
+        }
+        Icon::Search => {
+            let radius = 6.2;
+            unsafe {
+                (api.draw_arc)(
+                    graphics,
+                    pen,
+                    x(10.0 - radius),
+                    y(10.0 - radius),
+                    radius * 2.0 * unit,
+                    radius * 2.0 * unit,
+                    0.0,
+                    360.0,
+                );
+            }
+            line(14.8, 14.8, 20.2, 20.2);
+        }
+        Icon::History => {
+            let radius = 8.0;
+            unsafe {
+                (api.draw_arc)(
+                    graphics,
+                    pen,
+                    x(12.0 - radius),
+                    y(12.0 - radius),
+                    radius * 2.0 * unit,
+                    radius * 2.0 * unit,
+                    0.0,
+                    360.0,
+                );
+            }
+            line(12.0, 7.4, 12.0, 12.2);
+            line(12.0, 12.2, 15.4, 14.2);
+        }
+        Icon::ZoomIn | Icon::ZoomOut => {
+            let plus = matches!(icon, Icon::ZoomIn);
+            let radius = 6.3;
+            unsafe {
+                (api.draw_arc)(
+                    graphics,
+                    pen,
+                    x(10.2 - radius),
+                    y(10.2 - radius),
+                    radius * 2.0 * unit,
+                    radius * 2.0 * unit,
+                    0.0,
+                    360.0,
+                );
+            }
+            line(14.9, 14.9, 20.4, 20.4);
+            line(7.2, 10.2, 13.2, 10.2);
+            if plus {
+                line(10.2, 7.2, 10.2, 13.2);
+            }
+        }
+        Icon::Bookmark => {
+            lines(&[
+                point(x(7.0), y(4.2)),
+                point(x(17.0), y(4.2)),
+                point(x(17.0), y(20.2)),
+                point(x(12.0), y(16.0)),
+                point(x(7.0), y(20.2)),
+                point(x(7.0), y(4.2)),
+            ]);
+        }
+        Icon::Shield => {
+            lines(&[
+                point(x(12.0), y(3.6)),
+                point(x(19.0), y(6.4)),
+                point(x(19.0), y(11.8)),
+                point(x(17.4), y(15.4)),
+                point(x(12.0), y(20.4)),
+                point(x(6.6), y(15.4)),
+                point(x(5.0), y(11.8)),
+                point(x(5.0), y(6.4)),
+                point(x(12.0), y(3.6)),
+            ]);
+            lines(&[
+                point(x(8.8), y(11.6)),
+                point(x(11.2), y(14.0)),
+                point(x(15.4), y(9.2)),
+            ]);
+        }
+        Icon::Lock => {
+            lines(&[
+                point(x(6.4), y(11.0)),
+                point(x(17.6), y(11.0)),
+                point(x(17.6), y(20.0)),
+                point(x(6.4), y(20.0)),
+                point(x(6.4), y(11.0)),
+            ]);
+            unsafe {
+                (api.draw_arc)(
+                    graphics,
+                    pen,
+                    x(8.2),
+                    y(4.4),
+                    7.6 * unit,
+                    11.0 * unit,
+                    180.0,
+                    180.0,
+                );
+            }
+            line(8.2, 9.9, 8.2, 11.0);
+            line(15.8, 9.9, 15.8, 11.0);
+            dot(12.0, 15.0, 1.3);
+            line(12.0, 15.6, 12.0, 17.4);
+        }
+        Icon::Tag => {
+            lines(&[
+                point(x(4.0), y(12.0)),
+                point(x(12.0), y(4.0)),
+                point(x(20.0), y(4.0)),
+                point(x(20.0), y(12.0)),
+                point(x(12.0), y(20.0)),
+                point(x(4.0), y(12.0)),
+            ]);
+            dot(15.9, 8.1, 1.25);
+        }
+        Icon::Settings => {
+            line(4.4, 7.4, 19.6, 7.4);
+            line(4.4, 12.0, 19.6, 12.0);
+            line(4.4, 16.6, 19.6, 16.6);
+            dot(9.0, 7.4, 2.2);
+            dot(15.2, 12.0, 2.2);
+            dot(8.2, 16.6, 2.2);
+        }
+        Icon::Download => {
+            line(12.0, 4.0, 12.0, 14.8);
+            lines(&[
+                point(x(7.8), y(10.6)),
+                point(x(12.0), y(14.8)),
+                point(x(16.2), y(10.6)),
+            ]);
+            line(5.4, 19.4, 18.6, 19.4);
+        }
+        Icon::Check => {
+            lines(&[
+                point(x(5.2), y(12.4)),
+                point(x(10.0), y(17.2)),
+                point(x(18.8), y(7.2)),
+            ]);
         }
     }
 }

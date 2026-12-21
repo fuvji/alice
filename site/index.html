@@ -306,7 +306,7 @@
     <a class="brand" href="#top" aria-label="Alice home">
       <svg class="mark" viewBox="4 6 22 22" aria-hidden="true"><path d="M6 25c1.4-9.4 6.4-15 11.4-15 3.4 0 5.4 2.3 5.4 5.6 0 4.8-3.9 9-8.8 9" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round"/><circle cx="22.6" cy="9.2" r="1.75" fill="currentColor"/></svg>
       <span class="wordmark">alice</span>
-      <span class="ver">1.1.4 · Aurora</span>
+      <span class="ver">1.1.5 · Aurora</span>
     </a>
     <nav aria-label="Sections">
       <a href="#showcase">Tour</a>
@@ -416,7 +416,7 @@
               <article class="slide" data-tab="rest" data-url="<em>alice</em><span class='sep'>://</span>rest" data-shield="asleep">
                 <div class="page">
                   <div class="page-head">
-                    <div><div class="page-title">Asleep as soon as you look away.</div><div class="page-sub">Minimized or unfocused means full rest in ≤0.25 s. Resting trims working sets; hidden tabs sleep in 8 s.</div></div>
+                    <div><div class="page-title">Asleep as soon as you look away.</div><div class="page-sub">Minimized or unfocused means full rest in ≤0.25 s. Hidden tabs sleep in 8 s and release their renderer after 30 s asleep.</div></div>
                     <div class="session">auto idle governor</div>
                   </div>
                   <div class="tiles" style="margin-top:2px">
@@ -427,7 +427,7 @@
                   <div class="refused">
                     <div class="k">Rest timeline</div>
                     <div class="restbar" aria-hidden="true"><i></i></div>
-                    <div class="chips" style="margin-top:9px"><span class="chip ok">≤0.25 s unfocused → full rest</span><span class="chip ok">working sets trimmed in rest</span><span class="chip ok">8 s hidden tab sleep</span><span class="chip ok">10 s update install window</span></div>
+                    <div class="chips" style="margin-top:9px"><span class="chip ok">≤0.25 s unfocused → full rest</span><span class="chip ok">working sets trimmed in rest</span><span class="chip ok">8 s hidden tab sleep</span><span class="chip ok">30 s release of hidden renderers</span><span class="chip ok">10 s update install window</span></div>
                   </div>
                   <div class="page-foot"><i></i>Updates check at startup and every 6 hours · verified with SHA-256</div>
                 </div>
@@ -480,7 +480,7 @@
           <div class="icon"><svg viewBox="0 0 20 20" fill="none" stroke="currentColor" stroke-width="1.3" aria-hidden="true"><path d="M10 2.8 4 5.4v4.9c0 3.2 2.3 5.6 6 7.1 3.7-1.5 6-3.9 6-7.1V5.4L10 2.8Z" stroke-linejoin="round"/></svg></div>
           <h3>Small and tuned</h3>
           <p>Fat LTO, one codegen unit, panic=abort, stripped symbols. Filter data lives inside the binary.</p>
-          <div class="foot">release profile · ~3.6 MB app</div>
+          <div class="foot">release profile · ~3.5 MB app</div>
         </article>
       </div>
     </div>
@@ -492,15 +492,15 @@
         <div>
           <div class="kicker">Auto idle</div>
           <h2>Awake when you are.<br>Gone when you aren't.</h2>
-          <p>Minimized or unfocused? Every controller hides and suspends with no grace period (≤0.25 s on the governor tick). The governor then runs at 1 Hz and trims working sets once all tabs confirm sleep: resting memory measured 56 MB working set and 19 MB private on a 16-core test PC, down from 278 MB and 84 MB. Hidden tabs get low memory, then sleep after 8 seconds. The visible tab never blanks while you read.</p>
+          <p>Minimized or unfocused? Every controller hides and suspends with no grace period (≤0.25 s on the governor tick). The governor then runs at 1 Hz and trims working sets once all tabs confirm sleep: resting memory measured 56 MB working set and 19 MB private on a 16-core test PC, down from 278 MB and 84 MB. Hidden tabs get low memory, sleep after 8 seconds, and release their view and renderer 30 seconds after sleep is confirmed (about 38 seconds hidden): 15 open tabs measured 225.1 MB commit and 137.4 MB private with 1 renderer, down from 505.3 MB and 215.8 MB (1.1.4). Title and address stay; the page rebuilds when you return. The visible tab never blanks while you read.</p>
         </div>
         <div class="sleep-panel">
           <div class="sleep-top">
             <span class="sleep-state" id="sleep-state"><i></i><span id="sleep-state-text">Low memory</span></span>
             <span class="sleep-time" id="sleep-time">0.0 s hidden</span>
           </div>
-          <input type="range" id="sleep-slider" min="0" max="10" step="0.5" value="0" aria-label="Seconds a hidden tab has been inactive">
-          <div class="sleep-ticks" aria-hidden="true"><span>0 s</span><span>low memory</span><span>8 s tab sleep</span><span>10 s</span></div>
+          <input type="range" id="sleep-slider" min="0" max="40" step="0.5" value="0" aria-label="Seconds a hidden tab has been inactive">
+          <div class="sleep-ticks" aria-hidden="true"><span>0 s</span><span>low memory</span><span>8 s tab sleep</span><span>38 s release</span></div>
           <p class="sleep-note" id="sleep-note">A hidden tab drops to WebView2's low memory target at once. Unfocus Alice and every tab rests on the next tick (≤0.25 s), then working sets are trimmed and the governor slows to 1 Hz.</p>
         </div>
       </div>
@@ -567,7 +567,7 @@
           </tbody>
         </table>
       </div>
-      <p class="method reveal">Host <span class="dotg"><i></i>Windows · x86_64</span>, Rust 1.100.1, release profile. Reproduce with <code>cargo run --release -p alice-core --bin alice-bench</code>. Bundled filter parse takes about 0.1 s once per process for 102,316 hosts; Alice 1.1.4 parses the list on a worker during startup.</p>
+      <p class="method reveal">Host <span class="dotg"><i></i>Windows · x86_64</span>, Rust 1.100.1, release profile. Reproduce with <code>cargo run --release -p alice-core --bin alice-bench</code>. Bundled filter parse takes about 0.1 s once per process for 102,316 hosts; Alice 1.1.5 parses the list on a worker during startup. Tab memory: <code>scripts/profile-tabs.ps1 -Counts "1,5,15"</code>, 15 tabs with mixed sites, fresh profile, awake idle: 1.1.4 505.3 MB commit / 215.8 MB private / 21 processes; 1.1.5 after the release phase (30 s asleep) 225.1 MB / 137.4 MB / 7 processes.</p>
     </div>
   </section>
 
@@ -610,7 +610,7 @@
           </div>
           <p>Native Win32 app with system WebView2. Per-user setup, portable exe, zip and CLI.</p>
           <span class="pick">Alice-Setup.exe</span>
-          <span class="state">v1.1.4 · available</span>
+          <span class="state">v1.1.5 · available</span>
         </button>
         <button class="plat glass reveal" type="button" data-os="macos">
           <span class="badge">This device</span>
@@ -620,7 +620,7 @@
           </div>
           <p>CLI + launcher. Opens Helium, Chrome, Chromium, Brave or Edge in app mode with a fresh profile.</p>
           <span class="pick">Alice-macOS-arm64.zip</span>
-          <span class="state">v1.1.4 · available</span>
+          <span class="state">v1.1.5 · available</span>
         </button>
         <button class="plat glass reveal" type="button" data-os="linux">
           <span class="badge">This device</span>
@@ -630,7 +630,7 @@
           </div>
           <p>CLI + launcher. Opens Helium, Chromium, Chrome, Brave or Edge in app mode with a fresh profile.</p>
           <span class="pick">Alice-Linux-x86_64.tar.gz</span>
-          <span class="state">v1.1.4 · available</span>
+          <span class="state">v1.1.5 · available</span>
         </button>
         <button class="plat glass reveal" type="button" data-os="steamos">
           <span class="badge">This device</span>
@@ -640,7 +640,7 @@
           </div>
           <p>Same Linux archive. Desktop Mode gets an app window; Game Mode falls back to the system browser.</p>
           <span class="pick">Alice-Linux-x86_64.tar.gz</span>
-          <span class="state">v1.1.4 · available</span>
+          <span class="state">v1.1.5 · available</span>
         </button>
       </div>
     </div>
@@ -727,7 +727,7 @@ cd alice
       </div>
       <div class="faq reveal">
         <details open><summary>Does ad blocking really block requests?</summary><p>Yes. 102,316 host rules from uBlock Origin, EasyList and EasyPrivacy refuse connections at the engine boundary before a socket opens. Site cosmetic rules also hide banners and overlays.</p></details>
-        <details><summary>What rests automatically?</summary><p>Minimized or unfocused: every controller hides and suspends on the next governor tick (≤0.25 s), with no grace period. Once all tabs confirm sleep, Alice trims its process tree's working set and slows the governor to 1 Hz. In a foreground window, hidden tabs get low memory and sleep after 8 seconds; the visible page stays on screen.</p></details>
+        <details><summary>What rests automatically?</summary><p>Minimized or unfocused: every controller hides and suspends on the next governor tick (≤0.25 s), with no grace period. Once all tabs confirm sleep, Alice trims its process tree's working set and slows the governor to 1 Hz. In a foreground window, hidden tabs get low memory and sleep after 8 seconds; 30 seconds after sleep is confirmed their view and renderer are released and rebuild when selected. The visible page stays on screen.</p></details>
         <details><summary>Which search engine does Alice use?</summary><p>DuckDuckGo only. Search the bar, use a <code>!bang</code>, or type a URL — there is no other engine to switch to.</p></details>
         <details><summary>What is the macOS / Linux build?</summary><p>A CLI and launcher: it opens an installed Chromium-family browser in app mode with a fresh disposable profile. The native Win32 + WebView2 app is Windows-only today; this is stated in the app, docs and downloads.</p></details>
         <details><summary>How does auto-update work?</summary><p>Installed Windows builds check GitHub releases at startup and every 6 hours. A newer setup is downloaded, SHA-256 verified, then installed after 10 seconds of rest or on exit, and Alice restarts. Update steps log to <code>%LOCALAPPDATA%\Alice\update\update.log</code> and the install helper logs to <code>install.log</code>; the helper relaunches Alice even if Setup fails.</p></details>
@@ -888,7 +888,10 @@ cd alice
     var t = parseFloat(sleep.value);
     if (sleepTime) sleepTime.textContent = t.toFixed(1) + ' s hidden';
     var state = 'Low memory', cls = 'warm', note = "A hidden tab drops to WebView2's low memory target at once. Unfocus Alice and every tab rests on the next tick (≤0.25 s).";
-    if (t >= 8) {
+    if (t >= 38) {
+      state = 'View released'; cls = 'cool';
+      note = 'After 30 seconds asleep (about 38 seconds hidden) the WebView2 view and renderer are released. Title and address stay; selecting the tab rebuilds and reloads the page.';
+    } else if (t >= 8) {
       state = 'Tab sleeping'; cls = 'cool';
       note = 'Hidden tab scripts are suspended after 8 seconds, so timers and animations stop. Unfocused or minimized, all tabs rest within 0.25 s.';
     }

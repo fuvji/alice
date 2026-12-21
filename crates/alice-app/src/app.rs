@@ -9,6 +9,7 @@ use std::fs;
 use std::io::Write as _;
 use std::path::PathBuf;
 use std::ptr;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Mutex, OnceLock};
 use std::time::{Instant, SystemTime, UNIX_EPOCH};
 
@@ -25,21 +26,30 @@ use crate::win32::*;
 mod check;
 use check::Check;
 mod bookmark_ui;
+mod menu;
 mod pages;
 use pages::{blocked_html, cosmetic_script, internal_page_html, new_tab_html, FIND_SCRIPT};
 
 const LOADER: &[u8] = include_bytes!("../../../runtime/WebView2Loader.dll");
 const ICON: &[u8] = include_bytes!("../../../runtime/alice.ico");
 
-// Helium Compact layout: one 36 px bar holds navigation, address field,
-// tabs and actions. Controls follow Helium's compact constants: 28 px
-// fields and buttons, 3 px base padding, thin type and pill radii.
+// Helium Compact layout: one 36 px bar holds navigation, a capped address
+// field, tabs right after the field and right-aligned actions. Controls
+// follow Helium's compact constants: 28 px fields and buttons, 3 px base
+// padding, thin type and pill radii.
 const BAR_H: i32 = 36;
 const BOOKS: i32 = 28;
 const BUTTON: i32 = 28;
 const GAP: i32 = 3;
 const PAD: i32 = 6;
 const FIELD: i32 = 28;
+/// Helium Compact caps the address field so the bar stays dense: tabs sit
+/// right after the field and the rest of the bar is free drag space.
+const FIELD_MAX: i32 = 440;
+/// Single-line edit controls draw text from their top edge. The edit window is
+/// a centered band of this height inside the field so the text sits exactly in
+/// the vertical centre.
+const EDIT_BAND: i32 = 18;
 const GLYPH: i32 = 20;
 const FIELD_RADIUS: i32 = 14;
 const TAB_RADIUS: i32 = 14;
@@ -61,6 +71,10 @@ const IDLE_TICK_MS: u32 = 250;
 const REST_TICK_MS: u32 = 1_000;
 const SLEEP_FOREGROUND_MS: u64 = 8_000;
 const SLEEP_BACKGROUND_MS: u64 = 0;
+/// A hidden tab that stays asleep this long releases its WebView2 view and
+/// renderer process. The tab keeps its title and address; selecting it builds
+/// a fresh view and loads the page again.
+const RELEASE_AFTER_MS: u64 = 30_000;
 const SIZE_MINIMIZED: usize = 1;
 
 const ADDRESS_HINT: &str = "Search or enter address";
@@ -101,6 +115,7 @@ const WM_APP_HISTORY: u32 = 0x8005;
 const WM_APP_REOPEN_TAB: u32 = 0x8006;
 const WM_APP_EDIT_BOOKMARK: u32 = 0x8007;
 const WM_APP_UPDATE: u32 = 0x8008;
+const WM_APP_MENU: u32 = 0x8009;
 const UPDATE_RECHECK_MS: u64 = 6 * 60 * 60 * 1_000;
 const UPDATE_INSTALL_REST_MS: u64 = 10_000;
 const MB_ICONINFORMATION: u32 = 0x0000_0040;
@@ -116,7 +131,6 @@ const MENU_TOGGLE_ADS: usize = 108;
 const MENU_TOGGLE_HTTPS: usize = 109;
 const MENU_TOGGLE_TRACKERS: usize = 110;
 const MENU_SETTINGS: usize = 111;
-const MENU_ABOUT: usize = 113;
 const MENU_FIND: usize = 114;
 const MENU_UPDATE: usize = 116;
 const EM_SETMARGINS: u32 = 0xD3;
@@ -140,6 +154,13 @@ struct Tab {
     suspend_pending: bool,
     /// Renderer currently asked to use its low memory target level.
     memory_low: bool,
+    /// Tick count when `TrySuspend` was confirmed; `None` unless asleep.
+    sleep_since: Option<u64>,
+    /// The WebView2 view was released after a long sleep and is rebuilt on
+    /// activation.
+    discarded: bool,
+    /// A rebuild request for a released view is in flight.
+    rebuilding: bool,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -202,6 +223,8 @@ struct App {
     update_retry_after: u64,
     update_ready: Option<PathBuf>,
     update_status: String,
+    /// Open Helium-style main menu popup, if any.
+    menu: Option<menu::Menu>,
     check: check::Runtime,
 }
 
@@ -530,6 +553,7 @@ pub fn run() {
             update_retry_after: 0,
             update_ready: None,
             update_status: "Update check has not run yet.".to_string(),
+            menu: None,
             check: runtime,
         });
 
@@ -634,7 +658,7 @@ fn log(line: &str) {
 /// window and first tab start, then writes them to app.log before the first
 /// "tab 1 ready" line so measurements can see the time spent in each stage.
 fn boot_mark(label: &'static str) {
-    if std::env::var_os("ALICE_TRACE").is_none() {
+    if BOOT_FLUSHED.load(Ordering::Relaxed) || std::env::var_os("ALICE_TRACE").is_none() {
         return;
     }
     let start = BOOT_START.get_or_init(Instant::now);
@@ -669,10 +693,12 @@ fn boot_flush() {
     {
         let _ = file.write_all(out.as_bytes());
     }
+    BOOT_FLUSHED.store(true, Ordering::Relaxed);
 }
 
 static BOOT_START: OnceLock<Instant> = OnceLock::new();
 static BOOT_MARKS: OnceLock<Mutex<Vec<(&'static str, f64)>>> = OnceLock::new();
+static BOOT_FLUSHED: AtomicBool = AtomicBool::new(false);
 
 fn app_dir() -> PathBuf {
     if let Some(dir) = std::env::var_os("ALICE_DATA_DIR") {
@@ -1034,84 +1060,6 @@ fn save_settings_action(app: &mut App) {
     }
 }
 
-unsafe fn show_app_menu(app: &mut App) {
-    let menu = unsafe { CreatePopupMenu() };
-    if menu.is_null() {
-        return;
-    }
-    let add = |id: usize, label: &str| {
-        let text = wide(label);
-        unsafe {
-            AppendMenuW(menu, MF_STRING, id, text.as_ptr());
-        }
-    };
-    add(MENU_NEW_TAB, "New tab\tCtrl+T");
-    add(MENU_FIND, "Find in page\tCtrl+F");
-    unsafe { AppendMenuW(menu, MF_SEPARATOR, 0, ptr::null()) };
-    add(
-        MENU_BOOKMARK,
-        if page_is_bookmarked(app) {
-            "Remove bookmark\tCtrl+D"
-        } else {
-            "Bookmark this page\tCtrl+D"
-        },
-    );
-    add(MENU_BOOKMARKS, "Bookmarks\tCtrl+Shift+O");
-    add(MENU_HISTORY, "History\tCtrl+H");
-    unsafe { AppendMenuW(menu, MF_SEPARATOR, 0, ptr::null()) };
-    add(MENU_ZOOM_IN, "Zoom in\tCtrl++");
-    add(MENU_ZOOM_OUT, "Zoom out\tCtrl+-");
-    add(MENU_ZOOM_RESET, "Reset zoom\tCtrl+0");
-    unsafe { AppendMenuW(menu, MF_SEPARATOR, 0, ptr::null()) };
-    add(MENU_TOGGLE_ADS, "Block ads & trackers");
-    add(MENU_TOGGLE_HTTPS, "Upgrade links to HTTPS");
-    add(MENU_TOGGLE_TRACKERS, "Remove tracking parameters");
-    unsafe { AppendMenuW(menu, MF_SEPARATOR, 0, ptr::null()) };
-    add(MENU_SETTINGS, "Settings");
-    add(MENU_UPDATE, "Check for updates");
-    add(MENU_ABOUT, "About Alice");
-    unsafe {
-        if app.settings.block_ads {
-            CheckMenuItem(menu, MENU_TOGGLE_ADS as u32, MF_CHECKED);
-        }
-        if app.settings.https_upgrade {
-            CheckMenuItem(menu, MENU_TOGGLE_HTTPS as u32, MF_CHECKED);
-        }
-        if app.settings.strip_trackers {
-            CheckMenuItem(menu, MENU_TOGGLE_TRACKERS as u32, MF_CHECKED);
-        }
-        let mut client: RECT = std::mem::zeroed();
-        GetClientRect(app.hwnd, &mut client);
-        let bar = chrome_layout(app, client.right).bar;
-        let mut point = POINT {
-            x: bar.menu.right,
-            y: bar.menu.bottom,
-        };
-        ClientToScreen(app.hwnd, &mut point);
-        let anchor = RECT {
-            left: point.x,
-            top: point.y,
-            right: point.x,
-            bottom: point.y,
-        };
-        SetForegroundWindow(app.hwnd);
-        let command = TrackPopupMenu(
-            menu,
-            TPM_RETURNCMD | TPM_RIGHTBUTTON | TPM_RIGHTALIGN,
-            anchor.right,
-            anchor.bottom,
-            0,
-            app.hwnd,
-            ptr::null(),
-        );
-        DestroyMenu(menu);
-        PostMessageW(app.hwnd, WM_NULL, 0, 0);
-        if command > 0 {
-            handle_menu_command(app, command as usize);
-        }
-    }
-}
-
 unsafe fn handle_menu_command(app: &mut App, command: usize) {
     match command {
         MENU_NEW_TAB => {
@@ -1146,7 +1094,6 @@ unsafe fn handle_menu_command(app: &mut App, command: usize) {
             save_settings_action(app);
         }
         MENU_SETTINGS => open_internal(app, "alice:settings"),
-        MENU_ABOUT => show_about(app),
         MENU_FIND => find_in_page(app),
         _ => {}
     }
@@ -1245,29 +1192,6 @@ unsafe fn zoom_active(app: &App, delta: f64) {
     unsafe { webview2::controller_put_zoom(controller, target) };
 }
 
-unsafe fn show_about(app: &App) {
-    let stats = app.session.stats();
-    let filter = app.session.filter_stats();
-    let text = format!(
-        "Alice {} ({})\n\n{} filter rules · {} requests · {} blocked · {} trackers removed · {} upgraded\n\nBookmarks: {} · History: {}\n\n{}",
-        alice_core::VERSION,
-        alice_core::CODENAME,
-        filter.rules,
-        stats.requests,
-        stats.blocked,
-        stats.trackers_removed,
-        stats.upgraded,
-        app.bookmarks.len(),
-        app.history.len(),
-        app.update_status,
-    );
-    let text = wide(&text);
-    let title = wide("About Alice");
-    unsafe {
-        MessageBoxW(app.hwnd, text.as_ptr(), title.as_ptr(), MB_OK);
-    }
-}
-
 fn fatal(message: &str) {
     log(&format!("fatal: {message}"));
     let text = wide(message);
@@ -1291,8 +1215,8 @@ unsafe fn build_chrome(app: &mut App) {
         0,
         edit_class.as_ptr(),
         empty.as_ptr(),
-        // WS_CLIPSIBLINGS stops the EDIT class's CS_PARENTDC style from
-        // overriding the rounded window region set in layout().
+        // The edit is a plain single-line control; layout() centers its text
+        // band in the painted field.
         WS_CHILD | WS_VISIBLE | WS_TABSTOP | ES_AUTOHSCROLL | WS_CLIPSIBLINGS,
         0,
         0,
@@ -1397,7 +1321,7 @@ where
     };
     let min_field = sc(dpi, 180).min((available / 2).max(1));
     let field_width = if available >= natural_tabs + gap + min_field {
-        available - gap - natural_tabs
+        (available - gap - natural_tabs).min(sc(dpi, FIELD_MAX))
     } else {
         ((available - gap) * 2 / 5)
             .max(sc(dpi, 120))
@@ -1463,7 +1387,7 @@ where
             }
         }
     }
-    let new_left = if count > 0 && tabs_span > 0 {
+    let new_left = if tabs_span > 0 {
         tabs_left + tabs_span + gap
     } else {
         tabs_left
@@ -1520,24 +1444,21 @@ unsafe fn layout(app: &mut App) {
     let bar_h = scaled(app, BAR_H);
 
     if !app.edit.is_null() {
-        let field = scaled(app, FIELD);
+        let field = bar.edit.bottom - bar.edit.top;
+        let band = scaled(app, EDIT_BAND).min(field);
+        let top = bar.edit.top + (field - band) / 2;
         MoveWindow(
             app.edit,
             bar.edit.left,
-            bar.edit.top,
+            top,
             bar.edit.right - bar.edit.left,
-            field,
+            band,
             1,
         );
-        let width = bar.edit.right - bar.edit.left;
-        let radius = scaled(app, FIELD_RADIUS).max(2);
-        let region = CreateRoundRectRgn(0, 0, width + 1, field + 1, radius * 2, radius * 2);
-        if !region.is_null() {
-            SetWindowRgn(app.edit, region, 1);
-        }
-        let margin = scaled(app, 11);
+        let margin = scaled(app, 10);
         let margins = margin as isize | ((margin as isize) << 16);
-        SendMessageW(app.edit, EM_SETMARGINS, 1, margins);
+        // Set both margins so a long address stops before the right edge.
+        SendMessageW(app.edit, EM_SETMARGINS, 3, margins);
     }
 
     if let Some(index) = active_index(app) {
@@ -1625,8 +1546,9 @@ unsafe fn paint(hwnd: HWND) {
     let chrome = chrome_layout(app, client.right);
     let bar = chrome.bar;
     let icon_size = scaled(app, GLYPH);
-    // A rounded outline sits behind the edit, which has its own rounded region;
-    // the ring doubles in accent when the search bar has keyboard focus.
+    // A rounded outline sits around the parent-painted pill field, and the
+    // edit band is centered inside it. The ring doubles in accent when the
+    // search bar has keyboard focus.
     if !app.edit.is_null() {
         let ring = if app.edit_focused { 2 } else { 1 };
         let outline = RECT {
@@ -1641,6 +1563,9 @@ unsafe fn paint(hwnd: HWND) {
             app.brush_field_line
         };
         fill_round(dc, &outline, brush, scaled(app, FIELD_RADIUS) + ring);
+        // The edit is a centered text band, so the parent paints the full
+        // rounded field behind it in the same field colour.
+        fill_round(dc, &bar.edit, app.brush_field, scaled(app, FIELD_RADIUS));
     }
     for (tool, icon) in [
         (Tool::Back, Icon::Back),
@@ -2056,6 +1981,12 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, w: WPARAM, l: LPARAM) ->
                 }
                 0
             }
+            WM_APP_MENU => {
+                if !APP.is_null() && w != 0 {
+                    handle_menu_command(app(), w);
+                }
+                0
+            }
             WM_APP_EDIT_BOOKMARK => {
                 if !APP.is_null() {
                     let app = app();
@@ -2157,6 +2088,9 @@ unsafe fn new_tab(app: &mut App, url: String, activate: bool) -> usize {
         suspended: false,
         suspend_pending: false,
         memory_low: false,
+        sleep_since: None,
+        discarded: false,
+        rebuilding: false,
     });
     if id == 1 {
         boot_mark("tab_opened");
@@ -2225,6 +2159,7 @@ unsafe fn activate_tab(app: &mut App, id: usize) {
                     }
                     tab.suspended = false;
                     tab.suspend_pending = false;
+                    tab.sleep_since = None;
                 }
             }
             webview2::controller_put_visible(tab.controller, true);
@@ -2240,6 +2175,10 @@ unsafe fn activate_tab(app: &mut App, id: usize) {
             }
         }
     }
+    // A released tab kept its title and address; build a fresh view for it.
+    if app.tabs[index].discarded && app.tabs[index].core.is_null() {
+        rebuild_tab(app, index);
+    }
     let url = app.tabs[index].url.clone();
     show_address(app, &url);
     update_star(app);
@@ -2249,6 +2188,57 @@ unsafe fn activate_tab(app: &mut App, id: usize) {
         focus_new_tab_page(app, index);
     }
     InvalidateRect(app.hwnd, ptr::null(), 1);
+}
+
+/// Build a fresh WebView2 view for a tab whose renderer was released while it
+/// sat hidden. The controller callback restores the stored address or New Tab.
+unsafe fn rebuild_tab(app: &mut App, index: usize) {
+    if app.env.is_null()
+        || !app.tabs[index].controller.is_null()
+        || app.tabs[index].rebuilding
+    {
+        return;
+    }
+    let id = app.tabs[index].id;
+    let handler =
+        webview2::controller_handler(app as *mut App as *mut c_void, id, controller_created);
+    let hr = webview2::env_create_controller(app.env, app.hwnd, handler);
+    if hr < 0 {
+        log(&format!(
+            "tab {id} could not rebuild (0x{:08X})",
+            hr as u32
+        ));
+        return;
+    }
+    // Keep `discarded` set until the controller callback succeeds so a failed
+    // rebuild can be retried by the next activation.
+    app.tabs[index].rebuilding = true;
+}
+
+/// Close the WebView2 view of a long-hidden tab and keep only its address and
+/// title. Its renderer process exits, which is the largest per-tab memory cost.
+unsafe fn release_tab_view(tab: &mut Tab) {
+    if tab.controller.is_null() && tab.core.is_null() {
+        return;
+    }
+    if !tab.controller.is_null() {
+        webview2::controller_close(tab.controller);
+    }
+    if !tab.core.is_null() {
+        webview2::com_release(tab.core);
+        tab.core = ptr::null_mut();
+    }
+    if !tab.controller.is_null() {
+        webview2::com_release(tab.controller);
+        tab.controller = ptr::null_mut();
+    }
+    tab.suspended = false;
+    tab.suspend_pending = false;
+    tab.memory_low = false;
+    tab.sleep_since = None;
+    tab.rebuilding = false;
+    tab.discarded = true;
+    log(&format!("tab {} released", tab.id));
 }
 
 /// Give keyboard focus to the New Tab search field. The page script also
@@ -2347,6 +2337,25 @@ fn sleep_threshold_ms(background: bool) -> u64 {
     }
 }
 
+/// True when a hidden tab has been confirmed asleep for long enough to release
+/// its WebView2 view and renderer process.
+fn should_release(now: u64, asleep_since: Option<u64>) -> bool {
+    asleep_since.is_some_and(|since| now.saturating_sub(since) >= RELEASE_AFTER_MS)
+}
+
+/// Restart the awake release clock of hidden sleeping tabs when full rest
+/// ends. Time spent resting never releases a page view; `None` marks a tab
+/// that is not asleep and is not queued for release.
+fn reset_hidden_sleeps(tabs: &mut [Tab], active: Option<usize>, now: u64) {
+    for (index, tab) in tabs.iter_mut().enumerate() {
+        if active == Some(index) {
+            tab.sleep_since = None;
+        } else if tab.suspended {
+            tab.sleep_since = Some(now);
+        }
+    }
+}
+
 /// Enter full rest: mark the session asleep and slow the governor to 1 Hz.
 /// The idle tick then hides every controller, lowers its memory target,
 /// suspends each tab through TrySuspend and trims working sets once all tabs
@@ -2390,12 +2399,14 @@ unsafe fn wake_rest(app: &mut App) {
                 }
                 tab.suspended = false;
                 tab.suspend_pending = false;
+                tab.sleep_since = None;
             }
         }
         webview2::controller_put_visible(tab.controller, true);
         set_tab_memory_low(tab, false);
         tab.last_active = now;
     }
+    reset_hidden_sleeps(&mut app.tabs, active, now);
     log("session awake");
     InvalidateRect(app.hwnd, ptr::null(), 1);
 }
@@ -2412,7 +2423,9 @@ unsafe fn wake_rest(app: &mut App) {
 unsafe fn idle_tick(app: &mut App) {
     let now = GetTickCount64();
     let minimized = IsIconic(app.hwnd) != 0;
-    let foreground = GetForegroundWindow() == app.hwnd;
+    // The main menu popup is part of Alice: while it is open the app is still
+    // in the foreground, so opening the menu never starts full rest.
+    let foreground = GetForegroundWindow() == app.hwnd || app.menu.is_some();
     // Isolated check runs and unattended proof scripts hold a foreground-like
     // state so an unfocused test window does not enter full rest before the
     // check can observe its fixtures.
@@ -2474,6 +2487,8 @@ unsafe fn idle_tick(app: &mut App) {
                 if webview2::core_try_suspend(core, app_ptr, tag, on_suspend_result) {
                     tab.suspend_pending = true;
                 }
+            } else if !is_active && should_release(now, tab.sleep_since) {
+                release_tab_view(tab);
             }
         }
     }
@@ -2563,14 +2578,19 @@ unsafe extern "system" fn on_suspend_result(app_ptr: *mut c_void, tag: usize, ok
                     log(&format!("tab {tag} resumed"));
                 }
                 tab.suspended = false;
+                tab.sleep_since = None;
             } else {
                 // The view is still suspended; keep the state so the next
                 // activation retries Resume.
                 tab.suspended = true;
+                if tab.sleep_since.is_none() {
+                    tab.sleep_since = Some(GetTickCount64());
+                }
             }
             return;
         }
         tab.suspended = true;
+        tab.sleep_since = Some(GetTickCount64());
         log(&format!("tab {tag} sleeping"));
     }
 }
@@ -2874,7 +2894,7 @@ unsafe fn activate_tool(app: &mut App, tool: Tool) {
         }
         Tool::Reload => reload_active(app),
         Tool::Star => toggle_bookmark(app),
-        Tool::Menu => show_app_menu(app),
+        Tool::Menu => menu::show(app),
     }
 }
 
@@ -3324,6 +3344,13 @@ unsafe extern "system" fn controller_created(
 ) {
     if hr < 0 || controller.is_null() {
         log(&format!("controller {tag} failed (0x{:08X})", hr as u32));
+        if !app_ptr.is_null() {
+            let app = &mut *(app_ptr as *mut App);
+            if let Some(index) = tab_index(app, tag) {
+                // Keep the tab discarded so the next activation retries.
+                app.tabs[index].rebuilding = false;
+            }
+        }
         return;
     }
     unsafe {
@@ -3338,14 +3365,20 @@ unsafe extern "system" fn controller_created(
         };
 
         webview2::com_add_ref(controller);
-        app.tabs[index].controller = controller;
         let core = webview2::controller_get_core(controller);
         if core.is_null() {
             log(&format!("tab {tag} returned no page view"));
+            webview2::controller_close(controller);
+            webview2::com_release(controller);
+            app.tabs[index].rebuilding = false;
             return;
         }
         webview2::com_add_ref(core);
+        app.tabs[index].controller = controller;
         app.tabs[index].core = core;
+        app.tabs[index].discarded = false;
+        app.tabs[index].rebuilding = false;
+        app.tabs[index].sleep_since = None;
 
         let settings = webview2::core_get_settings(core);
         if !settings.is_null() {
@@ -3759,6 +3792,49 @@ mod tests {
         assert!(!is_background(false, true));
     }
 
+    fn test_tab(id: usize, suspended: bool, sleep_since: Option<u64>) -> Tab {
+        Tab {
+            id,
+            controller: ptr::null_mut(),
+            core: ptr::null_mut(),
+            title: String::new(),
+            url: String::new(),
+            pending_document: String::new(),
+            last_active: 0,
+            suspended,
+            suspend_pending: false,
+            memory_low: false,
+            sleep_since,
+            discarded: false,
+            rebuilding: false,
+        }
+    }
+
+    #[test]
+    fn idle_policy_releases_long_hidden_tabs_after_they_sleep() {
+        assert!(RELEASE_AFTER_MS > SLEEP_FOREGROUND_MS);
+        assert!(!should_release(RELEASE_AFTER_MS - 1, Some(0)));
+        assert!(!should_release(RELEASE_AFTER_MS, None));
+        assert!(!should_release(RELEASE_AFTER_MS, Some(1)));
+        assert!(should_release(RELEASE_AFTER_MS, Some(0)));
+        assert_eq!(RELEASE_AFTER_MS, 30_000);
+    }
+
+    #[test]
+    fn idle_policy_resets_hidden_sleep_clock_on_wake_from_rest() {
+        let mut tabs = vec![
+            test_tab(1, true, Some(10)),
+            test_tab(2, true, Some(12)),
+            test_tab(3, false, None),
+        ];
+        reset_hidden_sleeps(&mut tabs, Some(0), 500);
+        assert_eq!(tabs[0].sleep_since, None);
+        assert_eq!(tabs[1].sleep_since, Some(500));
+        assert_eq!(tabs[2].sleep_since, None);
+        assert!(!should_release(30_499, tabs[1].sleep_since));
+        assert!(should_release(30_500, tabs[1].sleep_since));
+    }
+
     #[test]
     fn native_policy_rewrites_clicked_links_before_webview2_sees_them() {
         let mut session = Session::new(Settings::strict());
@@ -3781,6 +3857,8 @@ mod tests {
         assert_eq!(FIELD_RADIUS * 2, FIELD);
         assert_eq!(TAB_RADIUS * 2, FIELD);
         assert_eq!(BOOKS, FIELD);
+        assert!(EDIT_BAND < FIELD);
+        assert_eq!((FIELD - EDIT_BAND) % 2, 0);
         let html = new_tab_html(engine("ddg"));
         assert!(html.contains("font-weight:100"));
         assert!(html.contains("border-radius:999px"));
@@ -3815,6 +3893,18 @@ mod tests {
 
     fn rects_overlap(a: &RECT, b: &RECT) -> bool {
         a.left < b.right && b.left < a.right && a.top < b.bottom && b.top < a.bottom
+    }
+
+    #[test]
+    fn compact_bar_caps_address_width_and_places_tabs_after_it() {
+        let layout = chrome_geometry(1184, 96, [1].into_iter(), Some(0));
+        assert_eq!(layout.bar.edit.right - layout.bar.edit.left, FIELD_MAX);
+        let tab = layout.tabs[0].rect;
+        assert_eq!(tab.left, layout.bar.edit.right + GAP);
+        assert!(layout.new_tab.right <= layout.bar.star.left - GAP);
+        let empty = chrome_geometry(1184, 96, std::iter::empty::<usize>(), None);
+        assert_eq!(empty.bar.edit.right - empty.bar.edit.left, FIELD_MAX);
+        assert_eq!(empty.new_tab.right, empty.bar.star.left - GAP);
     }
 
     #[test]

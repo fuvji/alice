@@ -129,8 +129,10 @@ pub struct DRAWITEMSTRUCT {
 // Window styles and messages.
 pub const CS_HREDRAW: u32 = 0x0002;
 pub const CS_VREDRAW: u32 = 0x0001;
+pub const CS_DROPSHADOW: u32 = 0x0002_0000;
 pub const WS_OVERLAPPEDWINDOW: u32 = 0x00CF_0000;
 pub const WS_POPUP: u32 = 0x8000_0000;
+pub const WS_EX_TOOLWINDOW: u32 = 0x0000_0080;
 pub const WS_CAPTION: u32 = 0x00C0_0000;
 pub const WS_SYSMENU: u32 = 0x0008_0000;
 pub const WS_EX_DLGMODALFRAME: u32 = 0x0000_0001;
@@ -196,6 +198,7 @@ pub const DT_CENTER: u32 = 0x0001;
 pub const DT_VCENTER: u32 = 0x0004;
 pub const DT_SINGLELINE: u32 = 0x0020;
 pub const DT_LEFT: u32 = 0x0000;
+pub const DT_RIGHT: u32 = 0x0002;
 pub const DT_END_ELLIPSIS: u32 = 0x8000;
 pub const DT_NOPREFIX: u32 = 0x0800;
 pub const CF_UNICODETEXT: u32 = 13;
@@ -204,6 +207,8 @@ pub const GMEM_MOVEABLE: u32 = 0x0002;
 pub const VK_LBUTTON: i32 = 0x01;
 pub const VK_RETURN: i32 = 0x0D;
 pub const VK_ESCAPE: i32 = 0x1B;
+pub const VK_UP: i32 = 0x26;
+pub const VK_DOWN: i32 = 0x28;
 pub const VK_SHIFT: i32 = 0x10;
 pub const VK_TAB: i32 = 0x09;
 pub const VK_LEFT: i32 = 0x25;
@@ -314,10 +319,11 @@ unsafe extern "system" {
     pub fn SetForegroundWindow(hwnd: HWND) -> i32;
     pub fn FindWindowW(class_name: *const u16, window_name: *const u16) -> HWND;
     pub fn SetWindowRgn(hwnd: HWND, region: HRGN, redraw: i32) -> i32;
+    pub fn SetCapture(hwnd: HWND) -> HWND;
+    pub fn ReleaseCapture() -> i32;
     pub fn CreatePopupMenu() -> HMENU;
     pub fn DestroyMenu(menu: HMENU) -> i32;
     pub fn AppendMenuW(menu: HMENU, flags: u32, id: usize, text: *const u16) -> i32;
-    pub fn CheckMenuItem(menu: HMENU, id: u32, flags: u32) -> u32;
     pub fn TrackPopupMenu(
         menu: HMENU,
         flags: u32,

@@ -78,6 +78,24 @@ foreach ($size in $sizes) {
     $raw = New-Object byte[] ($stride * $size)
     [System.Runtime.InteropServices.Marshal]::Copy($data.Scan0, $raw, 0, $raw.Length)
     $bmp.UnlockBits($data)
+
+    if ($size -eq 256) {
+        # The 256 px frame is stored as PNG (supported since Windows Vista),
+        # while the smaller frames stay 32-bit DIB for older icon decoders.
+        # This keeps the ICO near 140 KB instead of 381 KB.
+        $png = New-Object System.IO.MemoryStream
+        $bmp.Save($png, [System.Drawing.Imaging.ImageFormat]::Png)
+        $entries += ,@($size, $png.ToArray())
+        $png.Dispose()
+        $bmp.Dispose()
+        $halo.Dispose()
+        $mark.Dispose()
+        $gradient.Dispose()
+        $pen.Dispose()
+        $dotBrush.Dispose()
+        continue
+    }
+
     $pixels = New-Object byte[] ($size * $size * 4)
     $p = 0
     for ($y = $size - 1; $y -ge 0; $y--) {
@@ -139,11 +157,15 @@ $bw.Flush()
 $bw.Close()
 $fs.Close()
 
-# Decode with the same .NET icon loader the shell uses and write a preview.
+# Decode the PNG frame for a 256 px preview and check the .NET icon loader
+# accepts the mixed DIB + PNG file at a small size.
 New-Item -ItemType Directory -Force (Split-Path -Parent $previewPath) | Out-Null
-$icon = New-Object System.Drawing.Icon($iconPath, 256, 256)
-$preview = $icon.ToBitmap()
+$pngFrame = $entries | Where-Object { $_[0] -eq 256 } | Select-Object -First 1
+$pngStream = New-Object System.IO.MemoryStream(,[byte[]]$pngFrame[1])
+$preview = New-Object System.Drawing.Bitmap($pngStream)
 $preview.Save($previewPath, [System.Drawing.Imaging.ImageFormat]::Png)
-Write-Output ("icon entries=" + $entries.Count + " bytes=" + (Get-Item $iconPath).Length + " preview=" + $previewPath)
+$icon = New-Object System.Drawing.Icon($iconPath, 32, 32)
+Write-Output ("icon entries=" + $entries.Count + " bytes=" + (Get-Item $iconPath).Length + " preview=" + $preview.Width + "x" + $preview.Height + " loader=" + $icon.Width + "x" + $icon.Height)
 $preview.Dispose()
 $icon.Dispose()
+$pngStream.Dispose()
