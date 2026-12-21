@@ -2,7 +2,7 @@
 
 **The quiet browser.** A Rust policy engine plus a native Windows window that upgrades, strips and filters every request before it leaves the machine.
 
-`alice-core 1.1.3` · codename **Aurora** · Windows native app · macOS/Linux/SteamOS launcher + CLI · [live site](https://alice-nb1tvs.freebuff.site)
+`alice-core 1.1.4` · codename **Aurora** · Windows native app · macOS/Linux/SteamOS launcher + CLI · [live site](https://alice-nb1tvs.freebuff.site)
 
 ## Pieces
 
@@ -11,6 +11,15 @@
 | `alice-core` | Zero-dependency engine: URL parse, DuckDuckGo-only omnibox, tracking strip, 102,316-host filter, header plan, storage partition, bounded cache. |
 | `alice-app` | Native Windows app: Win32 frame, Helium Compact single-row chrome, tabs, address field, bookmarks, settings, raw WebView2 host, auto-updater. Windows-only. |
 | `alice-shell` | `alice` CLI/launcher: audit, self-check, stats; opens a Chromium-family app window with a disposable profile on macOS/Linux (system browser fallback). |
+
+## What changed in 1.1.4
+
+- **Startup profile against 1.1.2** — alternating back-to-back runs on the same desktop showed 1.1.3 was not slower: 1.1.2 measured 125.5 ms to window / 562.5 ms to New Tab ready and 1.1.3 measured 124 ms / 554.5 ms. The earlier 1.1.3 numbers came from a busier desktop after sequential runs, not from the UI pass. Opt-in `ALICE_TRACE=1` startup marks now record each stage; on 1.1.3 the bundled filter parse blocked 94 ms before the window showed, and WebView2 controller start took about 370–420 ms.
+- **Filter parse off the startup path** — `alice-core` gains `Session::new_lazy`; Alice starts a named worker that builds the bundled 102,316-host list while the window and WebView2 start. The first request waits only if the worker has not finished. In three sets of 10 alternating pairs against a clean 1.1.2 build on this desktop, **1.1.4 showed the window at 21–36 ms (1.1.2: 103–146 ms) and New Tab ready at 345.5–517 ms (1.1.2: 408–635 ms)**. In the quietest final set, 1.1.4 measured **21 ms** to window (1.1.2: 103 ms) and **345.5 ms** to New Tab ready (1.1.2: 408 ms). The remaining critical path is WebView2 controller start (about 270–405 ms, depending on desktop load).
+- **Reliable and repeatable measurement** — `scripts/measure.ps1` reads the trace log with shared access, so polling cannot drop `tab 1 ready` lines. New `scripts/compare-start.ps1` runs two builds in alternating pairs on the same desktop and reports window, New Tab ready and per-stage medians when the builds log boot marks.
+- **Tests** — added `lazy_session_loads_the_bundled_rules_on_first_use`; 100 automated tests pass.
+- **1.1.4 measurements** — `scripts/compare-start.ps1 -Pairs 10`, three sets on the same desktop: window 21–36 ms (clean 1.1.2: 103–146 ms), New Tab ready 345.5–517 ms (1.1.2: 408–635 ms); quietest set 21 / 345.5 ms vs 103 / 408 ms. Two `scripts/measure.ps1 -Runs 3 -SampleSeconds 20 -RestSeconds 15` sets on the same desktop: cold start 59–68 ms to window / 537–586 ms to New Tab ready; awake 319.5–328.0 MB working set / 107.0–111.9 MB private / 181.8–185.7 MB commit with 0.781–1.562 ms/s CPU; resting 43.6–54.9 MB working set / 14.6–18.9 MB private / 129.1–168.7 MB commit with 0 ms/s CPU. Foreground held, rest, tab sleep and trim confirmed in all 6 runs.
+- Includes 1.1.3: thin weight-100 type, pill and round controls, brighter dim labels, rounded scrollbar and the `macos-15-intel` runner pin.
 
 ## What changed in 1.1.3
 
@@ -67,7 +76,7 @@ WebView2 Runtime is required on Windows (included with Windows 10/11). The profi
 ```bash
 git clone https://github.com/fuvji/alice
 cd alice
-./scripts/build.sh test        # 99 tests
+./scripts/build.sh test        # 100 tests
 ./scripts/build.sh release
 ./target/release/alice --self-check
 ./scripts/package.ps1          # Windows dist/ (Inno Setup 6 for setup exe)
@@ -75,7 +84,7 @@ cd alice
 ```
 
 Live checks: `scripts/test-find.ps1`, `test-traffic.ps1`, `test-headers.ps1`, `test-idle.ps1`, `test-rest-wake.ps1`, `test-cosmetic.ps1`. `test-rest-wake.ps1` is the permanent full-rest proof (minimize until trim, restore, page resumes and stays awake) and needs an interactive Windows desktop; `scripts/verify.sh` runs it when `powershell.exe` is available.
-`cargo run --release -p alice-core --bin alice-bench` measures the engine. `powershell -File scripts/measure.ps1` measures real cold start, app memory and CPU foreground and resting. `ALICE_TRACE=1` writes an opt-in log to the data directory.
+`cargo run --release -p alice-core --bin alice-bench` measures the engine. `powershell -File scripts/measure.ps1` measures real cold start, app memory and CPU foreground and resting. `powershell -File scripts/compare-start.ps1 -BaselineExe <old.exe> -Pairs 10` compares two builds in alternating runs and prints startup stage medians when the builds log boot marks. `ALICE_TRACE=1` writes an opt-in log to the data directory.
 
 ## Measured performance
 
@@ -95,7 +104,7 @@ Windows · x86_64 · Rust 1.100.1 · release profile · `alice-bench`, one opera
 | Omnibox resolve — search | 411 ns | 2.43 M/s |
 | Omnibox resolve — bang | 231 ns | 4.33 M/s |
 | Cosmetic stylesheet — site page | 419 ns | 2.39 M/s |
-| Bundled filter parse (102,316 hosts) | ~0.1 s | once per process |
+| Bundled filter parse (102,316 hosts) | ~0.1 s | once per process; on a worker during startup in 1.1.4 |
 
 Numbers move a few percent between runs. Reproduce on your machine.
 
@@ -116,11 +125,11 @@ Windows · x86_64 · 16 logical cores · WebView2 159.0.4402.72 · median of 3 r
 
 Working set is physical memory in use, including shared pages; private working set is unique physical memory; commit is private virtual memory committed. Windows counts process CPU in 15.6 ms ticks: for 1.1.1 no CPU tick appeared in any 15–20 s awake or resting sample (below 0.8 ms/s); 1.1.2 measured 0.78 ms/s awake (3 ticks in 60 s) and 0 ms/s resting. 1.1.0 rested at 4 Hz; 1.1.1 and 1.1.2 rest at 1 Hz and trim working sets once all tabs confirm suspension. Resting commit in 1.1.2 was higher (191.9 MB) while working set fell further; commit depends on WebView2's suspended-page bookkeeping.
 
-The awake sample uses `ALICE_NO_REST=1`, the app's built-in foreground-like hold, so a desktop focus change on the test PC cannot sleep Alice mid-sample; memory and CPU are measured on the real Alice and WebView2 process tree. The resting sample uses no switch and is minimized normally. Alice 1.1.3 was measured twice with the same 3-run command on a busier desktop: cold start 148–153 ms to window and 578–585 ms to New Tab ready; awake 317.4–319.4 MB working set, 105.0–106.4 MB private, 176.2–182.3 MB commit, 0 ms/s CPU; resting 54.8–55.2 MB working set, 18.7–19.1 MB private, 128.5–128.7 MB commit, 0.78 ms/s CPU (one 15.6 ms tick over 60 s). Resting commit fell back near the 1.1.1 level. Foreground held, rest, tab sleep and trim succeeded in all 6 runs. Cold start measured slower than the 1.1.2 run on this desktop; the UI pass adds no startup work.
+The awake sample uses `ALICE_NO_REST=1`, the app's built-in foreground-like hold, so a desktop focus change on the test PC cannot sleep Alice mid-sample; memory and CPU are measured on the real Alice and WebView2 process tree. The resting sample uses no switch and is minimized normally. Alice 1.1.3 was measured twice with the same 3-run command on a busier desktop: cold start 148–153 ms to window and 578–585 ms to New Tab ready; awake 317.4–319.4 MB working set, 105.0–106.4 MB private, 176.2–182.3 MB commit, 0 ms/s CPU; resting 54.8–55.2 MB working set, 18.7–19.1 MB private, 128.5–128.7 MB commit, 0.78 ms/s CPU (one 15.6 ms tick over 60 s). Resting commit fell back near the 1.1.1 level. Foreground held, rest, tab sleep and trim succeeded in all 6 runs. Cold start measured slower than the earlier 1.1.2 run on this desktop, but alternating back-to-back runs later showed 1.1.3 was not slower than 1.1.2; the difference came from desktop load. Alice 1.1.4 starts the bundled filter parse on a worker and loads it lazily in the session. In three sets of 10 alternating pairs on the same desktop, 1.1.4 measured **21–36 ms** to window and **345.5–517 ms** to New Tab ready; the clean 1.1.2 build measured **103–146 ms** and **408–635 ms** in the same pairs. The quietest final set measured 21 ms to window and 345.5 ms to New Tab ready (1.1.2: 103 / 408 ms). Two 3-run `measure.ps1` sets on 1.1.4 measured 59–68 ms to window and 537–586 ms to New Tab ready; awake 319.5–328.0 MB working set, 107.0–111.9 MB private, 181.8–185.7 MB commit, 0.781–1.562 ms/s CPU; resting 43.6–54.9 MB working set, 14.6–18.9 MB private, 129.1–168.7 MB commit, 0 ms/s CPU. Foreground held, rest, tab sleep and trim succeeded in all 6 runs.
 
 ## Tests
 
-`cargo test --workspace --release` — 99 automated tests: 64 core unit, 10 engine integration, 21 native app (Windows), 3 shell, 1 documentation. `alice --self-check` adds 16 in-binary checks against the shipped filter set. Six PowerShell proof scripts drive the live WebView2 app: headers, traffic blocking, find-in-page, tab suspend/resume, cosmetic hiding, and full rest → trim → restore → stay awake (`test-rest-wake.ps1`).
+`cargo test --workspace --release` — 100 automated tests: 65 core unit, 10 engine integration, 21 native app (Windows), 3 shell, 1 documentation. `alice --self-check` adds 16 in-binary checks against the shipped filter set. Six PowerShell proof scripts drive the live WebView2 app: headers, traffic blocking, find-in-page, tab suspend/resume, cosmetic hiding, and full rest → trim → restore → stay awake (`test-rest-wake.ps1`).
 
 ## Layout
 

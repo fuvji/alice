@@ -10,6 +10,7 @@
 //! clean request allocates nothing.
 
 use std::borrow::Cow;
+use std::sync::OnceLock;
 
 use crate::cache::LruCache;
 use crate::filter::{BlockReason, FilterEngine, FilterStats, ResourceType, Verdict};
@@ -162,7 +163,7 @@ pub struct SessionStats {
 
 /// One window, one profile, no account.
 pub struct Session {
-    filter: FilterEngine,
+    filter: OnceLock<FilterEngine>,
     settings: Settings,
     stats: SessionStats,
     cache: LruCache,
@@ -170,10 +171,19 @@ pub struct Session {
 }
 
 impl Session {
-    /// New session with the bundled filter set.
+    /// New session with the bundled filter set ready.
     pub fn new(settings: Settings) -> Self {
+        let session = Self::new_lazy(settings);
+        let _ = session.filter.set(FilterEngine::bundled());
+        session
+    }
+
+    /// New session whose bundled filter set loads on first use. The app parses
+    /// the list on a worker thread while the window and engine start, so the
+    /// first request waits only if that worker has not finished yet.
+    pub fn new_lazy(settings: Settings) -> Self {
         Session {
-            filter: FilterEngine::bundled(),
+            filter: OnceLock::new(),
             settings,
             stats: SessionStats::default(),
             cache: LruCache::new(settings.cache_bytes),
@@ -183,13 +193,14 @@ impl Session {
 
     /// New session with an explicit filter engine (tests, list updates).
     pub fn with_filter(settings: Settings, filter: FilterEngine) -> Self {
-        Session {
-            filter,
-            settings,
-            stats: SessionStats::default(),
-            cache: LruCache::new(settings.cache_bytes),
-            top_level: String::new(),
-        }
+        let session = Self::new_lazy(settings);
+        let _ = session.filter.set(filter);
+        session
+    }
+
+    #[inline]
+    fn filter(&self) -> &FilterEngine {
+        self.filter.get_or_init(FilterEngine::bundled)
     }
 
     /// Record the site of the active top-level document.
@@ -261,7 +272,7 @@ impl Session {
         }
 
         let verdict = if self.settings.block_ads {
-            self.filter.decide(&target.host, resource)
+            self.filter().decide(&target.host, resource)
         } else {
             Verdict::Allow
         };
@@ -311,7 +322,7 @@ impl Session {
     /// Generic cosmetic stylesheet for injection after a document commits.
     pub fn cosmetic_css(&self) -> String {
         if self.settings.cosmetic_css {
-            self.filter.cosmetic_css()
+            self.filter().cosmetic_css()
         } else {
             String::new()
         }
@@ -321,7 +332,7 @@ impl Session {
     /// site-scoped cookie-banner and overlay rules for that site.
     pub fn cosmetic_css_for(&self, host: &str) -> String {
         if self.settings.cosmetic_css {
-            self.filter.cosmetic_css_for(host)
+            self.filter().cosmetic_css_for(host)
         } else {
             String::new()
         }
@@ -329,7 +340,7 @@ impl Session {
 
     /// Filter database counters.
     pub fn filter_stats(&self) -> FilterStats {
-        self.filter.stats()
+        self.filter().stats()
     }
 
     /// Session counters.
@@ -439,6 +450,18 @@ mod tests {
         }
         assert_eq!(notes.len(), 6);
         assert!(notes.contains(&Note::UpgradedToHttps));
+    }
+
+    #[test]
+    fn lazy_session_loads_the_bundled_rules_on_first_use() {
+        let mut s = Session::new_lazy(Settings::strict());
+        let stats = s.filter_stats();
+        assert!(stats.rules > 100_000, "bundled rules missing: {}", stats.rules);
+        assert!(stats.site_cosmetic > 1_000);
+        let url = Url::parse("https://www.google-analytics.com/collect?v=1").unwrap();
+        assert!(s
+            .intercept(&url, ResourceType::Image, Some("news.example"))
+            .is_blocked());
     }
 
     #[test]

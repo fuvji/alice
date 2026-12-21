@@ -1,5 +1,14 @@
 # Changelog
 
+## Alice 1.1.4 (Aurora)
+
+### Startup profiling and filter prefetch
+- **Profile of 1.1.3 against 1.1.2:** back-to-back alternating runs on the same desktop showed no 1.1.3 slowdown: 1.1.2 measured 125.5 ms to window and 562.5 ms to New Tab ready; 1.1.3 measured 124 ms and 554.5 ms. The earlier 1.1.3 slowdown came from desktop load during sequential runs, not from the UI change.
+- **Stage timing:** opt-in `ALICE_TRACE=1` boot marks showed the 102,316-host filter parse blocked startup for about 94 ms before the window appeared, while WebView2 controller creation took about 370–420 ms.
+- **Lazy session and background prefetch:** `alice-core` adds `Session::new_lazy`; the app builds the bundled filter list on a named worker while the window and WebView2 start, and the first request waits only if the worker has not finished. Three `scripts/compare-start.ps1 -Pairs 10` sets against a clean 1.1.2 build: window **21–36 ms** (1.1.2: 103–146 ms), New Tab ready **345.5–517 ms** (1.1.2: 408–635 ms). The quietest final set: 1.1.4 **21 ms** to window and **345.5 ms** to New Tab ready; 1.1.2 103 ms and 408 ms. The remaining critical path is WebView2 controller start (about 270–405 ms depending on desktop load).
+- **Measurement fixes:** `scripts/measure.ps1` now reads the trace log with shared access so polling cannot drop `tab 1 ready`; new `scripts/compare-start.ps1` runs two builds in alternating pairs and reports stage medians. Two `scripts/measure.ps1 -Runs 3 -SampleSeconds 20 -RestSeconds 15` sets on the same desktop: cold start 59–68 ms to window / 537–586 ms to New Tab ready; awake 319.5–328.0 MB working set / 107.0–111.9 MB private / 181.8–185.7 MB commit / 0.781–1.562 ms/s CPU; resting 43.6–54.9 MB working set / 14.6–18.9 MB private / 129.1–168.7 MB commit / 0 ms/s CPU. Foreground held, rest, tab sleep and trim confirmed in all 6 runs.
+- **Tests:** added `lazy_session_loads_the_bundled_rules_on_first_use`; 100 automated tests pass.
+
 ## Alice 1.1.3 (Aurora)
 
 ### Thin type and round shapes

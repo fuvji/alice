@@ -36,6 +36,22 @@ function Get-Median([double[]]$Values) {
     return ($sorted[$mid - 1] + $sorted[$mid]) / 2
 }
 
+# Read the opt-in trace log without blocking the app's next append. Opening
+# with ReadAllText takes read-only sharing, so a poll that lands beside a
+# write can make the app drop a line (including "tab 1 ready").
+function Read-TraceLog([string]$Path) {
+    for ($i = 0; $i -lt 20; $i++) {
+        try {
+            $stream = [System.IO.File]::Open($Path, [System.IO.FileMode]::Open, [System.IO.FileAccess]::Read, [System.IO.FileShare]::ReadWrite)
+            try {
+                $reader = New-Object System.IO.StreamReader($stream)
+                try { return $reader.ReadToEnd() } finally { $reader.Dispose() }
+            } finally { $stream.Dispose() }
+        } catch { Start-Sleep -Milliseconds 2 }
+    }
+    return ""
+}
+
 function Get-AliceTree([int]$RootPid, [string]$DataDir) {
     $all = @(Get-CimInstance Win32_Process -Property ProcessId, ParentProcessId, Name, CommandLine, WorkingSetSize, PrivatePageCount, KernelModeTime, UserModeTime)
     $children = @{}
@@ -131,7 +147,7 @@ function Start-MeasuredApp([string]$ExePath, [string]$DataDir, [string]$LogPath)
             $hwnd = $app.MainWindowHandle
             if ($null -eq $windowMs -and $hwnd -ne [IntPtr]::Zero) { $windowMs = $sw.ElapsedMilliseconds }
             if ($null -eq $readyMs -and (Test-Path $LogPath)) {
-                $text = [System.IO.File]::ReadAllText($LogPath)
+                $text = Read-TraceLog $LogPath
                 if ($text -match "tab 1 ready") { $readyMs = $sw.ElapsedMilliseconds }
             }
             if ($null -ne $windowMs -and $null -ne $readyMs) { break }
@@ -165,7 +181,7 @@ try {
             Start-Sleep -Milliseconds ($WarmupSeconds * 1000)
             $fgMem = Get-AliceTree -RootPid $fg.Process.Id -DataDir $fgData
             $fgCpu = Measure-Cpu -RootPid $fg.Process.Id -DataDir $fgData -Seconds $SampleSeconds
-            $fgLog = if (Test-Path $fgLogPath) { [System.IO.File]::ReadAllText($fgLogPath) } else { "" }
+            $fgLog = if (Test-Path $fgLogPath) { Read-TraceLog $fgLogPath } else { "" }
             $fgResting = $fgLog -match "session resting"
         } finally {
             if ($fg) { Stop-AliceRun -RootPid $fg.Process.Id -DataDir $fgData }
@@ -185,7 +201,7 @@ try {
             Start-Sleep -Milliseconds (($RestSeconds + 1) * 1000)
             $restMem = Get-AliceTree -RootPid $rest.Process.Id -DataDir $restData
             $restCpu = Measure-Cpu -RootPid $rest.Process.Id -DataDir $restData -Seconds $SampleSeconds
-            $restLog = if (Test-Path $restLogPath) { [System.IO.File]::ReadAllText($restLogPath) } else { "" }
+            $restLog = if (Test-Path $restLogPath) { Read-TraceLog $restLogPath } else { "" }
             $restState = @($restLog -split "`n" | Where-Object { $_ -match "session (resting|awake)" } | Select-Object -Last 1)
             $resting = ($restState.Count -gt 0 -and $restState[0] -match "resting")
             $sleeping = $restLog -match "tab 1 sleeping"

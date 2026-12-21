@@ -9,11 +9,12 @@ use std::fs;
 use std::io::Write as _;
 use std::path::PathBuf;
 use std::ptr;
-use std::time::{SystemTime, UNIX_EPOCH};
+use std::sync::{Mutex, OnceLock};
+use std::time::{Instant, SystemTime, UNIX_EPOCH};
 
 use alice_core::{
-    engine, resolve, BlockReason, HeaderPlan, Resolution, ResourceType, Session, Settings, Url,
-    Verdict,
+    engine, resolve, BlockReason, FilterEngine, HeaderPlan, Resolution, ResourceType, Session,
+    Settings, Url, Verdict,
 };
 
 use crate::icons::{self, Icon};
@@ -351,6 +352,7 @@ fn enable_dark_menus() {
 }
 
 pub fn run() {
+    boot_mark("run_start");
     let args: Vec<String> = std::env::args().skip(1).collect();
     if args.iter().any(|arg| arg == "--update-check") {
         let result = update::check();
@@ -369,12 +371,20 @@ pub fn run() {
             0
         });
     }
+    // The bundled list takes about 0.1 s to parse. Build it on a worker while
+    // the window and WebView2 start; the session below waits only if a request
+    // needs the rules before this worker has finished. If the thread cannot
+    // start, the lazy session parses the list on its first request instead.
+    let _ = std::thread::Builder::new()
+        .name("alice-filter-prefetch".to_string())
+        .spawn(FilterEngine::bundled);
     let (check, targets) = check::parse_flags(&args);
     let target = check::target(check, &targets);
     let mut prefs = load_preferences();
     check::apply_preferences(check, &mut prefs);
     let initial = initial_url(&target);
     let runtime = check::Runtime::new(check, &targets, &initial);
+    boot_mark("prefs");
 
     unsafe {
         SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
@@ -400,6 +410,7 @@ pub fn run() {
             }
         }
 
+        boot_mark("init");
         let instance = GetModuleHandleW(ptr::null());
         let class_name = wide("AliceNativeWindow");
         let brush_bg = CreateSolidBrush(BG);
@@ -456,9 +467,11 @@ pub fn run() {
             dpi = 96;
         }
 
+        boot_mark("window_created");
         let face_ui = wide("Segoe UI");
         let settings = prefs.settings;
-        let session = Session::new(settings);
+        let session = Session::new_lazy(settings);
+        boot_mark("session_ready");
         let bookmarks = load_bookmarks();
         let history = load_history();
         let mut app = Box::new(App {
@@ -521,6 +534,7 @@ pub fn run() {
         });
 
         APP = &mut *app;
+        boot_mark("app_ready");
         build_chrome(&mut app);
         layout(&mut app);
         SetTimer(hwnd, TIMER_IDLE, IDLE_TICK_MS, ptr::null_mut());
@@ -533,8 +547,10 @@ pub fn run() {
             );
         }
 
+        boot_mark("chrome_ready");
         ShowWindow(hwnd, SW_SHOW);
         UpdateWindow(hwnd);
+        boot_mark("window_shown");
         if app.settings.ephemeral && check == Check::None {
             // The previous launch's cookies, cache and storage are erased before
             // a new engine starts, so the next session begins from zero. Check
@@ -613,6 +629,50 @@ fn log(line: &str) {
         let _ = writeln!(file, "{line}");
     }
 }
+
+/// Opt-in startup timing marks. `ALICE_TRACE=1` buffers marks while the
+/// window and first tab start, then writes them to app.log before the first
+/// "tab 1 ready" line so measurements can see the time spent in each stage.
+fn boot_mark(label: &'static str) {
+    if std::env::var_os("ALICE_TRACE").is_none() {
+        return;
+    }
+    let start = BOOT_START.get_or_init(Instant::now);
+    if let Ok(mut marks) = BOOT_MARKS.get_or_init(|| Mutex::new(Vec::new())).lock() {
+        marks.push((label, start.elapsed().as_secs_f64() * 1000.0));
+    }
+}
+
+fn boot_flush() {
+    if std::env::var_os("ALICE_TRACE").is_none() {
+        return;
+    }
+    let Some(marks) = BOOT_MARKS.get() else {
+        return;
+    };
+    let Ok(mut marks) = marks.lock() else {
+        return;
+    };
+    if marks.is_empty() {
+        return;
+    }
+    let mut out = String::new();
+    for (label, ms) in marks.drain(..) {
+        out.push_str(&format!("boot {label} {ms:.1} ms\n"));
+    }
+    let dir = app_dir();
+    let _ = fs::create_dir_all(&dir);
+    if let Ok(mut file) = fs::OpenOptions::new()
+        .create(true)
+        .append(true)
+        .open(dir.join("app.log"))
+    {
+        let _ = file.write_all(out.as_bytes());
+    }
+}
+
+static BOOT_START: OnceLock<Instant> = OnceLock::new();
+static BOOT_MARKS: OnceLock<Mutex<Vec<(&'static str, f64)>>> = OnceLock::new();
 
 fn app_dir() -> PathBuf {
     if let Some(dir) = std::env::var_os("ALICE_DATA_DIR") {
@@ -2098,6 +2158,9 @@ unsafe fn new_tab(app: &mut App, url: String, activate: bool) -> usize {
         suspend_pending: false,
         memory_low: false,
     });
+    if id == 1 {
+        boot_mark("tab_opened");
+    }
     log(&format!("tab {id} opened"));
     let index = app.tabs.len() - 1;
     if activate || active_index(app).is_none() {
@@ -2106,6 +2169,9 @@ unsafe fn new_tab(app: &mut App, url: String, activate: bool) -> usize {
     let handler =
         webview2::controller_handler(app as *mut App as *mut c_void, id, controller_created);
     let hr = webview2::env_create_controller(app.env, app.hwnd, handler);
+    if id == 1 {
+        boot_mark("controller_requested");
+    }
     if hr < 0 {
         log(&format!(
             "tab {id} could not be created (0x{:08X})",
@@ -3220,7 +3286,9 @@ unsafe fn start_engine(app: &mut App) {
         .unwrap_or("100.0.0.0");
     let arguments = app.check.engine_arguments();
     let options = webview2::env_options(&arguments, target_version);
+    boot_mark("env_requested");
     let hr = create(runtime_ptr, data.as_ptr(), options as *mut c_void, handler);
+    boot_mark("env_call_returned");
     webview2::com_release(options as *mut c_void);
     if hr < 0 {
         fatal(&format!(
@@ -3240,6 +3308,7 @@ unsafe extern "system" fn env_created(app_ptr: *mut c_void, hr: i32, env: *mut c
     }
     unsafe {
         let app = &mut *(app_ptr as *mut App);
+        boot_mark("env_ready");
         webview2::com_add_ref(env);
         app.env = env;
         let initial = app.initial.clone();
@@ -3259,6 +3328,9 @@ unsafe extern "system" fn controller_created(
     }
     unsafe {
         let app = &mut *(app_ptr as *mut App);
+        if tag == 1 {
+            boot_mark("controller_ready_callback");
+        }
         let Some(index) = tab_index(app, tag) else {
             webview2::controller_close(controller);
             webview2::com_release(controller);
@@ -3316,6 +3388,9 @@ unsafe extern "system" fn controller_created(
             set_tab_memory_low(&mut app.tabs[index], true);
         }
 
+        if tag == 1 {
+            boot_mark("controller_handlers");
+        }
         let url = app.tabs[index].url.clone();
         if url.starts_with("alice:") {
             let html = internal_page_html(app, &url);
@@ -3346,6 +3421,10 @@ unsafe extern "system" fn controller_created(
                 update_star(app);
                 update_window_title(app);
             }
+        }
+        if tag == 1 {
+            boot_mark("navigated");
+            boot_flush();
         }
         log(&format!("tab {tag} ready · {url}"));
     }
