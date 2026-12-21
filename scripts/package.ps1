@@ -69,12 +69,13 @@ if ($NoInstaller) {
     if (-not $iscc) {
         throw "Inno Setup 6 (ISCC.exe) was not found. Install it or rerun with -NoInstaller."
     }
-    $version = "1.0.0"
-    $cargo = Join-Path $root "crates\alice-core\Cargo.toml"
+    $version = $null
+    $cargo = Join-Path $root "Cargo.toml"
     if (Test-Path $cargo) {
         $match = Select-String -Path $cargo -Pattern '^version\s*=\s*"([^"]+)"' | Select-Object -First 1
         if ($match) { $version = $match.Matches[0].Groups[1].Value }
     }
+    if (-not $version) { throw "could not read the workspace version from Cargo.toml" }
     & $iscc "/DMyAppVersion=$version" (Join-Path $root "installer\alice.iss")
     if ($LASTEXITCODE -ne 0) { throw "Inno Setup failed with exit code $LASTEXITCODE" }
     if (-not (Test-Path $setup)) { throw "installer was not produced: $setup" }
