@@ -1,5 +1,17 @@
 # Changelog
 
+## Alice 1.1.3 (Aurora)
+
+### Thin type and round shapes
+- **Thin type across the app and site:** native chrome and edit controls use Segoe UI at weight 100 (`UI_FONT_WEIGHT = FW_THIN`). New Tab, the find bar, internal pages and the website use weight 100 with `font-synthesis:none`; no 300–700 weight remains in those surfaces, so headings, labels and values are light with no faux bold. Windows popup menus, message boxes and title bars keep the system font. Dim small labels use brighter colors so weight 100 stays readable.
+- **Round controls:** the address field, tabs, bookmark chips, overflow chip and New Tab search form are pill shapes; toolbar hover buttons and find-bar buttons are circles; bookmark and history rows, the settings row container, stat tiles, the scrollbar and site cards use 18–20 px or fully round shapes. The site mock mirrors the pill address bar, pill tabs and circular toolbar buttons.
+- **Tests:** added checks that the native font weight is 100, the field and tab radii equal half the 28 px control height, and embedded pages, the find bar and the site carry weight 100 and pill radii. 99 automated tests pass.
+
+### Release reliability and polish
+- **macOS runner pin:** `.github/workflows/release.yml` and `.github/workflows/ci.yml` use `macos-15-intel` instead of `macos-latest`. GitHub-hosted macOS 26 arm64 runners often waited 15 minutes and were cancelled; the Intel macOS 15 image still cross-builds Apple Silicon and Intel targets.
+- **Paint cleanup:** tab painting borrows the title string instead of cloning it for each visible tab.
+- **1.1.3 measurements:** two sets of 3 runs on a busier desktop: cold start 148–153 ms to window, 578–585 ms to New Tab ready; awake 317.4–319.4 MB working set, 105.0–106.4 MB private, 0 ms/s CPU; resting 54.8–55.2 MB working set, 18.7–19.1 MB private, 128.5–128.7 MB commit, 0.78 ms/s CPU. Foreground held, rest, tab sleep and trim succeeded in all 6 runs.
+
 ## Alice 1.1.2 (Aurora)
 
 ### UI — Helium Compact layout

@@ -220,6 +220,7 @@ pub const DEFAULT_CHARSET: u32 = 1;
 pub const CLEARTYPE_QUALITY: u32 = 5;
 pub const FF_DONTCARE: u32 = 0;
 pub const DEFAULT_PITCH: u32 = 0;
+pub const FW_THIN: i32 = 100;
 pub const FW_LIGHT: i32 = 300;
 pub const FW_NORMAL: i32 = 400;
 pub const FW_SEMIBOLD: i32 = 600;

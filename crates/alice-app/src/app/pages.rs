@@ -21,18 +21,18 @@ pub(super) const FIND_SCRIPT: &str = r#"
   const shadow = host.attachShadow({ mode: 'closed' });
   const css = `
     :host{all:initial}
-    .bar{display:flex;align-items:center;gap:5px;padding:6px 6px 6px 10px;border-radius:12px;
+    .bar{display:flex;align-items:center;gap:5px;padding:6px 6px 6px 10px;border-radius:16px;
       background:rgba(20,21,27,.95);border:1px solid rgba(255,255,255,.13);color:#f4f4f7;
       box-shadow:0 18px 46px -20px rgba(0,0,0,.82),inset 0 1px 0 rgba(255,255,255,.08);
-      font:400 13px 'Segoe UI',system-ui,sans-serif;font-synthesis:none;backdrop-filter:blur(18px) saturate(150%);
+      font:100 13px 'Segoe UI',system-ui,sans-serif;font-synthesis:none;backdrop-filter:blur(18px) saturate(150%);
       -webkit-backdrop-filter:blur(18px) saturate(150%);max-width:calc(100vw - 36px)}
     .mk{width:17px;height:17px;flex:none;color:#9aa4ff}
     input{width:220px;min-width:90px;background:rgba(255,255,255,.06);border:1px solid transparent;
-      border-radius:8px;color:inherit;font:inherit;padding:6px 10px;outline:none}
-    input::placeholder{color:#858894}
+      border-radius:999px;color:inherit;font:inherit;padding:6px 12px;outline:none}
+    input::placeholder{color:#a2a6b4}
     input:focus{border-color:rgba(154,164,255,.65);background:rgba(255,255,255,.09)}
-    .count{min-width:42px;text-align:center;color:#a9abb4;font-variant-numeric:tabular-nums;font-size:11px;font-weight:400}
-    button{border:0;width:26px;height:26px;border-radius:8px;background:transparent;color:#a9abb4;
+    .count{min-width:42px;text-align:center;color:#c2c5d0;font-variant-numeric:tabular-nums;font-size:11px;font-weight:100}
+    button{border:0;width:26px;height:26px;border-radius:50%;background:transparent;color:#c2c5d0;
       cursor:pointer;display:grid;place-items:center;padding:0}
     button svg{width:15px;height:15px;display:block}
     button:hover{background:rgba(255,255,255,.12);color:#fff}
@@ -181,7 +181,7 @@ pub(super) const FIND_SCRIPT: &str = r#"
         if (position > last) fragment.appendChild(document.createTextNode(value.slice(last, position)));
         const mark = document.createElement('mark');
         mark.className = 'alice-hit';
-        mark.style.cssText = 'background:rgba(111,124,255,.34);color:inherit;border-radius:4px;padding:0 2px;box-decoration-break:clone';
+        mark.style.cssText = 'background:rgba(111,124,255,.34);color:inherit;border-radius:6px;padding:0 2px;box-decoration-break:clone';
         mark.textContent = value.slice(position, position + query.length);
         fragment.appendChild(mark);
         marks.push(mark);
@@ -251,14 +251,14 @@ pub(super) const FIND_SCRIPT: &str = r#"
 "#;
 
 const NEW_TAB_TEMPLATE: &str = r#"<!doctype html><html lang="en"><head><meta charset="utf-8"><meta name="color-scheme" content="dark"><meta name="viewport" content="width=device-width,initial-scale=1"><title>New Tab</title><style>
-html{color-scheme:dark}html,body{height:100%;margin:0}body{background:radial-gradient(680px 440px at 50% -12%,#1e253c 0,#15171d 56%,#101116 100%);color:#f4f5f8;font-family:'Segoe UI Variable Text','Segoe UI',system-ui;font-weight:400;font-synthesis:none;display:grid;place-items:center;min-height:100vh}
+html{color-scheme:dark}html,body{height:100%;margin:0}body{background:radial-gradient(680px 440px at 50% -12%,#1e253c 0,#15171d 56%,#101116 100%);color:#f4f5f8;font-family:'Segoe UI Variable Text','Segoe UI',system-ui;font-weight:100;font-synthesis:none;display:grid;place-items:center;min-height:100vh}
 main{width:min(600px,86vw);text-align:center;padding:20px 0 8px}.brand{display:flex;align-items:center;justify-content:center;gap:10px;margin-bottom:30px}.logo{display:grid;place-items:center;width:32px;height:32px;color:#aab3ff;filter:drop-shadow(0 0 14px rgba(111,124,255,.4))}.logo svg{display:block;width:100%;height:100%}
-.wordmark{font-size:22px;font-weight:500;letter-spacing:.16em;color:#f4f5f8}
-form{display:flex;align-items:center;gap:8px;background:rgba(26,28,36,.94);border:1px solid rgba(255,255,255,.09);border-radius:14px;padding:5px 5px 5px 15px;box-shadow:0 20px 48px -24px rgba(0,0,0,.9),inset 0 1px 0 rgba(255,255,255,.05);transition:border-color .18s,box-shadow .18s}
+.wordmark{font-size:22px;font-weight:100;letter-spacing:.16em;color:#f4f5f8}
+form{display:flex;align-items:center;gap:8px;background:rgba(26,28,36,.94);border:1px solid rgba(255,255,255,.09);border-radius:999px;padding:5px 5px 5px 17px;box-shadow:0 20px 48px -24px rgba(0,0,0,.9),inset 0 1px 0 rgba(255,255,255,.05);transition:border-color .18s,box-shadow .18s}
 form:focus-within{border-color:rgba(154,164,255,.6);box-shadow:0 22px 52px -24px rgba(0,0,0,.92),0 0 0 3px rgba(124,140,255,.12),inset 0 1px 0 rgba(255,255,255,.06)}
 .qmark{width:18px;height:18px;flex:none;color:#8f94a5;display:grid;place-items:center}.qmark svg{display:block;width:18px;height:18px}
-input{flex:1;min-width:0;background:transparent;border:0;outline:0;color:#f4f5f8;font:400 14.5px 'Segoe UI',system-ui;padding:10px 0;caret-color:#aab3ff}input:focus,input:focus-visible{outline:0}input::placeholder{color:#7d8292}::selection{background:rgba(124,140,255,.42)}
-button{background:#7c8cff;color:#0d0e13;border:0;border-radius:10px;padding:10px 18px;font:500 13px 'Segoe UI',system-ui;line-height:1.2;cursor:pointer;box-shadow:inset 0 1px 0 rgba(255,255,255,.2);transition:filter .16s,transform .16s}button:hover{filter:brightness(1.08)}button:active{transform:scale(.98)}
+input{flex:1;min-width:0;background:transparent;border:0;outline:0;color:#f4f5f8;font:100 14.5px 'Segoe UI',system-ui;padding:10px 0;caret-color:#aab3ff}input:focus,input:focus-visible{outline:0}input::placeholder{color:#9aa0b0}::selection{background:rgba(124,140,255,.42)}
+button{background:#7c8cff;color:#0d0e13;border:0;border-radius:999px;padding:10px 20px;font:100 13px 'Segoe UI',system-ui;line-height:1.2;cursor:pointer;box-shadow:inset 0 1px 0 rgba(255,255,255,.2);transition:filter .16s,transform .16s}button:hover{filter:brightness(1.08)}button:active{transform:scale(.98)}
 button:focus-visible{outline:2px solid #b8c0ff;outline-offset:2px}@media (prefers-reduced-motion:reduce){*{transition:none!important;animation:none!important}}
 </style></head><body><main><div class="brand"><span class="logo">{{MARK}}</span><span class="wordmark">alice</span></div>
 <form id="f" action="{{ACTION}}" method="get"><span class="qmark" aria-hidden="true"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round"><circle cx="10.5" cy="10.5" r="6.5"/><path d="M15.5 15.5L21 21"/></svg></span><input id="q" name="{{QUERY_KEY}}" autofocus autocomplete="off" spellcheck="false" placeholder="Search or enter address" aria-label="Search or enter address"><button type="submit">Search</button></form></main>
@@ -376,26 +376,26 @@ fn page_shell(title: &str, body: &str) -> String {
     let mark = ALICE_MARK;
     format!(
         "<!doctype html><html lang=\"en\"><head><meta charset=\"utf-8\"><meta name=\"color-scheme\" content=\"dark\"><meta name=\"viewport\" content=\"width=device-width,initial-scale=1\"><title>{title}</title>\
-         <style>html{{color-scheme:dark}}html,body{{margin:0;background:radial-gradient(820px 520px at 16% -16%,#1f2740 0,#15161b 54%,#111217 100%);color:#f4f5f8;font-family:'Segoe UI Variable Text','Segoe UI',system-ui;font-weight:400;font-synthesis:none;min-height:100%}}\
-         main{{max-width:760px;margin:0 auto;padding:38px 24px 72px}}.brand{{display:flex;align-items:center;gap:10px;margin-bottom:28px;color:#9aa4ff}}.brand>span{{display:inline-flex}}.brand svg{{width:26px;height:26px;filter:drop-shadow(0 0 12px rgba(111,124,255,.38))}}.brand .name{{font-size:16px;font-weight:500;letter-spacing:.14em;color:#f4f5f8}}\
-         h1{{font-size:27px;font-weight:500;letter-spacing:-.02em;margin:0 0 22px}}h2{{font-size:12px;font-weight:500;letter-spacing:.02em;color:#8b90a0;margin:26px 0 9px}}\
+         <style>html{{color-scheme:dark}}html,body{{margin:0;background:radial-gradient(820px 520px at 16% -16%,#1f2740 0,#15161b 54%,#111217 100%);color:#f4f5f8;font-family:'Segoe UI Variable Text','Segoe UI',system-ui;font-weight:100;font-synthesis:none;min-height:100%}}\
+         main{{max-width:760px;margin:0 auto;padding:38px 24px 72px}}.brand{{display:flex;align-items:center;gap:10px;margin-bottom:28px;color:#9aa4ff}}.brand>span{{display:inline-flex}}.brand svg{{width:26px;height:26px;filter:drop-shadow(0 0 12px rgba(111,124,255,.38))}}.brand .name{{font-size:16px;font-weight:100;letter-spacing:.14em;color:#f4f5f8}}\
+         h1{{font-size:27px;font-weight:100;letter-spacing:-.02em;margin:0 0 22px}}h2{{font-size:12px;font-weight:100;letter-spacing:.04em;color:#9aa0b0;margin:26px 0 9px}}::-webkit-scrollbar{{width:10px;height:10px}}::-webkit-scrollbar-thumb{{background:rgba(255,255,255,.16);border-radius:999px;border:3px solid transparent;background-clip:content-box}}::-webkit-scrollbar-track{{background:transparent}}\
          .sub{{color:#a0a5b5;font-size:13px;line-height:1.6;margin:0 0 16px}}\
          a{{color:#aeb6ff;text-decoration:none}}a:hover{{color:#fff;text-decoration:underline;text-underline-offset:3px}}\
-         ul{{list-style:none;padding:0;margin:0;display:flex;flex-direction:column;gap:8px}}li{{background:rgba(255,255,255,.03);border:1px solid rgba(255,255,255,.07);border-radius:12px;padding:13px 16px;transition:background .2s,border-color .2s}}li:hover{{background:rgba(255,255,255,.055);border-color:rgba(154,164,255,.22)}}\
-         li a{{font-size:14px}}li .u{{display:block;color:#7d8292;font-size:12px;margin-top:4px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}}
-         .bm-head{{display:flex;align-items:center;justify-content:space-between;gap:12px}}.bm-head>a{{min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}}.bm-actions{{display:flex;gap:6px;flex:none}}.bm-actions .mini{{font-size:11px;padding:5px 10px;border-radius:8px}}\
-         .empty{{color:#a4a8b7;padding:18px 20px;border-radius:12px;background:rgba(255,255,255,.03);border:1px solid rgba(255,255,255,.07);line-height:1.65;font-size:13.5px}}\
+         ul{{list-style:none;padding:0;margin:0;display:flex;flex-direction:column;gap:8px}}li{{background:rgba(255,255,255,.03);border:1px solid rgba(255,255,255,.07);border-radius:18px;padding:13px 16px;transition:background .2s,border-color .2s}}li:hover{{background:rgba(255,255,255,.055);border-color:rgba(154,164,255,.22)}}\
+         li a{{font-size:14px}}li .u{{display:block;color:#9aa0b0;font-size:12px;margin-top:4px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}}
+         .bm-head{{display:flex;align-items:center;justify-content:space-between;gap:12px}}.bm-head>a{{min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}}.bm-actions{{display:flex;gap:6px;flex:none}}.bm-actions .mini{{font-size:11px;padding:5px 11px;border-radius:999px}}\
+         .empty{{color:#a4a8b7;padding:18px 20px;border-radius:18px;background:rgba(255,255,255,.03);border:1px solid rgba(255,255,255,.07);line-height:1.65;font-size:13.5px}}\
          :focus-visible{{outline:2px solid #9aa4ff;outline-offset:2px}}\
-         .rows{{display:flex;flex-direction:column;border:1px solid rgba(255,255,255,.075);border-radius:14px;overflow:hidden;background:rgba(255,255,255,.025)}}\
+         .rows{{display:flex;flex-direction:column;border:1px solid rgba(255,255,255,.075);border-radius:20px;overflow:hidden;background:rgba(255,255,255,.025)}}\
          a.row,.row{{display:flex;align-items:center;gap:16px;padding:13px 16px;color:inherit;text-decoration:none;border-bottom:1px solid rgba(255,255,255,.055);transition:background .18s ease}}\
          a.row:last-child,.row:last-child{{border-bottom:0}}a.row:hover{{background:rgba(255,255,255,.05);text-decoration:none}}\
-         .row .copy{{display:flex;flex-direction:column;gap:2px;min-width:0}}.row .label{{font-weight:500;font-size:13.5px}}.row small{{color:#888d9d;font-size:12px;line-height:1.5}}.row .value{{margin-left:auto;color:#c2c5d0;font-size:12.5px;white-space:nowrap}}\
+         .row .copy{{display:flex;flex-direction:column;gap:2px;min-width:0}}.row .label{{font-weight:100;font-size:13.5px}}.row small{{color:#a8adbc;font-size:12px;line-height:1.5}}.row .value{{margin-left:auto;color:#c2c5d0;font-size:12.5px;white-space:nowrap}}\
          .switch{{margin-left:auto;flex:none;width:36px;height:20px;border-radius:999px;background:rgba(255,255,255,.12);position:relative;transition:background .2s ease}}\
          .switch i{{position:absolute;left:3px;top:3px;width:14px;height:14px;border-radius:50%;background:#b9bcc8;transition:transform .2s ease,background .2s ease}}\
          .switch.on{{background:rgba(124,140,255,.9)}}.switch.on i{{transform:translateX(16px);background:#fff}}\
-         .stats{{display:grid;grid-template-columns:repeat(4,1fr);gap:8px}}.stat{{padding:13px 15px;border-radius:12px;background:rgba(255,255,255,.03);border:1px solid rgba(255,255,255,.07)}}\
-         .stat span{{display:block;font-size:11.5px;letter-spacing:.02em;color:#858a9b}}.stat .v{{display:block;font-weight:400;font-size:22px;letter-spacing:-.02em;margin-top:3px;font-variant-numeric:tabular-nums}}.host{{color:#f4f5f8;font-weight:500}}\
-         .actions{{display:flex;gap:8px;flex-wrap:wrap;margin-top:14px}}.mini{{font-size:12.5px;color:#c9cdd8;padding:8px 14px;border-radius:9px;border:1px solid rgba(255,255,255,.1);background:rgba(255,255,255,.04);text-decoration:none;transition:background .18s,color .18s}}\
+         .stats{{display:grid;grid-template-columns:repeat(4,1fr);gap:8px}}.stat{{padding:13px 15px;border-radius:18px;background:rgba(255,255,255,.03);border:1px solid rgba(255,255,255,.07)}}\
+         .stat span{{display:block;font-size:11.5px;letter-spacing:.02em;color:#9aa0b0}}.stat .v{{display:block;font-weight:100;font-size:22px;letter-spacing:-.02em;margin-top:3px;font-variant-numeric:tabular-nums}}.host{{color:#f4f5f8;font-weight:100}}\
+         .actions{{display:flex;gap:8px;flex-wrap:wrap;margin-top:14px}}.mini{{font-size:12.5px;color:#c9cdd8;padding:8px 16px;border-radius:999px;border:1px solid rgba(255,255,255,.1);background:rgba(255,255,255,.04);text-decoration:none;transition:background .18s,color .18s}}\
          .mini:hover{{background:rgba(255,255,255,.085);color:#fff;text-decoration:none}}\
          @media (max-width:560px){{.stats{{grid-template-columns:1fr 1fr}}}}\n         @media (prefers-reduced-motion:reduce){{*{{transition:none!important;animation:none!important}}}}\
          </style></head><body>\
@@ -462,5 +462,59 @@ pub(super) fn internal_page_html(app: &App, page: &str) -> String {
             page_shell("Settings", &body)
         }
         _ => page_shell("Alice", "<div class=\"empty\">Unknown internal page.</div>"),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn embedded_pages_use_thin_type_and_round_shapes() {
+        let shell = page_shell("Settings", "<p>row</p>");
+        let new_tab = new_tab_html(alice_core::engine("ddg"));
+        for html in [&shell, &new_tab] {
+            assert!(html.contains("font-weight:100"));
+            assert!(html.contains("border-radius:999px"));
+            for bad in [
+                "font-weight:300",
+                "font-weight:400",
+                "font-weight:500",
+                "font-weight:600",
+                "font-weight:700",
+                "font:400",
+                "font:500",
+            ] {
+                assert!(!html.contains(bad), "page still has {bad}");
+            }
+        }
+        assert!(shell.contains("border-radius:20px"));
+        assert!(shell.contains("border-radius:18px"));
+        let site = include_str!("../../../../site/index.html");
+        assert!(site.contains("font-weight:100"));
+        assert!(site.contains("border-radius:999px"));
+        for bad in [
+            "font-weight:300",
+            "font-weight:400",
+            "font-weight:500",
+            "font-weight:600",
+            "font-weight:700",
+        ] {
+            assert!(!site.contains(bad), "site still has {bad}");
+        }
+        assert!(FIND_SCRIPT.contains("font:100 13px"));
+        assert!(FIND_SCRIPT.contains("border-radius:999px"));
+        assert!(FIND_SCRIPT.contains("border-radius:50%"));
+        for bad in [
+            "font-weight:300",
+            "font-weight:400",
+            "font-weight:500",
+            "font-weight:600",
+            "font-weight:700",
+            "font:400",
+            "font:500",
+        ] {
+            assert!(!FIND_SCRIPT.contains(bad), "find bar still has {bad}");
+        }
     }
 }

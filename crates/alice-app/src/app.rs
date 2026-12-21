@@ -32,7 +32,7 @@ const ICON: &[u8] = include_bytes!("../../../runtime/alice.ico");
 
 // Helium Compact layout: one 36 px bar holds navigation, address field,
 // tabs and actions. Controls follow Helium's compact constants: 28 px
-// fields and buttons, 3 px base padding, 8 px corners.
+// fields and buttons, 3 px base padding, thin type and pill radii.
 const BAR_H: i32 = 36;
 const BOOKS: i32 = 28;
 const BUTTON: i32 = 28;
@@ -40,9 +40,11 @@ const GAP: i32 = 3;
 const PAD: i32 = 6;
 const FIELD: i32 = 28;
 const GLYPH: i32 = 20;
-const FIELD_RADIUS: i32 = 8;
-const TAB_RADIUS: i32 = 8;
+const FIELD_RADIUS: i32 = 14;
+const TAB_RADIUS: i32 = 14;
 const CLOSE: i32 = 20;
+/// Native chrome and edit controls use thin type (weight 100).
+const UI_FONT_WEIGHT: i32 = FW_THIN;
 
 /// Idle governor: a hidden tab lowers its memory target at once and sleeps
 /// after 8 s in a foreground window. When Alice is minimized or in the
@@ -466,13 +468,13 @@ pub fn run() {
             pressed: None,
             hover_tab: None,
             hover_new_tab: false,
-            // Compact browser type: 13 px Segoe UI at normal weight.
+            // Compact browser type: 13 px Segoe UI at thin weight (100).
             font_ui: CreateFontW(
                 -(13 * dpi as i32 / 96),
                 0,
                 0,
                 0,
-                FW_NORMAL,
+                UI_FONT_WEIGHT,
                 0,
                 0,
                 0,
@@ -1638,12 +1640,12 @@ unsafe fn paint(hwnd: HWND) {
             .find(|tab| tab.id == hit.id)
             .map(|tab| {
                 if tab.title.is_empty() {
-                    "New Tab".to_string()
+                    "New Tab"
                 } else {
-                    tab.title.clone()
+                    tab.title.as_str()
                 }
             })
-            .unwrap_or_else(|| "New Tab".to_string());
+            .unwrap_or("New Tab");
         let text_left = hit.rect.left + scaled(app, 8);
         let text_right = if show_close {
             hit.close.left - scaled(app, 2)
@@ -1651,7 +1653,7 @@ unsafe fn paint(hwnd: HWND) {
             hit.rect.right - scaled(app, 6)
         };
         if text_right - text_left >= scaled(app, 6) {
-            let text = wide(&title);
+            let text = wide(title);
             let mut text_rect = RECT {
                 left: text_left,
                 top: hit.rect.top,
@@ -1727,7 +1729,7 @@ unsafe fn paint(hwnd: HWND) {
         let books = book_hits(app, client.right);
         let old_font = SelectObject(dc, app.font_ui as *mut c_void);
         for hit in &books {
-            fill_round(dc, &hit.rect, app.brush_button, scaled(app, 8));
+            fill_round(dc, &hit.rect, app.brush_button, scaled(app, BOOKS) / 2);
             let dot = scaled(app, 4);
             let middle = (hit.rect.top + hit.rect.bottom) / 2;
             let dot_rect = RECT {
@@ -3691,6 +3693,24 @@ mod tests {
             }
             _ => panic!("clicked link was not rewritten"),
         }
+    }
+
+    #[test]
+    fn ui_type_is_thin_and_native_controls_use_pill_radii() {
+        assert_eq!(UI_FONT_WEIGHT, FW_THIN);
+        assert_eq!(UI_FONT_WEIGHT, 100);
+        assert_eq!(FIELD_RADIUS * 2, FIELD);
+        assert_eq!(TAB_RADIUS * 2, FIELD);
+        assert_eq!(BOOKS, FIELD);
+        let html = new_tab_html(engine("ddg"));
+        assert!(html.contains("font-weight:100"));
+        assert!(html.contains("border-radius:999px"));
+        assert!(!html.contains("font-weight:400"));
+        assert!(!html.contains("font-weight:500"));
+        assert!(!html.contains("font:400"));
+        assert!(!html.contains("font:500"));
+        assert!(FIND_SCRIPT.contains("font:100 13px"));
+        assert!(!FIND_SCRIPT.contains("font-weight:400"));
     }
 
     #[test]

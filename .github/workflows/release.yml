@@ -114,7 +114,11 @@ jobs:
 
   macos:
     name: macOS arm64 and x64 launcher
-    runs-on: macos-latest
+    # GitHub-hosted macos-latest (macOS 26 arm64) often waits past the
+    # 15-minute queue limit; the Intel macOS 15 image gets runners faster and
+    # still cross-builds both Apple Silicon and Intel targets.
+    runs-on: macos-15-intel
+    timeout-minutes: 30
     steps:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@stable

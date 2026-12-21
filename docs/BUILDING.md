@@ -59,7 +59,7 @@ Then rebuild; the filter set is compiled into the binaries.
 
 1. **windows** — tests, builds, self-check, packages, checks files, smoke-tests silent install/uninstall, uploads `dist-windows`.
 2. **linux** — tests, builds, self-check, creates `Alice-Linux-x86_64.tar.gz`, uploads `dist-linux`.
-3. **macos** — tests, builds `aarch64-apple-darwin` and `x86_64-apple-darwin`, creates `Alice-macOS-arm64.zip` and `Alice-macOS-x64.zip`, uploads `dist-macos`.
+3. **macos** — runs on `macos-15-intel` (hosted macOS 26 arm64 runners often wait past the 15-minute queue limit; this image still cross-builds both targets), tests, builds `aarch64-apple-darwin` and `x86_64-apple-darwin`, creates `Alice-macOS-arm64.zip` and `Alice-macOS-x64.zip`, uploads `dist-macos`.
 4. **publish** — merges artifacts, writes LF-only sorted `SHA256SUMS.txt`, verifies it, checks all files exist, uploads `alice-release-all`, creates or clobbers the GitHub release.
 
 Bump the workspace version in `Cargo.toml`, update `CHANGELOG.md`, commit, tag `vX.Y.Z`, push the tag. The installed app's auto-update compares its own version to the latest release tag, so the new tag must be higher.

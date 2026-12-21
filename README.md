@@ -2,7 +2,7 @@
 
 **The quiet browser.** A Rust policy engine plus a native Windows window that upgrades, strips and filters every request before it leaves the machine.
 
-`alice-core 1.1.2` · codename **Aurora** · Windows native app · macOS/Linux/SteamOS launcher + CLI · [live site](https://alice-nb1tvs.freebuff.site)
+`alice-core 1.1.3` · codename **Aurora** · Windows native app · macOS/Linux/SteamOS launcher + CLI · [live site](https://alice-nb1tvs.freebuff.site)
 
 ## Pieces
 
@@ -11,6 +11,15 @@
 | `alice-core` | Zero-dependency engine: URL parse, DuckDuckGo-only omnibox, tracking strip, 102,316-host filter, header plan, storage partition, bounded cache. |
 | `alice-app` | Native Windows app: Win32 frame, Helium Compact single-row chrome, tabs, address field, bookmarks, settings, raw WebView2 host, auto-updater. Windows-only. |
 | `alice-shell` | `alice` CLI/launcher: audit, self-check, stats; opens a Chromium-family app window with a disposable profile on macOS/Linux (system browser fallback). |
+
+## What changed in 1.1.3
+
+- **Thin type across the app and site** — native chrome and edit controls use Segoe UI at weight 100 (`UI_FONT_WEIGHT = FW_THIN`). New Tab, the find bar, internal pages and the website use weight 100 with `font-synthesis:none`; no 300–700 weight remains in those surfaces, so headings, labels and values stay light with no faux bold. Windows popup menus, message boxes and title bars keep the system font. Dim small labels use brighter colors so weight 100 stays readable.
+- **Round shapes** — the address field and tabs are 14 px pill radii on 28 px controls, bookmark and overflow chips are pills, toolbar and find-bar buttons are circles, and page cards, list rows, the settings row container, stat tiles, the scrollbar and the New Tab search form use 18–20 px or fully round corners. The site mock mirrors the pill address bar, pill tabs and circular toolbar buttons.
+- **Release runner pin** — the macOS CI and release jobs use `macos-15-intel`; hosted `macos-latest` (macOS 26 arm64) often waited 15 minutes and was cancelled. The job still cross-builds Apple Silicon and Intel targets.
+- **Paint cleanup** — tab painting borrows the title instead of cloning a `String` for every visible tab.
+- **1.1.3 measurements** — two sets of 3 runs on a busier desktop: cold start 148–153 ms to window / 578–585 ms to New Tab ready; awake 317.4–319.4 MB working set / 105.0–106.4 MB private / 176.2–182.3 MB commit with 0 ms/s CPU; resting 54.8–55.2 MB working set / 18.7–19.1 MB private / 128.5–128.7 MB commit with 0.78 ms/s CPU. Foreground held, rest, tab sleep and trim confirmed in all 6 runs. The UI pass adds no startup work; cold start measured slower than the 1.1.2 run on this desktop.
+- Includes 1.1.2: Helium Compact chrome, tab overflow window, opt-in erase, rest/wake proof.
 
 ## What changed in 1.1.2
 
@@ -33,7 +42,7 @@
 ## Browser
 
 - Win32 + WebView2 native window on Windows 10/11 x64. No Helium/Chrome/Edge window is launched.
-- Dark only. One 36 px Helium Compact bar: 28 px Back, Forward, Reload, Star and Menu buttons with thin 20 px GDI+ glyphs, a rounded address field (8 px corners, accent focus ring), inline rounded tabs with the close cross on the active or hovered tab, plus native dark menus and bookmark editor.
+- Dark only. One 36 px Helium Compact bar: 28 px Back, Forward, Reload, Star and Menu buttons with thin 20 px GDI+ glyphs, a pill address field (14 px radius, accent focus ring), inline pill tabs with the close cross on the active or hovered tab, plus native dark menus and bookmark editor.
 - Tabs: **+**, `Ctrl+T` new; **×**, `Ctrl+W`, middle-click close; `Ctrl+Tab` / `Ctrl+Shift+Tab` cycle; `Ctrl+Shift+T` reopen. `Ctrl+L`/`Ctrl+K` address bar, `Ctrl+F` find, `Ctrl+D` bookmark, `Ctrl+H` history.
 - Every tab is its own WebView2 controller. Hidden tabs get the low memory target and sleep after 8 s; minimised or unfocused puts every controller into full rest on the next tick (≤0.25 s). While resting, the governor runs at 1 Hz, does no COM work for suspended tabs, and trims the process tree's working set once every tab confirms sleep; no page scripts or wake timer. Click, key or activation wakes the active tab in place.
 - Settings (`alice:settings`): protection switches (ads, HTTPS upgrade, tracking strip, referrer, cosmetic hiding, erase session — off by default), stats, zoom, history/cache clear. DuckDuckGo is the only engine; the separate Search and Where sections are gone.
@@ -58,7 +67,7 @@ WebView2 Runtime is required on Windows (included with Windows 10/11). The profi
 ```bash
 git clone https://github.com/fuvji/alice
 cd alice
-./scripts/build.sh test        # 97 tests
+./scripts/build.sh test        # 99 tests
 ./scripts/build.sh release
 ./target/release/alice --self-check
 ./scripts/package.ps1          # Windows dist/ (Inno Setup 6 for setup exe)
@@ -107,11 +116,11 @@ Windows · x86_64 · 16 logical cores · WebView2 159.0.4402.72 · median of 3 r
 
 Working set is physical memory in use, including shared pages; private working set is unique physical memory; commit is private virtual memory committed. Windows counts process CPU in 15.6 ms ticks: for 1.1.1 no CPU tick appeared in any 15–20 s awake or resting sample (below 0.8 ms/s); 1.1.2 measured 0.78 ms/s awake (3 ticks in 60 s) and 0 ms/s resting. 1.1.0 rested at 4 Hz; 1.1.1 and 1.1.2 rest at 1 Hz and trim working sets once all tabs confirm suspension. Resting commit in 1.1.2 was higher (191.9 MB) while working set fell further; commit depends on WebView2's suspended-page bookkeeping.
 
-The awake sample uses `ALICE_NO_REST=1`, the app's built-in foreground-like hold, so a desktop focus change on the test PC cannot sleep Alice mid-sample; memory and CPU are measured on the real Alice and WebView2 process tree. The resting sample uses no switch and is minimized normally.
+The awake sample uses `ALICE_NO_REST=1`, the app's built-in foreground-like hold, so a desktop focus change on the test PC cannot sleep Alice mid-sample; memory and CPU are measured on the real Alice and WebView2 process tree. The resting sample uses no switch and is minimized normally. Alice 1.1.3 was measured twice with the same 3-run command on a busier desktop: cold start 148–153 ms to window and 578–585 ms to New Tab ready; awake 317.4–319.4 MB working set, 105.0–106.4 MB private, 176.2–182.3 MB commit, 0 ms/s CPU; resting 54.8–55.2 MB working set, 18.7–19.1 MB private, 128.5–128.7 MB commit, 0.78 ms/s CPU (one 15.6 ms tick over 60 s). Resting commit fell back near the 1.1.1 level. Foreground held, rest, tab sleep and trim succeeded in all 6 runs. Cold start measured slower than the 1.1.2 run on this desktop; the UI pass adds no startup work.
 
 ## Tests
 
-`cargo test --workspace --release` — 97 automated tests: 64 core unit, 10 engine integration, 19 native app (Windows), 3 shell, 1 documentation. `alice --self-check` adds 16 in-binary checks against the shipped filter set. Six PowerShell proof scripts drive the live WebView2 app: headers, traffic blocking, find-in-page, tab suspend/resume, cosmetic hiding, and full rest → trim → restore → stay awake (`test-rest-wake.ps1`).
+`cargo test --workspace --release` — 99 automated tests: 64 core unit, 10 engine integration, 21 native app (Windows), 3 shell, 1 documentation. `alice --self-check` adds 16 in-binary checks against the shipped filter set. Six PowerShell proof scripts drive the live WebView2 app: headers, traffic blocking, find-in-page, tab suspend/resume, cosmetic hiding, and full rest → trim → restore → stay awake (`test-rest-wake.ps1`).
 
 ## Layout
 
