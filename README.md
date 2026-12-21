@@ -14,7 +14,7 @@
 
 ## What changed in 1.1.2
 
-- **Helium Compact chrome** — one 36 px bar holds Back, Forward, Reload, the address field, inline tabs with the new-tab button, Star and Menu. Controls are 28 px tall with 20 px glyph boxes, 3 px gaps and 8 px corners. Tabs are rounded fills without an underline; the close cross shows on the active or hovered tab. The bookmarks strip is 28 px and still appears only when a bookmark exists.
+- **Helium Compact chrome** — one 36 px bar holds Back, Forward, Reload, the address field, inline tabs with the new-tab button, Star and Menu. Controls are 28 px tall with 20 px glyph boxes, 3 px gaps and 8 px corners. Tabs are rounded fills without an underline; a wide active tab and a hovered tab show the close cross. When tabs do not fit at 36 px each, the bar shows a window of tabs around the active tab plus a `+N` overflow chip that cycles to the next tab; the window has a 560×360 minimum client size.
 - **Cleaner pages** — New Tab is just the mark, wordmark, rounded-search field and flat Search button. Settings drops the Search and Where sections, internal page shells drop brand crumbs and filler copy, About drops its marketing line, and the blocked page wording is shorter. The address hint is "Search or enter address".
 - **Erase session data is off by default** — the profile persists between launches until you turn the switch on in Settings. `Settings::strict()` and the engine test now expect `ephemeral = false`.
 - **Permanent rest/wake proof** — `scripts/test-rest-wake.ps1` opens a ticking local page, minimizes Alice until the trace shows `session resting`, `tab 1 sleeping` and `rest trim`, checks that ticks stop, restores and focuses the window, then proves `tab 1 resumed`, `session awake`, counter continuation, a 2.5 s awake hold with no rest, and a second trim after another minimize. `scripts/verify.sh` runs it, and `docs/BUILDING.md` documents it.
@@ -58,7 +58,7 @@ WebView2 Runtime is required on Windows (included with Windows 10/11). The profi
 ```bash
 git clone https://github.com/fuvji/alice
 cd alice
-./scripts/build.sh test        # 95 tests
+./scripts/build.sh test        # 97 tests
 ./scripts/build.sh release
 ./target/release/alice --self-check
 ./scripts/package.ps1          # Windows dist/ (Inno Setup 6 for setup exe)
@@ -111,7 +111,7 @@ The awake sample uses `ALICE_NO_REST=1`, the app's built-in foreground-like hold
 
 ## Tests
 
-`cargo test --workspace --release` — 95 automated tests: 64 core unit, 10 engine integration, 17 native app (Windows), 3 shell, 1 documentation. `alice --self-check` adds 16 in-binary checks against the shipped filter set. Six PowerShell proof scripts drive the live WebView2 app: headers, traffic blocking, find-in-page, tab suspend/resume, cosmetic hiding, and full rest → trim → restore → stay awake (`test-rest-wake.ps1`).
+`cargo test --workspace --release` — 97 automated tests: 64 core unit, 10 engine integration, 19 native app (Windows), 3 shell, 1 documentation. `alice --self-check` adds 16 in-binary checks against the shipped filter set. Six PowerShell proof scripts drive the live WebView2 app: headers, traffic blocking, find-in-page, tab suspend/resume, cosmetic hiding, and full rest → trim → restore → stay awake (`test-rest-wake.ps1`).
 
 ## Layout
 

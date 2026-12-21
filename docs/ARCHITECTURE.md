@@ -42,6 +42,16 @@ Each tick reads `GetForegroundWindow` and `IsIconic`. Alice counts as background
 - `ALICE_NO_REST=1` holds a foreground-like state for unattended proof scripts and the foreground phase of `scripts/measure.ps1`; `--idle-check` isolates its own stage machine.
 - `scripts/test-idle.ps1` proves hidden-tab ticks stop while suspended and resume from the next value, with URL/title intact. `scripts/test-rest-wake.ps1` is the permanent live proof for full rest: it opens a ticking local page, minimizes until the trace shows `session resting`, `tab 1 sleeping` and `rest trim`, checks that page ticks stop, restores and focuses the window, and asserts `tab 1 resumed`, `session awake`, counter continuation with no reset, a continuous 2.5 s awake hold with Alice in the foreground, and a second rest and trim after another minimize. Its FocusKeeper helper only reacquires the foreground window when another desktop window takes it. `scripts/measure.ps1` measures real cold start, process-tree memory, commit and CPU foreground and resting.
 
+## Compact chrome
+
+`chrome_geometry(width, dpi, ids, active)` is a pure function that returns every rect in the 36 px bar: Back, Forward, Reload, address field, visible tabs, optional overflow chip, New Tab, Star and Menu. It is unit-tested for bounds, pairwise non-overlap, close-cross containment, active-tab visibility and hidden-tab counts across widths 300–1600 at 96 DPI and 560–1600 at 120/144 DPI with 0–40 tabs.
+
+- Tabs target 176 px and never go below 36 px. When all tabs fit at 36 px or more, all are drawn.
+- When they do not fit, the bar shows a window of tabs around the active tab plus a right-aligned `+N` overflow chip; clicking the chip activates the next tab, which moves the window. The chip hides the count of tabs outside the window.
+- A close cross is drawn and clickable only inside its tab. The active tab shows its cross when it is at least 64 px wide; narrower active tabs show their title and reveal the cross on hover. Inactive tabs show the cross on hover.
+- `WM_GETMINMAXINFO` sets a 560×360 minimum client size so the bar cannot collapse.
+- `settings.conf` carries `settings_version=2`; a file without it (1.1.1 or older) resets `ephemeral` to off once, because 1.1.1 wrote `ephemeral=1` on any settings save.
+
 ## New Tab and internal pages
 
 New Tab is inline HTML loaded with `NavigateToString`; no network request renders it. The search bar is focused on page load and on tab/window activation (`controller_move_focus` + injected focus script). Only DuckDuckGo is used; `!gh`, `!w`, `!yt`, `!so`, `!npm`, `!crates`, `!mdn`, `!aw`, `!osm`, `!ddg` navigate locally and all other `!x` text searches DuckDuckGo. `alice:bookmarks`, `alice:history`, `alice:settings` work from the address bar. Find-in-page injects a closed-shadow rounded bar; `--find-check` drives its real listeners.

@@ -63,6 +63,17 @@ const SIZE_MINIMIZED: usize = 1;
 const ADDRESS_HINT: &str = "Search or enter address";
 const NEW_TAB: i32 = 28;
 const TAB_MAX: i32 = 176;
+/// Minimum comfortable tab width; narrower space switches to a tab window
+/// with an overflow chip.
+const TAB_MIN: i32 = 36;
+/// An active tab only keeps its close cross when it is this wide; narrower
+/// active tabs show their title and reveal the cross on hover.
+const TAB_CLOSE_MIN: i32 = 64;
+const OVERFLOW: i32 = 30;
+const SETTINGS_VERSION: u32 = 2;
+/// Smallest client width that keeps the compact bar readable.
+const MIN_CLIENT_W: i32 = 560;
+const MIN_CLIENT_H: i32 = 360;
 
 const BG: u32 = rgb(0x0f, 0x10, 0x14);
 const BAR: u32 = rgb(0x15, 0x16, 0x1b);
@@ -218,10 +229,26 @@ enum Tool {
     Menu,
 }
 
+#[derive(Clone, Copy)]
+struct TabOverflow {
+    rect: RECT,
+    hidden: usize,
+}
+
 struct ChromeLayout {
     bar: Toolbar,
     tabs: Vec<TabHit>,
     new_tab: RECT,
+    overflow: Option<TabOverflow>,
+}
+
+#[repr(C)]
+struct MinMaxInfo {
+    reserved: POINT,
+    max_size: POINT,
+    max_position: POINT,
+    min_track_size: POINT,
+    max_track_size: POINT,
 }
 
 struct Toolbar {
@@ -268,8 +295,12 @@ unsafe fn app() -> &'static mut App {
     unsafe { &mut *APP }
 }
 
+fn sc(dpi: u32, value: i32) -> i32 {
+    (value * dpi as i32 / 96).max(1)
+}
+
 fn scaled(app: &App, value: i32) -> i32 {
-    (value * app.dpi as i32 / 96).max(1)
+    sc(app.dpi, value)
 }
 
 fn active_index(app: &App) -> Option<usize> {
@@ -605,13 +636,11 @@ struct Preferences {
     settings: Settings,
 }
 
-fn load_preferences() -> Preferences {
+fn parse_preferences(text: &str) -> Preferences {
     let mut prefs = Preferences {
         settings: Settings::strict(),
     };
-    let Ok(text) = fs::read_to_string(settings_path()) else {
-        return prefs;
-    };
+    let mut version = 1u32;
     for line in text.lines() {
         let Some((key, value)) = line.split_once('=') else {
             continue;
@@ -619,6 +648,7 @@ fn load_preferences() -> Preferences {
         let value = value.trim();
         let on = matches!(value, "1" | "true" | "yes" | "on");
         match key.trim() {
+            "settings_version" => version = value.parse().unwrap_or(1),
             "block_ads" => prefs.settings.block_ads = on,
             "strip_trackers" => prefs.settings.strip_trackers = on,
             "https_upgrade" => prefs.settings.https_upgrade = on,
@@ -628,7 +658,21 @@ fn load_preferences() -> Preferences {
             _ => {}
         }
     }
+    if version < SETTINGS_VERSION {
+        // 1.1.1 and older wrote ephemeral=1 whenever any switch was saved.
+        // Reset it once so the new opt-in default reaches upgraded profiles.
+        prefs.settings.ephemeral = false;
+    }
     prefs
+}
+
+fn load_preferences() -> Preferences {
+    match fs::read_to_string(settings_path()) {
+        Ok(text) => parse_preferences(&text),
+        Err(_) => Preferences {
+            settings: Settings::strict(),
+        },
+    }
 }
 
 fn save_preferences(settings: Settings) {
@@ -636,7 +680,8 @@ fn save_preferences(settings: Settings) {
     let _ = fs::write(
         settings_path(),
         format!(
-            "block_ads={}\nstrip_trackers={}\nhttps_upgrade={}\nstrict_referrer={}\nephemeral={}\ncosmetic_css={}\n",
+            "settings_version={}\nblock_ads={}\nstrip_trackers={}\nhttps_upgrade={}\nstrict_referrer={}\nephemeral={}\ncosmetic_css={}\n",
+            SETTINGS_VERSION,
             settings.block_ads as u8,
             settings.strip_trackers as u8,
             settings.https_upgrade as u8,
@@ -1205,39 +1250,65 @@ unsafe fn build_chrome(app: &mut App) {
     }
 }
 
-/// One geometry source for the compact bar, shared by layout, paint and hit
-/// tests. Order: back, forward, reload, address field, tabs with new-tab
-/// button, star, menu -- all on a single 36 px row, Helium Compact style.
-fn chrome_layout(app: &App, width: i32) -> ChromeLayout {
+fn tab_capacity(span: i32, min_width: i32, gap: i32) -> i32 {
+    if span <= 0 {
+        0
+    } else if span < min_width {
+        1
+    } else {
+        ((span + gap) / (min_width + gap)).max(1)
+    }
+}
+
+fn tab_rect(left: i32, width: i32, top: i32, bottom: i32) -> RECT {
+    RECT {
+        left,
+        top,
+        right: left + width,
+        bottom,
+    }
+}
+
+fn tab_close_rect(rect: &RECT, dpi: u32, field: i32, top: i32) -> RECT {
+    let close_size = sc(dpi, CLOSE);
+    let close_margin = sc(dpi, 4);
+    if rect.right - rect.left < close_size + 2 * close_margin {
+        return RECT {
+            left: 0,
+            top: 0,
+            right: 0,
+            bottom: 0,
+        };
+    }
+    RECT {
+        left: rect.right - close_margin - close_size,
+        top: top + (field - close_size) / 2,
+        right: rect.right - close_margin,
+        bottom: top + (field + close_size) / 2,
+    }
+}
+
+/// Pure compact-bar geometry, unit-tested across widths, DPI scales and tab
+/// counts. Order: back, forward, reload, address field, tab window, overflow
+/// chip (when tabs do not fit at TAB_MIN), new-tab button, star, menu.
+fn chrome_geometry<I>(width: i32, dpi: u32, ids: I, active: Option<usize>) -> ChromeLayout
+where
+    I: ExactSizeIterator<Item = usize>,
+{
     let width = width.max(1);
-    let button = scaled(app, BUTTON);
-    let field = scaled(app, FIELD);
-    let gap = scaled(app, GAP);
-    let pad = scaled(app, PAD);
-    let bar_h = scaled(app, BAR_H);
+    let button = sc(dpi, BUTTON);
+    let field = sc(dpi, FIELD);
+    let gap = sc(dpi, GAP);
+    let pad = sc(dpi, PAD);
+    let bar_h = sc(dpi, BAR_H);
     let top = ((bar_h - field) / 2).max(0);
     let bottom = top + field;
     let mut x = pad;
-    let back = RECT {
-        left: x,
-        top,
-        right: x + button,
-        bottom,
-    };
+    let back = tab_rect(x, button, top, bottom);
     x += button + gap;
-    let forward = RECT {
-        left: x,
-        top,
-        right: x + button,
-        bottom,
-    };
+    let forward = tab_rect(x, button, top, bottom);
     x += button + gap;
-    let reload = RECT {
-        left: x,
-        top,
-        right: x + button,
-        bottom,
-    };
+    let reload = tab_rect(x, button, top, bottom);
     let left_end = reload.right + gap;
     let menu = RECT {
         left: width - pad - button,
@@ -1254,22 +1325,22 @@ fn chrome_layout(app: &App, width: i32) -> ChromeLayout {
     let tabs_right = star.left - gap;
     let available = (tabs_right - left_end).max(0);
 
-    let new_width = scaled(app, NEW_TAB);
-    let count = app.tabs.len() as i32;
-    let max_tab = scaled(app, TAB_MAX);
+    let new_width = sc(dpi, NEW_TAB);
+    let count = ids.len() as i32;
+    let max_tab = sc(dpi, TAB_MAX);
     let natural_tabs = if count > 0 {
         count * max_tab + count * gap + new_width
     } else {
         new_width
     };
-    let min_field = scaled(app, 180).min((available / 2).max(1));
+    let min_field = sc(dpi, 180).min((available / 2).max(1));
     let field_width = if available >= natural_tabs + gap + min_field {
         available - gap - natural_tabs
     } else {
-        let share = ((available - gap) * 2 / 5)
-            .max(scaled(app, 120))
-            .min((available - gap - new_width).max(1));
-        share.max(1)
+        ((available - gap) * 2 / 5)
+            .max(sc(dpi, 120))
+            .min((available - gap - new_width).max(1))
+            .max(1)
     };
     let tabs_area = (available - gap - field_width).max(0);
     let edit = RECT {
@@ -1279,40 +1350,67 @@ fn chrome_layout(app: &App, width: i32) -> ChromeLayout {
         bottom,
     };
     let tabs_left = edit.right + gap;
+    let tabs_span = (tabs_area - new_width - gap).max(0);
 
-    let mut hits = Vec::with_capacity(app.tabs.len());
-    let mut tx = tabs_left;
-    if count > 0 {
-        let usable = (tabs_area - new_width - count * gap).max(0);
-        let tab_width = (usable / count).clamp(1, max_tab);
-        let close_size = scaled(app, CLOSE);
-        let close_margin = scaled(app, 4);
-        for tab in &app.tabs {
-            let rect = RECT {
-                left: tx,
-                top,
-                right: tx + tab_width,
-                bottom,
-            };
-            let close_left = (rect.right - close_margin - close_size).max(rect.left + 2);
-            let close = RECT {
-                left: close_left,
-                top: top + (field - close_size) / 2,
-                right: close_left + close_size,
-                bottom: top + (field + close_size) / 2,
-            };
-            hits.push(TabHit {
-                id: tab.id,
-                rect,
-                close,
-            });
-            tx += tab_width + gap;
+    let mut hits = Vec::new();
+    let mut overflow = None;
+    if count > 0 && tabs_span > 0 {
+        let tab_min = sc(dpi, TAB_MIN);
+        let full = tab_capacity(tabs_span, tab_min, gap);
+        if count <= full {
+            let visible = count as usize;
+            let tab_width = ((tabs_span - gap * (count - 1)) / count).clamp(1, max_tab);
+            hits.reserve(visible);
+            let mut tx = tabs_left;
+            for id in ids.take(visible) {
+                let rect = tab_rect(tx, tab_width, top, bottom);
+                let close = tab_close_rect(&rect, dpi, field, top);
+                hits.push(TabHit { id, rect, close });
+                tx += tab_width + gap;
+            }
+        } else {
+            let chip = sc(dpi, OVERFLOW).min((tabs_span / 2).max(0));
+            let span = (tabs_span - chip - gap).max(0);
+            let capacity = tab_capacity(span, tab_min, gap);
+            if capacity > 0 && chip > 0 {
+                let visible = (count as usize).min(capacity as usize);
+                let tab_width = ((span - gap * (visible as i32 - 1)) / visible as i32)
+                    .clamp(1, max_tab);
+                let active = active.unwrap_or(0).min(count as usize - 1);
+                let start = active
+                    .saturating_sub(visible / 2)
+                    .min(count as usize - visible);
+                hits.reserve(visible);
+                let mut tx = tabs_left;
+                for id in ids.skip(start).take(visible) {
+                    let rect = tab_rect(tx, tab_width, top, bottom);
+                    let close = tab_close_rect(&rect, dpi, field, top);
+                    hits.push(TabHit { id, rect, close });
+                    tx += tab_width + gap;
+                }
+                let chip_left = tabs_left + tabs_span - chip;
+                overflow = Some(TabOverflow {
+                    rect: RECT {
+                        left: chip_left,
+                        top,
+                        right: chip_left + chip,
+                        bottom,
+                    },
+                    hidden: count as usize - visible,
+                });
+            }
         }
     }
+    let new_left = if count > 0 && tabs_span > 0 {
+        tabs_left + tabs_span + gap
+    } else {
+        tabs_left
+    };
+    let new_right = (new_left + new_width).min(tabs_right.max(new_left));
     let new_tab = RECT {
-        left: tx,
+        left: new_left,
         top,
-        right: (tx + new_width).min(tabs_right.max(tx + 1)),
+        right: new_right,
         bottom,
     };
     ChromeLayout {
@@ -1326,7 +1424,29 @@ fn chrome_layout(app: &App, width: i32) -> ChromeLayout {
         },
         tabs: hits,
         new_tab,
+        overflow,
     }
+}
+
+/// One geometry source for the compact bar, shared by layout, paint and hit
+/// tests.
+fn chrome_layout(app: &App, width: i32) -> ChromeLayout {
+    chrome_geometry(
+        width,
+        app.dpi,
+        app.tabs.iter().map(|tab| tab.id),
+        active_index(app),
+    )
+}
+
+fn close_visible(app: &App, hit: &TabHit, active: Option<usize>, hovered: bool) -> bool {
+    if hit.close.right <= hit.close.left || hit.close.bottom <= hit.close.top {
+        return false;
+    }
+    if hovered {
+        return true;
+    }
+    active == Some(hit.id) && (hit.rect.right - hit.rect.left) >= scaled(app, TAB_CLOSE_MIN)
 }
 
 unsafe fn layout(app: &mut App) {
@@ -1506,6 +1626,7 @@ unsafe fn paint(hwnd: HWND) {
     for hit in &chrome.tabs {
         let is_active = active == Some(hit.id);
         let hovered = app.hover_tab == Some(hit.id);
+        let show_close = close_visible(app, hit, active, hovered);
         if is_active {
             fill_round(dc, &hit.rect, app.brush_tab, scaled(app, TAB_RADIUS));
         } else if hovered {
@@ -1523,23 +1644,30 @@ unsafe fn paint(hwnd: HWND) {
                 }
             })
             .unwrap_or_else(|| "New Tab".to_string());
-        let text = wide(&title);
-        let mut text_rect = RECT {
-            left: hit.rect.left + scaled(app, 10),
-            top: hit.rect.top,
-            right: hit.close.left - scaled(app, 2),
-            bottom: hit.rect.bottom,
+        let text_left = hit.rect.left + scaled(app, 8);
+        let text_right = if show_close {
+            hit.close.left - scaled(app, 2)
+        } else {
+            hit.rect.right - scaled(app, 6)
         };
-        SetTextColor(dc, if is_active { TEXT } else { TEXT_DIM });
-        DrawTextW(
-            dc,
-            text.as_ptr(),
-            -1,
-            &mut text_rect,
-            DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS | DT_NOPREFIX,
-        );
-
-        if is_active || hovered {
+        if text_right - text_left >= scaled(app, 6) {
+            let text = wide(&title);
+            let mut text_rect = RECT {
+                left: text_left,
+                top: hit.rect.top,
+                right: text_right,
+                bottom: hit.rect.bottom,
+            };
+            SetTextColor(dc, if is_active { TEXT } else { TEXT_DIM });
+            DrawTextW(
+                dc,
+                text.as_ptr(),
+                -1,
+                &mut text_rect,
+                DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS | DT_NOPREFIX,
+            );
+        }
+        if show_close {
             icons::draw(
                 dc,
                 Icon::Close,
@@ -1547,6 +1675,20 @@ unsafe fn paint(hwnd: HWND) {
                 if is_active { ICON_TEXT } else { TEXT_DIM },
             );
         }
+    }
+
+    if let Some(ov) = chrome.overflow {
+        fill_round(dc, &ov.rect, app.brush_button, scaled(app, TAB_RADIUS));
+        let label = wide(&format!("+{}", ov.hidden));
+        let mut text_rect = ov.rect;
+        SetTextColor(dc, TEXT_DIM);
+        DrawTextW(
+            dc,
+            label.as_ptr(),
+            -1,
+            &mut text_rect,
+            DT_CENTER | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX,
+        );
     }
 
     if app.hover_new_tab {
@@ -1623,6 +1765,17 @@ fn inside(rect: &RECT, x: i32, y: i32) -> bool {
 unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, w: WPARAM, l: LPARAM) -> LRESULT {
     unsafe {
         match msg {
+            WM_GETMINMAXINFO => {
+                let info = l as *mut MinMaxInfo;
+                if !info.is_null() {
+                    let dpi = if APP.is_null() { 96 } else { app().dpi };
+                    (*info).min_track_size = POINT {
+                        x: sc(dpi, MIN_CLIENT_W),
+                        y: sc(dpi, MIN_CLIENT_H),
+                    };
+                }
+                0
+            }
             WM_SIZE => {
                 if !APP.is_null() {
                     let app = app();
@@ -1885,8 +2038,8 @@ unsafe fn tab_click(x: i32, y: i32) {
     let chrome = chrome_layout(app, client.right);
     let active = active_id(app);
     for hit in &chrome.tabs {
-        let close_visible = active == Some(hit.id) || app.hover_tab == Some(hit.id);
-        if close_visible && inside(&hit.close, x, y) {
+        let hovered = app.hover_tab == Some(hit.id);
+        if close_visible(app, hit, active, hovered) && inside(&hit.close, x, y) {
             close_tab(app, hit.id);
             return;
         }
@@ -1894,6 +2047,12 @@ unsafe fn tab_click(x: i32, y: i32) {
     for hit in &chrome.tabs {
         if inside(&hit.rect, x, y) {
             activate_tab(app, hit.id);
+            return;
+        }
+    }
+    if let Some(ov) = chrome.overflow {
+        if inside(&ov.rect, x, y) {
+            cycle_tab(app, 1);
             return;
         }
     }
@@ -3541,6 +3700,115 @@ mod tests {
             top_level_policy(&mut session, "https://news.example/story?id=7"),
             NavPolicy::Allow
         ));
+    }
+
+    #[test]
+    fn legacy_settings_reset_erase_session_to_off() {
+        let legacy = "block_ads=1\nstrip_trackers=1\nhttps_upgrade=1\nstrict_referrer=1\nephemeral=1\ncosmetic_css=1\n";
+        let prefs = parse_preferences(legacy);
+        assert!(!prefs.settings.ephemeral);
+        assert!(prefs.settings.block_ads);
+        assert!(prefs.settings.cosmetic_css);
+        assert!(parse_preferences("settings_version=2\nephemeral=1\n").settings.ephemeral);
+        assert!(!parse_preferences("settings_version=2\nephemeral=0\n").settings.ephemeral);
+        assert!(!parse_preferences("").settings.ephemeral);
+    }
+
+    fn rects_overlap(a: &RECT, b: &RECT) -> bool {
+        a.left < b.right && b.left < a.right && a.top < b.bottom && b.top < a.bottom
+    }
+
+    #[test]
+    fn compact_chrome_geometry_never_overlaps_or_escapes_the_window() {
+        let scales: &[(u32, &[i32])] = &[
+            (
+                96,
+                &[300, 360, 420, 504, 560, 640, 800, 1000, 1184, 1400, 1600],
+            ),
+            (120, &[560, 640, 800, 1000, 1184, 1400, 1600]),
+            (144, &[560, 640, 800, 1000, 1184, 1400, 1600]),
+        ];
+        for &(dpi, widths) in scales {
+            for &width in widths {
+                for count in 0..=40usize {
+                    let ids: Vec<usize> = (1..=count).collect();
+                    let actives = [
+                        None,
+                        Some(0),
+                        Some(count / 2),
+                        Some(count.saturating_sub(1)),
+                    ];
+                    for active in actives {
+                        if count == 0 && active.is_some() {
+                            continue;
+                        }
+                        let layout = chrome_geometry(width, dpi, ids.iter().copied(), active);
+                        let mut rects: Vec<(&str, RECT)> = vec![
+                            ("back", layout.bar.back),
+                            ("forward", layout.bar.forward),
+                            ("reload", layout.bar.reload),
+                            ("edit", layout.bar.edit),
+                            ("star", layout.bar.star),
+                            ("menu", layout.bar.menu),
+                            ("new_tab", layout.new_tab),
+                        ];
+                        for hit in &layout.tabs {
+                            rects.push(("tab", hit.rect));
+                        }
+                        if let Some(ov) = layout.overflow {
+                            rects.push(("overflow", ov.rect));
+                        }
+                        for (name, rect) in &rects {
+                            assert!(
+                                rect.left >= 0 && rect.right <= width && rect.right >= rect.left,
+                                "{name} out of bounds at width {width} dpi {dpi} tabs {count}: {:?}..{:?}",
+                                (rect.left, rect.right),
+                                (rect.top, rect.bottom)
+                            );
+                            assert!(
+                                rect.top >= 0 && rect.bottom > rect.top,
+                                "{name} bad height at width {width} dpi {dpi}: {:?}..{:?}",
+                                (rect.left, rect.right),
+                                (rect.top, rect.bottom)
+                            );
+                        }
+                        for i in 0..rects.len() {
+                            for j in (i + 1)..rects.len() {
+                                assert!(
+                                    !rects_overlap(&rects[i].1, &rects[j].1),
+                                    "{} overlaps {} at width {width} dpi {dpi} tabs {count} active {active:?}",
+                                    rects[i].0,
+                                    rects[j].0
+                                );
+                            }
+                        }
+                        for hit in &layout.tabs {
+                            if hit.close.right > hit.close.left {
+                                assert!(
+                                    hit.close.left >= hit.rect.left && hit.close.right <= hit.rect.right,
+                                    "close escapes its tab at width {width} dpi {dpi} tabs {count}"
+                                );
+                            }
+                        }
+                        if count > 0 {
+                            assert!(layout.tabs.len() <= count);
+                            if let Some(ov) = layout.overflow {
+                                assert_eq!(layout.tabs.len() + ov.hidden, count);
+                                assert!(ov.hidden > 0);
+                            }
+                            if let Some(index) = active {
+                                if !layout.tabs.is_empty() {
+                                    assert!(
+                                        layout.tabs.iter().any(|hit| hit.id == ids[index]),
+                                        "active tab hidden at width {width} dpi {dpi} tabs {count} active {index}"
+                                    );
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
     }
 }
 
