@@ -102,6 +102,7 @@ jobs:
       - name: Package Linux archive
         run: |
           bash scripts/package-unix.sh linux x86_64 target/release/alice dist
+          test -s dist/Alice-Linux-x86_64.tar.gz
           tar -tzf dist/Alice-Linux-x86_64.tar.gz
 
       - name: Upload Linux download
@@ -133,7 +134,10 @@ jobs:
         run: |
           bash scripts/package-unix.sh macos arm64 target/aarch64-apple-darwin/release/alice dist
           bash scripts/package-unix.sh macos x86_64 target/x86_64-apple-darwin/release/alice dist
+          test -s dist/Alice-macOS-arm64.zip
+          test -s dist/Alice-macOS-x64.zip
           unzip -l dist/Alice-macOS-arm64.zip
+          unzip -l dist/Alice-macOS-x64.zip
 
       - name: Upload macOS downloads
         uses: actions/upload-artifact@v4

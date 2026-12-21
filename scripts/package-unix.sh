@@ -14,22 +14,31 @@ if [ ! -f "$BIN" ]; then
   exit 1
 fi
 mkdir -p "$OUT"
+OUT_ABS="$(cd "$OUT" && pwd)"
 STAGE="$(mktemp -d)"
 trap 'rm -rf "$STAGE"' EXIT
 cp "$BIN" "$STAGE/alice"
 cp "$ROOT/LICENSE" "$ROOT/README.md" "$STAGE/"
 
-case "$OS" in
-  linux)
-    NAME="Alice-Linux-${ARCH}.tar.gz"
+case "$OS:$ARCH" in
+  linux:x86_64 | linux:amd64)
+    NAME="Alice-Linux-x86_64.tar.gz"
     tar -czf "$OUT/$NAME" -C "$STAGE" alice LICENSE README.md
     ;;
-  macos)
-    NAME="Alice-macOS-${ARCH}.zip"
-    (cd "$STAGE" && zip -qry "$OLDPWD/$OUT/$NAME" alice LICENSE README.md)
+  linux:arm64 | linux:aarch64)
+    NAME="Alice-Linux-arm64.tar.gz"
+    tar -czf "$OUT/$NAME" -C "$STAGE" alice LICENSE README.md
+    ;;
+  macos:x86_64 | macos:x64)
+    NAME="Alice-macOS-x64.zip"
+    (cd "$STAGE" && zip -qry "$OUT_ABS/$NAME" alice LICENSE README.md)
+    ;;
+  macos:arm64 | macos:aarch64)
+    NAME="Alice-macOS-arm64.zip"
+    (cd "$STAGE" && zip -qry "$OUT_ABS/$NAME" alice LICENSE README.md)
     ;;
   *)
-    echo "unknown OS: $OS" >&2
+    echo "unknown target: $OS $ARCH" >&2
     exit 2
     ;;
 esac

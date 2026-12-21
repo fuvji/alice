@@ -14,7 +14,7 @@
 - Faster filter parsing on large lists (pre-sized maps, fewer duplicate allocations).
 
 ### Speed, rest, auto-update
-- **Auto idle:** minimized or unfocused triggers full rest **instantly** (0 s grace); hidden tabs get low memory at once and sleep after **8 s** foreground. The visible foreground tab stays rendered, so reading never blanks the page.
+- **Auto idle:** minimized or unfocused triggers full rest with **no grace period** (first governor tick, ≤0.25 s); hidden tabs get low memory at once and sleep after **8 s** foreground. The visible foreground tab stays rendered, so reading never blanks the page.
 - Fixed the rest wake loop caused by synthetic mouse moves when the controller hides; rest now stays quiet, and a real pointer move, click or key wakes the active tab.
 - **Auto-update for installed Windows builds:** checks GitHub releases at startup and every 6 h, compares versions, downloads `Alice-Setup.exe`, verifies SHA-256, installs after 10 s of rest or on exit, and restarts. Manual **Check for updates** item in the menu; `--update-check` writes a status file for tests; `ALICE_NO_UPDATE=1` disables it.
 - Unit-tested version compare, tag/checksum parsing and SHA-256.

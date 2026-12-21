@@ -16,7 +16,7 @@
 
 - **DuckDuckGo only** — other engines and their bangs are gone.
 - **Stronger blocking** — 102,316 host rules from uBlock Origin + EasyList + EasyPrivacy, 12 generic and 1,879 site cosmetic rules.
-- **Instant rest** — minimized or unfocused puts every tab into full rest with no grace; hidden tabs get low memory at once and sleep after 8 s foreground; the visible foreground tab never blanks while you read. Input wakes in place.
+- **Fast full rest** — minimized or unfocused puts every tab into full rest on the next governor tick (≤0.25 s, no grace period). Hidden tabs get low memory at once and sleep after 8 s foreground; the visible foreground tab never blanks while you read. Input wakes in place.
 - **Cleaner chrome** — brighter toolbar icons, clearer field outline, no empty bookmark row, new tab search bar focused on launch and `Ctrl+T`.
 - **Auto-update (installed Windows)** — checks GitHub releases at startup and every 6 h, downloads and SHA-256 verifies `Alice-Setup.exe`, installs after 10 s rest or on exit, then restarts. `ALICE_NO_UPDATE=1` turns it off.
 - **macOS and Linux downloads** — `Alice-macOS-arm64.zip`, `Alice-macOS-x64.zip`, `Alice-Linux-x86_64.tar.gz` built and published by CI with the Windows files.
@@ -26,7 +26,7 @@
 - Win32 + WebView2 native window on Windows 10/11 x64. No Helium/Chrome/Edge window is launched.
 - Dark only. Thin GDI+ icons, rounded address pill with accent focus ring, rounded tabs, native dark menus and bookmark editor.
 - Tabs: **+**, `Ctrl+T` new; **×**, `Ctrl+W`, middle-click close; `Ctrl+Tab` / `Ctrl+Shift+Tab` cycle; `Ctrl+Shift+T` reopen. `Ctrl+L`/`Ctrl+K` address bar, `Ctrl+F` find, `Ctrl+D` bookmark, `Ctrl+H` history.
-- Every tab is its own WebView2 controller. Hidden tabs get the low memory target and sleep after 8 s; minimised or unfocused puts every controller into full rest immediately. Nothing polls while resting.
+- Every tab is its own WebView2 controller. Hidden tabs get the low memory target and sleep after 8 s; minimised or unfocused puts every controller into full rest on the next tick (≤0.25 s). While resting, only a 4 Hz foreground check runs; no page scripts or wake timer.
 - Settings (`alice:settings`): protection switches (ads, HTTPS upgrade, tracking strip, referrer, cosmetic hiding, erase session), zoom, history/cache clear. Search engine row is DuckDuckGo only.
 - WebView2 hardened with background networking, component updates, crash upload, pings, field trials, sync, Privacy Sandbox, ad topics and SmartScreen reputation off; permissions denied.
 - Bookmarks bar appears only when there is at least one bookmark. `alice:bookmarks` lists all with Edit/Delete; right-click a chip for Open, Copy, Edit, Delete.

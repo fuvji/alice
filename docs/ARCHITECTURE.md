@@ -30,12 +30,12 @@ Keyboard paths: window/edit keys use `WM_KEYDOWN` and the EDIT subclass; page ke
 
 ## Idle governor
 
-`IDLE_TICK_MS = 1 s`, `SLEEP_FOREGROUND_MS = 8 s`, `SLEEP_BACKGROUND_MS = 0`.
+`IDLE_TICK_MS = 250 ms`, `SLEEP_FOREGROUND_MS = 8 s`, `SLEEP_BACKGROUND_MS = 0`.
 
 Each tick reads `GetForegroundWindow` and `IsIconic`. Alice counts as background when minimized or not the foreground window.
 
 - Hidden tabs get WebView2 memory target low at once and are suspended with `TrySuspend` after 8 s foreground, or immediately in background. Completion confirms before the tab counts as sleeping; failure retries next tick.
-- Background with zero grace → **full rest**: every controller is hidden, set low memory and suspended. The 1 Hz tick only checks state cheaply; no wake timer polls. TrySuspend requires `IsVisible=false`, so full rest is never triggered by short foreground idleness: the visible tab stays rendered while you read and never blanks.
+- Background with zero grace → **full rest** on the first tick (≤0.25 s): every controller is hidden, set low memory and suspended. The 4 Hz tick only checks state cheaply; no wake timer polls. TrySuspend requires `IsVisible=false`, so full rest is never triggered by short foreground idleness: the visible tab stays rendered while you read and never blanks.
 - Native input (key, click, wheel, real mouse movement) and foreground activation wake the active tab in place. `enter_rest` records the cursor position; a synthetic `WM_MOUSEMOVE` at the same spot from hiding the controller does not wake the session (fixed a rest/awake loop).
 - Activating a tab resumes it first if needed, then shows it and restores the normal memory target. Page state, history and URL survive.
 - `ALICE_NO_REST=1` holds a foreground-like state for unattended proof scripts; `--idle-check` isolates its own stage machine.

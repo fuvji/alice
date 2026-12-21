@@ -43,9 +43,9 @@ const FIELD: i32 = 28;
 /// background, every controller is hidden and suspended at once (full rest)
 /// with no foreground grace. The visible foreground tab is never hidden, so
 /// reading a page never blanks it. Input and activation restore the active
-/// tab; the 1 Hz tick only checks the state cheaply.
+/// tab; the 4 Hz tick only checks the state cheaply.
 const TIMER_IDLE: usize = 1;
-const IDLE_TICK_MS: u32 = 1_000;
+const IDLE_TICK_MS: u32 = 250;
 const SLEEP_FOREGROUND_MS: u64 = 8_000;
 const SLEEP_BACKGROUND_MS: u64 = 0;
 const SIZE_MINIMIZED: usize = 1;
@@ -2123,9 +2123,10 @@ unsafe fn wake_rest(app: &mut App) {
 /// The idle governor. Every tick it:
 /// - keeps hidden tabs on the low memory target and suspends them after the
 ///   grace period (8 s foreground, at once in the background),
-/// - enters full rest at once when Alice is minimized or another window has
-///   focus: every controller is hidden and suspended, so scripts stop and
-///   renderer resources are released,
+/// - enters full rest on the first tick after Alice is minimized or another
+///   window takes focus (no grace period, <= 0.25 s): every controller is
+///   hidden and suspended, so scripts stop and renderer resources are
+///   released,
 /// - keeps the visible foreground tab live so reading never blanks it, and
 ///   resumes the active tab in place as soon as input or activation returns.
 unsafe fn idle_tick(app: &mut App) {
@@ -3410,7 +3411,7 @@ mod tests {
     fn idle_policy_rests_aggressively_without_spinning() {
         assert_eq!(SLEEP_FOREGROUND_MS, 8_000);
         assert_eq!(SLEEP_BACKGROUND_MS, 0);
-        assert_eq!(IDLE_TICK_MS, 1_000);
+        assert_eq!(IDLE_TICK_MS, 250);
     }
 
     #[test]

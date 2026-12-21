@@ -154,8 +154,8 @@ pub fn http_get(url: &str, limit: usize) -> Result<Vec<u8>, String> {
     let session = Handle(session);
     unsafe {
         WinHttpSetTimeouts(session.0, 5000, 8000, 15000, 20000);
-        // WINHTTP_OPTION_REDIRECT_POLICY / WINHTTP_OPTION_REDIRECT_POLICY_ALWAYS
-        let mut policy: u32 = 2;
+        // WINHTTP_OPTION_REDIRECT_POLICY / WINHTTP_OPTION_REDIRECT_POLICY_DISALLOW_HTTPS_TO_HTTP
+        let mut policy: u32 = 1;
         WinHttpSetOption(
             session.0,
             88,
