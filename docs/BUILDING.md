@@ -39,9 +39,10 @@ bash scripts/package-unix.sh macos arm64 target/release/alice dist
 ./scripts/test-idle.ps1
 ./scripts/test-cosmetic.ps1
 ./scripts/bench.ps1
+./scripts/measure.ps1         # cold start, memory, CPU foreground + resting
 ```
 
-Each test launches the release app in an isolated `ALICE_DATA_DIR` with `ALICE_TRACE=1`.
+Each test launches the release app in an isolated `ALICE_DATA_DIR` with `ALICE_TRACE=1`. `measure.ps1` uses fresh temporary profiles and `ALICE_NO_REST=1` for the foreground phase so desktop focus changes cannot sleep the app mid-sample; pass `-Runs`, `-SampleSeconds`, `-RestSeconds`, `-Exe` or `-Json` as needed.
 
 ## Filters
 
@@ -67,3 +68,4 @@ Bump the workspace version in `Cargo.toml`, update `CHANGELOG.md`, commit, tag `
 - `cargo check --target x86_64-unknown-linux-gnu` and `--target x86_64-apple-darwin` pass locally after `rustup target add`.
 - `alice-shell` on macOS/Linux launches Helium/Chrome/Chromium/Brave/Edge/Vivaldi with `--app` and a disposable profile; if none is installed it calls `open` or `xdg-open`.
 - Auto-update runs only for installed Windows builds (`%LOCALAPPDATA%\Alice\App\Alice.exe`). Set `ALICE_NO_UPDATE=1` to disable; `alice-app.exe --update-check` writes `update-check.txt` and exits.
+- Update logs live in `%LOCALAPPDATA%\Alice\update`: `update.log` for check/download/trigger steps and `install.log` for the hidden install helper (helper start, setup exit code, failure, relaunch result).

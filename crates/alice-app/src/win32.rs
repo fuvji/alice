@@ -61,6 +61,20 @@ pub struct TRACKMOUSEEVENT {
 }
 
 #[repr(C)]
+pub struct PROCESSENTRY32W {
+    pub dw_size: u32,
+    pub cnt_usage: u32,
+    pub th32_process_id: u32,
+    pub th32_default_heap_id: usize,
+    pub th32_module_id: u32,
+    pub cnt_threads: u32,
+    pub th32_parent_process_id: u32,
+    pub pc_pri_class_base: i32,
+    pub dw_flags: u32,
+    pub sz_exe_file: [u16; 260],
+}
+
+#[repr(C)]
 pub struct MONITORINFO {
     pub cb_size: u32,
     pub rc_monitor: RECT,
@@ -362,6 +376,15 @@ unsafe extern "system" {
     pub fn GetLastError() -> u32;
     pub fn CloseHandle(handle: HANDLE) -> i32;
     pub fn GetTickCount64() -> u64;
+    pub fn CreateToolhelp32Snapshot(flags: u32, pid: u32) -> HANDLE;
+    pub fn Process32FirstW(snapshot: HANDLE, entry: *mut PROCESSENTRY32W) -> i32;
+    pub fn Process32NextW(snapshot: HANDLE, entry: *mut PROCESSENTRY32W) -> i32;
+    pub fn OpenProcess(access: u32, inherit: i32, pid: u32) -> HANDLE;
+    pub fn SetProcessWorkingSetSize(
+        process: HANDLE,
+        minimum: usize,
+        maximum: usize,
+    ) -> i32;
     pub fn GlobalAlloc(flags: u32, bytes: usize) -> HANDLE;
     pub fn GlobalLock(handle: HANDLE) -> *mut c_void;
     pub fn GlobalUnlock(handle: HANDLE) -> i32;
@@ -383,6 +406,55 @@ unsafe extern "system" {
 
 pub const COINIT_APARTMENTTHREADED: u32 = 0x2;
 pub const DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2: isize = -4;
+
+const TH32CS_SNAPPROCESS: u32 = 0x0000_0002;
+const PROCESS_SET_QUOTA: u32 = 0x0100;
+const PROCESS_QUERY_INFORMATION: u32 = 0x0400;
+
+/// Trim the working set of this process and every descendant (the WebView2
+/// browser, renderer and helper processes). Pages move out of physical RAM
+/// while their committed data stays valid; they fault back in on wake.
+pub unsafe fn trim_process_tree(root_pid: u32) -> usize {
+    let snapshot = unsafe { CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0) };
+    if snapshot.is_null() || snapshot == (-1isize) as HANDLE {
+        return 0;
+    }
+    let mut pairs: Vec<(u32, u32)> = Vec::with_capacity(256);
+    let mut entry: PROCESSENTRY32W = unsafe { std::mem::zeroed() };
+    entry.dw_size = std::mem::size_of::<PROCESSENTRY32W>() as u32;
+    if unsafe { Process32FirstW(snapshot, &mut entry) } != 0 {
+        loop {
+            pairs.push((entry.th32_process_id, entry.th32_parent_process_id));
+            if unsafe { Process32NextW(snapshot, &mut entry) } == 0 {
+                break;
+            }
+        }
+    }
+    unsafe { CloseHandle(snapshot) };
+    let mut selected: Vec<u32> = vec![root_pid];
+    let mut index = 0usize;
+    while index < selected.len() {
+        let parent = selected[index];
+        index += 1;
+        for &(pid, ppid) in &pairs {
+            if ppid == parent && !selected.contains(&pid) {
+                selected.push(pid);
+            }
+        }
+    }
+    let mut trimmed = 0usize;
+    for pid in selected {
+        let handle = unsafe { OpenProcess(PROCESS_SET_QUOTA | PROCESS_QUERY_INFORMATION, 0, pid) };
+        if handle.is_null() {
+            continue;
+        }
+        if unsafe { SetProcessWorkingSetSize(handle, usize::MAX, usize::MAX) } != 0 {
+            trimmed += 1;
+        }
+        unsafe { CloseHandle(handle) };
+    }
+    trimmed
+}
 
 /// NUL-terminated UTF-16, owned by the caller.
 pub fn wide(text: &str) -> Vec<u16> {

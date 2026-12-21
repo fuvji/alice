@@ -43,9 +43,13 @@ const FIELD: i32 = 28;
 /// background, every controller is hidden and suspended at once (full rest)
 /// with no foreground grace. The visible foreground tab is never hidden, so
 /// reading a page never blanks it. Input and activation restore the active
-/// tab; the 4 Hz tick only checks the state cheaply.
+/// tab. Awake ticks run at 4 Hz; full rest slows to 1 Hz and trims working
+/// sets once every tab confirms suspension.
 const TIMER_IDLE: usize = 1;
 const IDLE_TICK_MS: u32 = 250;
+/// While resting, the governor runs at 1 Hz; activation and window restore
+/// wake the session immediately through their messages.
+const REST_TICK_MS: u32 = 1_000;
 const SLEEP_FOREGROUND_MS: u64 = 8_000;
 const SLEEP_BACKGROUND_MS: u64 = 0;
 const SIZE_MINIMIZED: usize = 1;
@@ -167,13 +171,14 @@ struct App {
     background_since: Option<u64>,
     /// Tick when full rest began, used by the background updater.
     resting_since: Option<u64>,
-    /// Screen cursor position when rest began. A synthetic mouse move at the
-    /// same spot (from hiding the controller) must not wake the session.
-    rest_pointer: Option<(i32, i32)>,
+    /// Working sets were trimmed after every tab suspended in this rest.
+    rest_trimmed: bool,
     /// Background auto-update state for installed builds.
     auto_update: bool,
     update_checking: bool,
     last_update_check: u64,
+    /// Do not retry a failed install-helper launch before this tick.
+    update_retry_after: u64,
     update_ready: Option<PathBuf>,
     update_status: String,
     check: check::Runtime,
@@ -457,10 +462,11 @@ pub fn run() {
             resting: false,
             background_since: None,
             resting_since: None,
-            rest_pointer: None,
+            rest_trimmed: false,
             auto_update: false,
             update_checking: false,
             last_update_check: 0,
+            update_retry_after: 0,
             update_ready: None,
             update_status: "Update check has not run yet.".to_string(),
             check: runtime,
@@ -993,8 +999,9 @@ unsafe fn handle_menu_command(app: &mut App, command: usize) {
         MENU_BOOKMARKS => open_internal(app, "alice:bookmarks"),
         MENU_HISTORY => open_internal(app, "alice:history"),
         MENU_UPDATE => {
-            if let Some(path) = app.update_ready.take() {
+            if let Some(path) = app.update_ready.clone() {
                 if update::install_and_restart(&path) {
+                    app.update_ready = None;
                     PostMessageW(app.hwnd, WM_CLOSE, 0, 0);
                     return;
                 }
@@ -1027,7 +1034,7 @@ unsafe fn handle_menu_command(app: &mut App, command: usize) {
 /// tabs, so it never adds a child window or a layout pass of its own.
 /// The bookmarks strip only takes space when there is a bookmark to show.
 /// An empty browser gets the full content area with no placeholder row.
-pub(super) fn books_height(app: &App) -> i32 {
+fn books_height(app: &App) -> i32 {
     if app.bookmarks.is_empty() {
         0
     } else {
@@ -1669,14 +1676,6 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, w: WPARAM, l: LPARAM) ->
                     let x = (l as u32 & 0xffff) as i16 as i32;
                     let y = ((l as u32 >> 16) & 0xffff) as i16 as i32;
                     let app = app();
-                    if app.resting {
-                        let mut point = POINT { x: 0, y: 0 };
-                        let moved = GetCursorPos(&mut point) == 0
-                            || app.rest_pointer.map_or(false, |(x, y)| (x, y) != (point.x, point.y));
-                        if moved {
-                            wake_rest(app);
-                        }
-                    }
                     let mut client: RECT = std::mem::zeroed();
                     GetClientRect(app.hwnd, &mut client);
                     let tool = if y >= scaled(app, TABS) && y < scaled(app, TABS + TOOLBAR) {
@@ -2059,27 +2058,18 @@ fn sleep_threshold_ms(background: bool) -> u64 {
     }
 }
 
-/// Enter full rest: hide every controller and ask each renderer for its low
-/// memory target. The caller then suspends each tab through TrySuspend.
+/// Enter full rest: mark the session asleep and slow the governor to 1 Hz.
+/// The idle tick then hides every controller, lowers its memory target,
+/// suspends each tab through TrySuspend and trims working sets once all tabs
+/// confirm suspension.
 unsafe fn enter_rest(app: &mut App) {
     if app.resting {
         return;
     }
     app.resting = true;
+    app.rest_trimmed = false;
     app.resting_since = Some(GetTickCount64());
-    let mut point = POINT { x: 0, y: 0 };
-    app.rest_pointer = if GetCursorPos(&mut point) != 0 {
-        Some((point.x, point.y))
-    } else {
-        None
-    };
-    for tab in &mut app.tabs {
-        if tab.controller.is_null() {
-            continue;
-        }
-        webview2::controller_put_visible(tab.controller, false);
-        set_tab_memory_low(tab, true);
-    }
+    SetTimer(app.hwnd, TIMER_IDLE, REST_TICK_MS, ptr::null_mut());
     log("session resting");
 }
 
@@ -2090,9 +2080,10 @@ unsafe fn wake_rest(app: &mut App) {
         return;
     }
     app.resting = false;
+    app.rest_trimmed = false;
     app.resting_since = None;
-    app.rest_pointer = None;
     app.background_since = None;
+    SetTimer(app.hwnd, TIMER_IDLE, IDLE_TICK_MS, ptr::null_mut());
     let now = GetTickCount64();
     let active = active_index(app);
     for index in 0..app.tabs.len() {
@@ -2171,14 +2162,16 @@ unsafe fn idle_tick(app: &mut App) {
         }
         let is_active = Some(index) == active;
         if resting {
-            webview2::controller_put_visible(app.tabs[index].controller, false);
-            set_tab_memory_low(&mut app.tabs[index], true);
             let tab = &mut app.tabs[index];
-            if !tab.suspended && !tab.suspend_pending {
-                let tag = tab.id;
-                if webview2::core_try_suspend(core, app_ptr, tag, on_suspend_result) {
-                    tab.suspend_pending = true;
-                }
+            // Already asleep: do no COM work at all on later rest ticks.
+            if tab.suspended || tab.suspend_pending {
+                continue;
+            }
+            webview2::controller_put_visible(tab.controller, false);
+            set_tab_memory_low(tab, true);
+            let tag = tab.id;
+            if webview2::core_try_suspend(core, app_ptr, tag, on_suspend_result) {
+                tab.suspend_pending = true;
             }
         } else {
             set_tab_memory_low(&mut app.tabs[index], !is_active || background);
@@ -2193,6 +2186,25 @@ unsafe fn idle_tick(app: &mut App) {
                     tab.suspend_pending = true;
                 }
             }
+        }
+    }
+    if resting && !app.rest_trimmed {
+        let mut has_controller = false;
+        let mut all_suspended = true;
+        for tab in &app.tabs {
+            if tab.controller.is_null() {
+                continue;
+            }
+            has_controller = true;
+            if !tab.suspended {
+                all_suspended = false;
+                break;
+            }
+        }
+        if has_controller && all_suspended {
+            let trimmed = trim_process_tree(std::process::id());
+            app.rest_trimmed = true;
+            log(&format!("rest trim · {trimmed} processes"));
         }
     }
 }
@@ -2215,17 +2227,26 @@ unsafe fn idle_update(app: &mut App, now: u64) {
     let Some(since) = app.resting_since else {
         return;
     };
-    if now.saturating_sub(since) < UPDATE_INSTALL_REST_MS {
+    if now.saturating_sub(since) < UPDATE_INSTALL_REST_MS || now < app.update_retry_after {
         return;
     }
-    let Some(path) = app.update_ready.take() else {
+    let Some(path) = app.update_ready.clone() else {
         return;
     };
     log("installing downloaded update");
+    update::write_log(&app_dir().join("update"), "installing update after rest");
     if update::install_and_restart(&path) {
+        app.update_ready = None;
         PostMessageW(app.hwnd, WM_CLOSE, 0, 0);
     } else {
+        // Keep the verified setup and retry later instead of waiting for the
+        // next six-hour release check.
+        update::write_log(
+            &app_dir().join("update"),
+            "update install helper did not start",
+        );
         app.update_status = "Update install could not start.".to_string();
+        app.update_retry_after = now + 60_000;
     }
 }
 
@@ -2279,7 +2300,18 @@ unsafe fn spawn_update_check(app: &mut App, manual: bool) {
         if !manual {
             std::thread::sleep(std::time::Duration::from_secs(8));
         }
+        if prepare {
+            update::write_log(&dir, "checking latest release");
+        }
         let result = update::check();
+        if prepare {
+            let line = match &result {
+                update::CheckResult::UpToDate(version) => format!("up-to-date {version}"),
+                update::CheckResult::Available(info) => format!("available {}", info.tag),
+                update::CheckResult::Error(error) => format!("check failed: {error}"),
+            };
+            update::write_log(&dir, &line);
+        }
         let prepared = match (&result, prepare) {
             (update::CheckResult::Available(info), true) => {
                 Some(update::prepare_update(info, &dir))
@@ -3412,6 +3444,8 @@ mod tests {
         assert_eq!(SLEEP_FOREGROUND_MS, 8_000);
         assert_eq!(SLEEP_BACKGROUND_MS, 0);
         assert_eq!(IDLE_TICK_MS, 250);
+        assert_eq!(REST_TICK_MS, 1_000);
+        assert!(REST_TICK_MS > IDLE_TICK_MS);
     }
 
     #[test]
@@ -3469,7 +3503,13 @@ unsafe fn shutdown() {
         if let Some(path) = app.update_ready.take() {
             if app.auto_update {
                 log("installing downloaded update on exit");
-                update::install_and_restart(&path);
+                update::write_log(&app_dir().join("update"), "installing update on exit");
+                if !update::install_and_restart(&path) {
+                    update::write_log(
+                        &app_dir().join("update"),
+                        "update install helper did not start on exit",
+                    );
+                }
             }
         }
         if !app.env.is_null() {

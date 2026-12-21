@@ -8,7 +8,9 @@
 
 use std::ffi::c_void;
 use std::fs;
+use std::io::Write as _;
 use std::path::{Path, PathBuf};
+use std::time::{SystemTime, UNIX_EPOCH};
 
 use alice_core::VERSION;
 
@@ -356,43 +358,161 @@ pub fn check() -> CheckResult {
     })
 }
 
+/// Append one timestamped line to `<dir>/update.log`. Update errors and install
+/// steps stay on disk so a failed update can be diagnosed after the app exits.
+pub fn write_log(dir: &Path, line: &str) {
+    let _ = fs::create_dir_all(dir);
+    if let Ok(mut file) = fs::OpenOptions::new()
+        .create(true)
+        .append(true)
+        .open(dir.join("update.log"))
+    {
+        let stamp = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map(|d| d.as_secs())
+            .unwrap_or(0);
+        let _ = writeln!(file, "{stamp} {line}");
+    }
+}
+
 /// Download the setup and checksum, verify SHA-256 and save the installer.
 pub fn prepare_update(info: &UpdateInfo, dir: &Path) -> Result<PathBuf, String> {
-    let checksum_body = http_get(&info.checksum_url, MAX_CHECKSUM_BYTES)?;
+    write_log(dir, &format!("downloading checksum for {}", info.tag));
+    let checksum_body = match http_get(&info.checksum_url, MAX_CHECKSUM_BYTES) {
+        Ok(body) => body,
+        Err(error) => {
+            let message = format!("checksum download failed: {error}");
+            write_log(dir, &message);
+            return Err(message);
+        }
+    };
     let checksum_text = String::from_utf8_lossy(&checksum_body);
-    let expected = parse_checksum(&checksum_text, SETUP_NAME)
-        .ok_or_else(|| "checksum for the setup was not found".to_string())?;
-    let setup = http_get(&info.setup_url, MAX_SETUP_BYTES)?;
+    let Some(expected) = parse_checksum(&checksum_text, SETUP_NAME) else {
+        let message = "checksum for the setup was not found".to_string();
+        write_log(dir, &message);
+        return Err(message);
+    };
+    write_log(dir, &format!("downloading setup for {}", info.tag));
+    let setup = match http_get(&info.setup_url, MAX_SETUP_BYTES) {
+        Ok(body) => body,
+        Err(error) => {
+            let message = format!("setup download failed: {error}");
+            write_log(dir, &message);
+            return Err(message);
+        }
+    };
     let actual = sha256_hex(&setup);
     if actual != expected {
-        return Err("setup checksum does not match".to_string());
+        let message = "setup checksum does not match".to_string();
+        write_log(dir, &message);
+        return Err(message);
     }
-    fs::create_dir_all(dir).map_err(|error| error.to_string())?;
+    if let Err(error) = fs::create_dir_all(dir) {
+        let message = format!("cannot create update folder: {error}");
+        write_log(dir, &message);
+        return Err(message);
+    }
     let path = dir.join(SETUP_NAME);
-    fs::write(&path, &setup).map_err(|error| error.to_string())?;
+    let partial = dir.join("Alice-Setup.part");
+    if let Err(error) = fs::write(&partial, &setup) {
+        let message = format!("cannot save setup: {error}");
+        write_log(dir, &message);
+        return Err(message);
+    }
+    if let Err(error) = fs::rename(&partial, &path) {
+        let message = format!("cannot finish setup download: {error}");
+        let _ = fs::remove_file(&partial);
+        write_log(dir, &message);
+        return Err(message);
+    }
     let _ = fs::write(dir.join("ready.txt"), format!("{}\n", info.tag));
+    write_log(
+        dir,
+        &format!(
+            "ready {} ({} bytes, sha256 {})",
+            info.tag,
+            setup.len(),
+            actual
+        ),
+    );
     Ok(path)
+}
+
+fn ps_quote(text: &str) -> String {
+    format!("'{}'", text.replace('\'', "''"))
+}
+
+/// Build the hidden installer helper. It waits for Alice to exit, runs the
+/// verified setup silently, logs every step, and relaunches Alice even when
+/// installation fails so the user is never left without a browser.
+pub fn install_script(setup: &Path, exe: &Path, pid: u32, log_path: &Path) -> String {
+    let setup_q = ps_quote(&setup.to_string_lossy());
+    let exe_q = ps_quote(&exe.to_string_lossy());
+    let log_q = ps_quote(&log_path.to_string_lossy());
+    format!(
+        r#"$ErrorActionPreference = 'Stop'
+$log = {log_q}
+function Write-UpdateLog([string]$text) {{
+    try {{ Add-Content -LiteralPath $log -Value ((Get-Date).ToString('o') + ' ' + $text) -Encoding UTF8 }} catch {{}}
+}}
+Write-UpdateLog 'helper started'
+$installed = $false
+try {{
+    Wait-Process -Id {pid} -Timeout 60 -ErrorAction SilentlyContinue
+    Write-UpdateLog 'running setup'
+    $setup = Start-Process -FilePath {setup_q} -ArgumentList '/VERYSILENT','/SUPPRESSMSGBOXES','/NORESTART','/TASKS=desktopicon' -Wait -PassThru
+    Write-UpdateLog ('setup exit code ' + $setup.ExitCode)
+    if ($setup.ExitCode -eq 0) {{ $installed = $true }} else {{ Write-UpdateLog ('setup failed with code ' + $setup.ExitCode) }}
+}} catch {{
+    Write-UpdateLog ('install error: ' + $_.Exception.Message)
+}}
+$target = {exe_q}
+if ((-not (Test-Path -LiteralPath $target)) -and $env:LOCALAPPDATA) {{ $target = Join-Path $env:LOCALAPPDATA 'Alice\App\Alice.exe' }}
+if (Test-Path -LiteralPath $target) {{
+    try {{ Start-Process -FilePath $target | Out-Null; Write-UpdateLog 'relaunched' }} catch {{ Write-UpdateLog ('relaunch error: ' + $_.Exception.Message) }}
+}} else {{
+    Write-UpdateLog 'relaunch target missing'
+}}
+if ($installed) {{ try {{ Remove-Item -LiteralPath {setup_q} -Force -ErrorAction SilentlyContinue }} catch {{}} }}
+"#
+    )
+}
+
+/// Encode the helper as UTF-8 with a byte-order mark. Windows PowerShell 5.1
+/// reads a BOM-less .ps1 as ANSI, which corrupts profile paths that contain
+/// non-ASCII characters.
+pub fn install_script_bytes(setup: &Path, exe: &Path, pid: u32, log_path: &Path) -> Vec<u8> {
+    let script = install_script(setup, exe, pid, log_path);
+    let mut bytes = Vec::with_capacity(script.len() + 3);
+    bytes.extend_from_slice(&[0xEF, 0xBB, 0xBF]);
+    bytes.extend_from_slice(script.as_bytes());
+    bytes
 }
 
 /// Start a hidden helper that waits for this process to exit, installs the
 /// verified setup, and opens the new version. Returns true when launched.
 pub fn install_and_restart(setup: &Path) -> bool {
+    let dir = setup
+        .parent()
+        .map(Path::to_path_buf)
+        .unwrap_or_else(|| PathBuf::from("."));
     let exe = match std::env::current_exe() {
         Ok(exe) => exe,
-        Err(_) => return false,
+        Err(error) => {
+            write_log(&dir, &format!("cannot find Alice executable: {error}"));
+            return false;
+        }
     };
-    let setup_text = setup.to_string_lossy().replace('\'', "''");
-    let exe_text = exe.to_string_lossy().replace('\'', "''");
-    let pid = std::process::id();
-    let script = format!(
-        "Wait-Process -Id {pid} -ErrorAction SilentlyContinue; \
-         Start-Process -FilePath '{setup_text}' -ArgumentList '/VERYSILENT','/SUPPRESSMSGBOXES','/NORESTART','/TASKS=desktopicon' -Wait; \
-         $target='{exe_text}'; if ((-not (Test-Path $target)) -and $env:LOCALAPPDATA) {{ $target=Join-Path $env:LOCALAPPDATA 'Alice\\App\\Alice.exe' }}; \
-         if (Test-Path $target) {{ Start-Process -FilePath $target }}"
-    );
+    let script = install_script_bytes(setup, &exe, std::process::id(), &dir.join("install.log"));
+    let script_path = dir.join("install-update.ps1");
+    if let Err(error) = fs::write(&script_path, script) {
+        write_log(&dir, &format!("cannot write install helper: {error}"));
+        return false;
+    }
+    write_log(&dir, "starting install helper");
     use std::os::windows::process::CommandExt;
     const CREATE_NO_WINDOW: u32 = 0x0800_0000;
-    std::process::Command::new("powershell.exe")
+    match std::process::Command::new("powershell.exe")
         .args([
             "-NoProfile",
             "-NonInteractive",
@@ -400,12 +520,18 @@ pub fn install_and_restart(setup: &Path) -> bool {
             "Hidden",
             "-ExecutionPolicy",
             "Bypass",
-            "-Command",
-            &script,
+            "-File",
         ])
+        .arg(&script_path)
         .creation_flags(CREATE_NO_WINDOW)
         .spawn()
-        .is_ok()
+    {
+        Ok(_) => true,
+        Err(error) => {
+            write_log(&dir, &format!("cannot start install helper: {error}"));
+            false
+        }
+    }
 }
 
 /// True when this executable runs from the per-user install folder.
@@ -541,6 +667,58 @@ mod tests {
         assert_eq!(hash.len(), 64);
         assert!(parse_checksum(text, "missing.exe").is_none());
         assert!(parse_checksum("short  Alice-Setup.exe\n", "Alice-Setup.exe").is_none());
+    }
+
+    #[test]
+    fn install_script_logs_failures_and_relaunches() {
+        let script = install_script(
+            Path::new("C:\\Users\\A B\\Alice\\update\\Alice-Setup.exe"),
+            Path::new("C:\\Users\\A B\\Alice\\App\\Alice.exe"),
+            1234,
+            Path::new("C:\\Users\\A B\\Alice\\update\\install.log"),
+        );
+        assert!(script.contains("Wait-Process -Id 1234"));
+        assert!(script.contains("'C:\\Users\\A B\\Alice\\update\\Alice-Setup.exe'"));
+        assert!(script.contains("install.log"));
+        assert!(script.contains("install error:"));
+        assert!(script.contains("setup exit code"));
+        assert!(script.contains("relaunched"));
+        assert!(script.contains("Remove-Item -LiteralPath 'C:\\Users\\A B\\Alice\\update\\Alice-Setup.exe'"));
+        let quoted = install_script(
+            Path::new("C:\\O'Brien\\update\\Alice-Setup.exe"),
+            Path::new("C:\\Alice.exe"),
+            7,
+            Path::new("C:\\O'Brien\\update\\install.log"),
+        );
+        assert!(quoted.contains("'C:\\O''Brien\\update\\Alice-Setup.exe'"));
+    }
+
+    #[test]
+    fn install_script_is_utf8_with_bom_for_non_ascii_paths() {
+        let bytes = install_script_bytes(
+            Path::new("C:\\Users\\Jörg\\Alice\\update\\Alice-Setup.exe"),
+            Path::new("C:\\Users\\Jörg\\Alice\\App\\Alice.exe"),
+            99,
+            Path::new("C:\\Users\\Jörg\\Alice\\update\\install.log"),
+        );
+        assert!(bytes.starts_with(&[0xEF, 0xBB, 0xBF]));
+        let text = std::str::from_utf8(&bytes[3..]).unwrap();
+        assert!(text.contains("'C:\\Users\\Jörg\\Alice\\update\\Alice-Setup.exe'"));
+        assert!(text.contains("'C:\\Users\\Jörg\\Alice\\App\\Alice.exe'"));
+        assert!(text.contains("'C:\\Users\\Jörg\\Alice\\update\\install.log'"));
+    }
+
+    #[test]
+    fn update_log_appends_lines() {
+        let dir = std::env::temp_dir().join(format!("alice-update-log-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        write_log(&dir, "first");
+        write_log(&dir, "second");
+        let text = fs::read_to_string(dir.join("update.log")).unwrap();
+        assert!(text.contains(" first"));
+        assert!(text.contains(" second"));
+        assert_eq!(text.lines().count(), 2);
+        let _ = fs::remove_dir_all(&dir);
     }
 
     #[test]

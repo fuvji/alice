@@ -1,5 +1,22 @@
 # Changelog
 
+## Alice 1.1.1 (Aurora)
+
+### Rest memory and idle
+- **Working sets are trimmed in full rest.** Once every tab confirms suspension, Alice trims the working set of its own process and every WebView2 child process. On the test PC (16 logical cores), resting working set fell from **278 MB to 56 MB** and private working set from **84 MB to 19 MB** (foreground stays ~311 MB / 97 MB). Commit fell from 149 MB to 128 MB.
+- **Slower rest tick.** Full rest slows the governor from 4 Hz to 1 Hz and skips COM calls for tabs that are already suspended. Wake restores 250 ms.
+- **No mouse-move wake.** Hovering a resting window or a synthetic mouse message from the minimize animation no longer wakes it. Click, key, tab activation, restore or foreground activation wake the active tab in place. This removes a rest/awake bounce seen during measurement.
+
+### Auto-update reliability and logs
+- **Update log:** `%LOCALAPPDATA%\Alice\update\update.log` records each check, download step, checksum result, verified setup size and SHA-256, install trigger and helper start errors.
+- **Install log:** the hidden helper is saved as `update\install-update.ps1` and writes `install.log` (helper start, setup exit code, failure, relaunch result). It relaunches Alice even if Setup fails and keeps the setup file for diagnosis; it removes the setup only after a successful install.
+- **Verified end-to-end** on Windows with throwaway newer GitHub releases: both the rest path and the exit path installed `999.0.0`, exited 0, changed the registered version and relaunched. A `999.0.1` setup that exits with code 7 logged `setup failed with code 7` and relaunched the old version; a `999.0.2` release with a bad checksum logged `setup checksum does not match` and did not install. All throwaway releases and tags were deleted afterwards.
+- The helper script is written as UTF-8 with a byte-order mark so Windows PowerShell 5.1 reads non-ASCII profile paths correctly. A failed helper launch keeps the verified setup and retries after 60 s instead of discarding it.
+
+### Measurements
+- Added `scripts/measure.ps1`: real cold start, process-tree working set, private working set, commit and CPU while foreground-idle and resting, with fresh temporary profiles.
+- Alice 1.1.1 on the test PC: cold start **100 ms** to window and **413 ms** to New Tab ready; awake idle (held with `ALICE_NO_REST=1` for a stable sample) **311 MB** working set, **97 MB** private working set, **176 MB** commit; resting **56 MB** working set, **19 MB** private working set, **128 MB** commit. CPU was below the 15.6 ms Windows tick in every 20 s sample, so below **0.8 ms/s** (<0.005% of all cores).
+
 ## Alice 1.1.0 (Aurora)
 
 ### Downloads — every desktop

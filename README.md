@@ -2,7 +2,7 @@
 
 **The quiet browser.** A Rust policy engine plus a native Windows window that upgrades, strips and filters every request before it leaves the machine.
 
-`alice-core 1.1.0` · codename **Aurora** · Windows native app · macOS/Linux/SteamOS launcher + CLI · [live site](https://alice-nb1tvs.freebuff.site)
+`alice-core 1.1.1` · codename **Aurora** · Windows native app · macOS/Linux/SteamOS launcher + CLI · [live site](https://alice-nb1tvs.freebuff.site)
 
 ## Pieces
 
@@ -12,21 +12,20 @@
 | `alice-app` | Native Windows app: Win32 frame, tabs, toolbar, address bar, bookmarks, settings, raw WebView2 host, auto-updater. Windows-only. |
 | `alice-shell` | `alice` CLI/launcher: audit, self-check, stats; opens a Chromium-family app window with a disposable profile on macOS/Linux (system browser fallback). |
 
-## What changed in 1.1.0
+## What changed in 1.1.1
 
-- **DuckDuckGo only** — other engines and their bangs are gone.
-- **Stronger blocking** — 102,316 host rules from uBlock Origin + EasyList + EasyPrivacy, 12 generic and 1,879 site cosmetic rules.
-- **Fast full rest** — minimized or unfocused puts every tab into full rest on the next governor tick (≤0.25 s, no grace period). Hidden tabs get low memory at once and sleep after 8 s foreground; the visible foreground tab never blanks while you read. Input wakes in place.
-- **Cleaner chrome** — brighter toolbar icons, clearer field outline, no empty bookmark row, new tab search bar focused on launch and `Ctrl+T`.
-- **Auto-update (installed Windows)** — checks GitHub releases at startup and every 6 h, downloads and SHA-256 verifies `Alice-Setup.exe`, installs after 10 s rest or on exit, then restarts. `ALICE_NO_UPDATE=1` turns it off.
-- **macOS and Linux downloads** — `Alice-macOS-arm64.zip`, `Alice-macOS-x64.zip`, `Alice-Linux-x86_64.tar.gz` built and published by CI with the Windows files.
+- **Rest that really frees memory** — full rest trims the working set of Alice and every WebView2 child process once all tabs confirm suspension. On the test PC resting working set fell from **278 MB to 56 MB** and private working set from **84 MB to 19 MB**; commit fell from 149 MB to 128 MB. Rest runs on a 1 Hz governor with no COM work for suspended tabs; wake restores 250 ms.
+- **Quieter wake** — hovering a resting window or synthetic mouse messages from the minimize animation no longer wake it. Click, key, tab activation, restore or foreground activation wake the active tab in place.
+- **Auto-update you can diagnose** — update steps log to `<data>\update\update.log`; the hidden install helper logs to `install.log` and relaunches Alice even when Setup fails. Verified end-to-end against throwaway newer releases for rest installs, exit installs, failed Setup (exit code 7) and bad checksum.
+- **Measured, not guessed** — `scripts/measure.ps1` measures real cold start, process-tree memory, commit and CPU awake and resting. 1.1.1: **100 ms** to window and **413 ms** to New Tab ready; awake idle **311 MB** working set / **97 MB** private; resting **56 MB** / **19 MB**; CPU below **0.8 ms/s** in both states.
+- Includes 1.1.0: DuckDuckGo only, 102,316 host rules, 1,879 site cosmetic rules, full rest in ≤0.25 s, focused New Tab search, and macOS/Linux/SteamOS downloads.
 
 ## Browser
 
 - Win32 + WebView2 native window on Windows 10/11 x64. No Helium/Chrome/Edge window is launched.
 - Dark only. Thin GDI+ icons, rounded address pill with accent focus ring, rounded tabs, native dark menus and bookmark editor.
 - Tabs: **+**, `Ctrl+T` new; **×**, `Ctrl+W`, middle-click close; `Ctrl+Tab` / `Ctrl+Shift+Tab` cycle; `Ctrl+Shift+T` reopen. `Ctrl+L`/`Ctrl+K` address bar, `Ctrl+F` find, `Ctrl+D` bookmark, `Ctrl+H` history.
-- Every tab is its own WebView2 controller. Hidden tabs get the low memory target and sleep after 8 s; minimised or unfocused puts every controller into full rest on the next tick (≤0.25 s). While resting, only a 4 Hz foreground check runs; no page scripts or wake timer.
+- Every tab is its own WebView2 controller. Hidden tabs get the low memory target and sleep after 8 s; minimised or unfocused puts every controller into full rest on the next tick (≤0.25 s). While resting, the governor runs at 1 Hz, does no COM work for suspended tabs, and trims the process tree's working set once every tab confirms sleep; no page scripts or wake timer. Click, key or activation wakes the active tab in place.
 - Settings (`alice:settings`): protection switches (ads, HTTPS upgrade, tracking strip, referrer, cosmetic hiding, erase session), zoom, history/cache clear. Search engine row is DuckDuckGo only.
 - WebView2 hardened with background networking, component updates, crash upload, pings, field trials, sync, Privacy Sandbox, ad topics and SmartScreen reputation off; permissions denied.
 - Bookmarks bar appears only when there is at least one bookmark. `alice:bookmarks` lists all with Edit/Delete; right-click a chip for Open, Copy, Edit, Delete.
@@ -49,7 +48,7 @@ WebView2 Runtime is required on Windows (included with Windows 10/11). The profi
 ```bash
 git clone https://github.com/fuvji/alice
 cd alice
-./scripts/build.sh test        # 92 tests
+./scripts/build.sh test        # 95 tests
 ./scripts/build.sh release
 ./target/release/alice --self-check
 ./scripts/package.ps1          # Windows dist/ (Inno Setup 6 for setup exe)
@@ -57,7 +56,7 @@ cd alice
 ```
 
 Live checks: `scripts/test-find.ps1`, `test-traffic.ps1`, `test-headers.ps1`, `test-idle.ps1`, `test-cosmetic.ps1`.
-`cargo run --release -p alice-core --bin alice-bench` measures the engine. `ALICE_TRACE=1` writes an opt-in log to the data directory.
+`cargo run --release -p alice-core --bin alice-bench` measures the engine. `powershell -File scripts/measure.ps1` measures real cold start, app memory and CPU foreground and resting. `ALICE_TRACE=1` writes an opt-in log to the data directory.
 
 ## Measured performance
 
@@ -81,9 +80,28 @@ Windows · x86_64 · Rust 1.100.1 · release profile · `alice-bench`, one opera
 
 Numbers move a few percent between runs. Reproduce on your machine.
 
+### App: cold start, memory and CPU
+
+Windows · x86_64 · 16 logical cores · WebView2 159.0.4402.72 · median of 3 runs for 1.1.1, 2 runs for 1.1.0 (the last published build before these changes). Each run uses a fresh temporary profile; memory sums Alice and its WebView2 child processes. Reproduce with `powershell -File scripts/measure.ps1 -Runs 3 -SampleSeconds 20 -RestSeconds 15`.
+
+| Measurement | 1.1.0 | 1.1.1 |
+| --- | ---: | ---: |
+| Cold start — window / New Tab ready | 112 / 446 ms | 100 / 413 ms |
+| Awake idle (`ALICE_NO_REST=1`) — working set | 310.8 MB | 311.4 MB |
+| Awake idle (`ALICE_NO_REST=1`) — private working set | 97.0 MB | 97.2 MB |
+| Awake idle (`ALICE_NO_REST=1`) — commit | 171.8 MB | 175.8 MB |
+| Resting — working set | 278.0 MB | 55.9 MB |
+| Resting — private working set | 84.4 MB | 19.3 MB |
+| Resting — commit | 148.8 MB | 127.7 MB |
+| Resting — CPU | 1.56 ms/s | below 0.8 ms/s |
+
+Working set is physical memory in use, including shared pages; private working set is unique physical memory; commit is private virtual memory committed. Windows counts process CPU in 15.6 ms ticks: for 1.1.1 no CPU tick appeared in any 15–20 s awake or resting sample, so CPU is below 0.8 ms/s (under 0.005% of all 16 cores). 1.1.0 rested at 4 Hz; 1.1.1 rests at 1 Hz and trims working sets once all tabs confirm suspension.
+
+The awake sample uses `ALICE_NO_REST=1`, the app's built-in foreground-like hold, so a desktop focus change on the test PC cannot sleep Alice mid-sample; memory and CPU are measured on the real Alice and WebView2 process tree. The resting sample uses no switch and is minimized normally.
+
 ## Tests
 
-`cargo test --workspace --release` — 92 automated tests: 64 core unit, 10 engine integration, 14 native app (Windows), 3 shell, 1 documentation. `alice --self-check` adds 16 in-binary checks against the shipped filter set. Five PowerShell proof scripts drive the live WebView2 app: headers, traffic blocking, find-in-page, tab suspend/resume and cosmetic hiding.
+`cargo test --workspace --release` — 95 automated tests: 64 core unit, 10 engine integration, 17 native app (Windows), 3 shell, 1 documentation. `alice --self-check` adds 16 in-binary checks against the shipped filter set. Five PowerShell proof scripts drive the live WebView2 app: headers, traffic blocking, find-in-page, tab suspend/resume and cosmetic hiding.
 
 ## Layout
 

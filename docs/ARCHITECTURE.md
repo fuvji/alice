@@ -30,16 +30,17 @@ Keyboard paths: window/edit keys use `WM_KEYDOWN` and the EDIT subclass; page ke
 
 ## Idle governor
 
-`IDLE_TICK_MS = 250 ms`, `SLEEP_FOREGROUND_MS = 8 s`, `SLEEP_BACKGROUND_MS = 0`.
+`IDLE_TICK_MS = 250 ms`, `REST_TICK_MS = 1,000 ms`, `SLEEP_FOREGROUND_MS = 8 s`, `SLEEP_BACKGROUND_MS = 0`.
 
 Each tick reads `GetForegroundWindow` and `IsIconic`. Alice counts as background when minimized or not the foreground window.
 
 - Hidden tabs get WebView2 memory target low at once and are suspended with `TrySuspend` after 8 s foreground, or immediately in background. Completion confirms before the tab counts as sleeping; failure retries next tick.
-- Background with zero grace → **full rest** on the first tick (≤0.25 s): every controller is hidden, set low memory and suspended. The 4 Hz tick only checks state cheaply; no wake timer polls. TrySuspend requires `IsVisible=false`, so full rest is never triggered by short foreground idleness: the visible tab stays rendered while you read and never blanks.
-- Native input (key, click, wheel, real mouse movement) and foreground activation wake the active tab in place. `enter_rest` records the cursor position; a synthetic `WM_MOUSEMOVE` at the same spot from hiding the controller does not wake the session (fixed a rest/awake loop).
+- Background with zero grace → **full rest** on the first tick (≤0.25 s): every controller is hidden, set low memory and suspended. `enter_rest` slows the governor to 1 Hz; later rest ticks skip tabs that are already suspended with no COM calls, so no wake timer polls. TrySuspend requires `IsVisible=false`, so full rest is never triggered by short foreground idleness: the visible tab stays rendered while you read and never blanks.
+- Once every controller confirms suspension, `trim_process_tree` calls `SetProcessWorkingSetSize(handle, -1, -1)` on Alice and its descendant WebView2 processes once per rest (`rest trim · N processes`). On the test PC this cut resting working set from 278 MB to 56 MB and private working set from 84 MB to 19 MB; commit also drops as suspended pages release memory. Wake clears the flag so a later rest trims again.
+- Click, middle/right click, key, tab activation, window restore or foreground activation wake the active tab in place and restore the 250 ms timer. `WM_MOUSEMOVE` does not wake: a minimized window gets synthetic mouse messages during the minimize animation, and an unfocused resting window would only wake and immediately rest again.
 - Activating a tab resumes it first if needed, then shows it and restores the normal memory target. Page state, history and URL survive.
-- `ALICE_NO_REST=1` holds a foreground-like state for unattended proof scripts; `--idle-check` isolates its own stage machine.
-- `scripts/test-idle.ps1` proves hidden-tab ticks stop while suspended and resume from the next value, with URL/title intact.
+- `ALICE_NO_REST=1` holds a foreground-like state for unattended proof scripts and the foreground phase of `scripts/measure.ps1`; `--idle-check` isolates its own stage machine.
+- `scripts/test-idle.ps1` proves hidden-tab ticks stop while suspended and resume from the next value, with URL/title intact. `scripts/measure.ps1` measures real cold start, process-tree memory, commit and CPU foreground and resting.
 
 ## New Tab and internal pages
 
@@ -67,9 +68,13 @@ Environment switches disable background networking/mode, component updates, back
 `update.rs` uses WinHTTP + GitHub `releases/latest`, semver compare and pure-Rust SHA-256 against `SHA256SUMS.txt`.
 
 - Runs in a worker thread, 8 s after startup, then every 6 h. No blocking of the UI.
-- If a newer release exists and the build is an installed build (`%LOCALAPPDATA%\Alice\App\Alice.exe`), downloads `Alice-Setup.exe` to `<data>/update`, verifies SHA-256.
-- Installs after 10 s of full rest or on exit: a hidden PowerShell helper waits for the process to exit, runs Setup silently, then relaunches Alice.
+- If a newer release exists and the build is an installed build (`%LOCALAPPDATA%\Alice\App\Alice.exe`), downloads `Alice-Setup.exe` to `<data>/update`, verifies SHA-256 against `SHA256SUMS.txt`, writes `Alice-Setup.part` then renames it, and records `ready.txt`.
+- `<data>/update/update.log` receives timestamped lines for each check, availability, download step, checksum mismatch, ready size + SHA-256, install trigger and helper start errors.
+- Installs after 10 s of full rest or on exit: `install_and_restart` writes a hidden PowerShell helper to `<data>/update/install-update.ps1`. It waits up to 60 s for Alice to exit, runs Setup with `/VERYSILENT /SUPPRESSMSGBOXES /NORESTART /TASKS=desktopicon`, logs every step to `install.log`, relaunches Alice even when Setup fails, and removes the setup only after exit code 0.
+- Verified end-to-end against throwaway newer GitHub releases: rest install and exit install both exited 0 and relaunched the new version; a setup that exited 7 logged `setup failed with code 7` and relaunched the old version; a bad checksum logged `setup checksum does not match` and did not install.
 - `--update-check` writes `update-check.txt` and exits; `ALICE_NO_UPDATE=1` or `ALICE_DATA_DIR` disables background auto-update.
+
+Logs from a failed update stay on disk in `<data>/update` (`update.log`, `install.log`, `install-update.ps1`, and the setup when installation did not succeed).
 
 ## Releases and cross-platform
 

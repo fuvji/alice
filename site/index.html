@@ -419,7 +419,7 @@
               <article class="slide" data-tab="rest" data-url="<em>alice</em><span class='sep'>://</span>rest" data-shield="asleep">
                 <div class="page">
                   <div class="page-head">
-                    <div><div class="page-title">Asleep as soon as you look away.</div><div class="page-sub">Minimized or unfocused means full rest in ≤0.25 s. Hidden tabs sleep in 8 s.</div></div>
+                    <div><div class="page-title">Asleep as soon as you look away.</div><div class="page-sub">Minimized or unfocused means full rest in ≤0.25 s. Resting trims working sets; hidden tabs sleep in 8 s.</div></div>
                     <div class="session">auto idle governor</div>
                   </div>
                   <div class="tiles" style="margin-top:2px">
@@ -430,7 +430,7 @@
                   <div class="refused">
                     <div class="k">Rest timeline</div>
                     <div class="restbar" aria-hidden="true"><i></i></div>
-                    <div class="chips" style="margin-top:9px"><span class="chip ok">≤0.25 s unfocused → full rest</span><span class="chip ok">8 s hidden tab sleep</span><span class="chip ok">10 s update install window</span></div>
+                    <div class="chips" style="margin-top:9px"><span class="chip ok">≤0.25 s unfocused → full rest</span><span class="chip ok">working sets trimmed in rest</span><span class="chip ok">8 s hidden tab sleep</span><span class="chip ok">10 s update install window</span></div>
                   </div>
                   <div class="page-foot"><i></i>Updates check at startup and every 6 hours · verified with SHA-256</div>
                 </div>
@@ -495,7 +495,7 @@
         <div>
           <div class="kicker">Auto idle</div>
           <h2>Awake when you are.<br>Gone when you aren't.</h2>
-          <p>Minimized or unfocused? Every controller hides and suspends with no grace period (≤0.25 s on the governor tick). Hidden tabs get low memory, then sleep after 8 seconds. The visible tab never blanks while you read.</p>
+          <p>Minimized or unfocused? Every controller hides and suspends with no grace period (≤0.25 s on the governor tick). The governor then runs at 1 Hz and trims working sets once all tabs confirm sleep: resting memory measured 56 MB working set and 19 MB private on a 16-core test PC, down from 278 MB and 84 MB. Hidden tabs get low memory, then sleep after 8 seconds. The visible tab never blanks while you read.</p>
         </div>
         <div class="sleep-panel">
           <div class="sleep-top">
@@ -504,7 +504,7 @@
           </div>
           <input type="range" id="sleep-slider" min="0" max="10" step="0.5" value="0" aria-label="Seconds a hidden tab has been inactive">
           <div class="sleep-ticks" aria-hidden="true"><span>0 s</span><span>low memory</span><span>8 s tab sleep</span><span>10 s</span></div>
-          <p class="sleep-note" id="sleep-note">A hidden tab drops to WebView2's low memory target at once. Unfocus Alice and every tab rests on the next tick (≤0.25 s).</p>
+          <p class="sleep-note" id="sleep-note">A hidden tab drops to WebView2's low memory target at once. Unfocus Alice and every tab rests on the next tick (≤0.25 s), then working sets are trimmed and the governor slows to 1 Hz.</p>
         </div>
       </div>
     </div>
@@ -613,7 +613,7 @@
           </div>
           <p>Native Win32 app with system WebView2. Per-user setup, portable exe, zip and CLI.</p>
           <span class="pick">Alice-Setup.exe</span>
-          <span class="state">v1.1.0 · available</span>
+          <span class="state">v1.1.1 · available</span>
         </button>
         <button class="plat glass reveal" type="button" data-os="macos">
           <span class="badge">This device</span>
@@ -623,7 +623,7 @@
           </div>
           <p>CLI + launcher. Opens Helium, Chrome, Chromium, Brave or Edge in app mode with a fresh profile.</p>
           <span class="pick">Alice-macOS-arm64.zip</span>
-          <span class="state">v1.1.0 · available</span>
+          <span class="state">v1.1.1 · available</span>
         </button>
         <button class="plat glass reveal" type="button" data-os="linux">
           <span class="badge">This device</span>
@@ -633,7 +633,7 @@
           </div>
           <p>CLI + launcher. Opens Helium, Chromium, Chrome, Brave or Edge in app mode with a fresh profile.</p>
           <span class="pick">Alice-Linux-x86_64.tar.gz</span>
-          <span class="state">v1.1.0 · available</span>
+          <span class="state">v1.1.1 · available</span>
         </button>
         <button class="plat glass reveal" type="button" data-os="steamos">
           <span class="badge">This device</span>
@@ -643,7 +643,7 @@
           </div>
           <p>Same Linux archive. Desktop Mode gets an app window; Game Mode falls back to the system browser.</p>
           <span class="pick">Alice-Linux-x86_64.tar.gz</span>
-          <span class="state">v1.1.0 · available</span>
+          <span class="state">v1.1.1 · available</span>
         </button>
       </div>
     </div>
@@ -730,10 +730,10 @@ cd alice
       </div>
       <div class="faq reveal">
         <details open><summary>Does ad blocking really block requests?</summary><p>Yes. 102,316 host rules from uBlock Origin, EasyList and EasyPrivacy refuse connections at the engine boundary before a socket opens. Site cosmetic rules also hide banners and overlays.</p></details>
-        <details><summary>What rests automatically?</summary><p>Minimized or unfocused: every controller hides and suspends on the next governor tick (≤0.25 s), with no grace period. In a foreground window, hidden tabs get low memory and sleep after 8 seconds; the visible page stays on screen.</p></details>
+        <details><summary>What rests automatically?</summary><p>Minimized or unfocused: every controller hides and suspends on the next governor tick (≤0.25 s), with no grace period. Once all tabs confirm sleep, Alice trims its process tree's working set and slows the governor to 1 Hz. In a foreground window, hidden tabs get low memory and sleep after 8 seconds; the visible page stays on screen.</p></details>
         <details><summary>Which search engine does Alice use?</summary><p>DuckDuckGo only. Search the bar, use a <code>!bang</code>, or type a URL — there is no other engine to switch to.</p></details>
         <details><summary>What is the macOS / Linux build?</summary><p>A CLI and launcher: it opens an installed Chromium-family browser in app mode with a fresh disposable profile. The native Win32 + WebView2 app is Windows-only today; this is stated in the app, docs and downloads.</p></details>
-        <details><summary>How does auto-update work?</summary><p>Installed Windows builds check GitHub releases at startup and every 6 hours. A newer setup is downloaded, SHA-256 verified, then installed after 10 seconds of rest or on exit, and Alice restarts.</p></details>
+        <details><summary>How does auto-update work?</summary><p>Installed Windows builds check GitHub releases at startup and every 6 hours. A newer setup is downloaded, SHA-256 verified, then installed after 10 seconds of rest or on exit, and Alice restarts. Update steps log to <code>%LOCALAPPDATA%\Alice\update\update.log</code> and the install helper logs to <code>install.log</code>; the helper relaunches Alice even if Setup fails.</p></details>
       </div>
     </div>
   </section>
