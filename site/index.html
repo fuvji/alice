@@ -89,24 +89,22 @@
   .stage::before{content:"";position:absolute;inset:-8% 0;border-radius:50%;background:radial-gradient(circle at 50% 45%,rgba(114,128,255,.28),rgba(114,128,255,0) 64%);filter:blur(46px);z-index:-1}
   .browser{border-radius:var(--r-xl);padding:8px;transform-style:preserve-3d;transform:rotateX(var(--rx,0deg)) rotateY(var(--ry,0deg));transition:transform .55s cubic-bezier(.2,.8,.2,1);box-shadow:0 70px 150px -70px rgba(0,0,0,.95),inset 0 1px 0 rgba(255,255,255,.08)}
   .browser-inner{border-radius:31px;overflow:hidden;background:linear-gradient(180deg,#0d0f17,#0a0c12);border:1px solid var(--line)}
-  .chrome{padding:12px 14px 0;background:linear-gradient(180deg,rgba(255,255,255,.035),rgba(255,255,255,0))}
-  .chrome-top{display:flex;align-items:center;gap:10px}
-  .dots{display:flex;gap:6px;padding:0 3px}
-  .dots i{width:7px;height:7px;border-radius:50%;background:rgba(255,255,255,.14)}
+  .chrome{padding:8px 10px;background:linear-gradient(180deg,rgba(255,255,255,.035),rgba(255,255,255,0));border-bottom:1px solid rgba(255,255,255,.055)}
+  .bar{display:flex;align-items:center;gap:4px}
+  .dots{display:flex;gap:5px;padding:0 5px 0 2px;flex:none}
+  .dots i{width:6px;height:6px;border-radius:50%;background:rgba(255,255,255,.14)}
   .dots i:nth-child(1){background:rgba(139,150,255,.7)} .dots i:nth-child(2){background:rgba(116,224,192,.55)} .dots i:nth-child(3){background:rgba(255,255,255,.18)}
-  .tab{display:flex;align-items:center;gap:8px;font-size:11px;color:var(--ink-2);background:rgba(255,255,255,.06);border:1px solid rgba(255,255,255,.07);padding:6px 13px;border-radius:var(--pill)}
-  .tab .mark{width:12px;height:12px}
-  .plus{margin-left:auto;width:22px;height:22px;border-radius:50%;display:grid;place-items:center;color:var(--ink-3);background:rgba(255,255,255,.05)}
-  .plus svg{width:12px;height:12px;display:block}
-  .bar{display:flex;align-items:center;gap:8px;margin:9px 0}
-  .ic{width:25px;height:25px;border-radius:50%;display:grid;place-items:center;color:var(--ink-3);background:rgba(255,255,255,.045);border:1px solid rgba(255,255,255,.06)}
+  .ic{flex:none;width:22px;height:22px;border-radius:6px;display:grid;place-items:center;color:var(--ink-3);background:transparent;border:0}
   .ic svg{width:11px;height:11px}
-  .urlbar{flex:1;display:flex;align-items:center;gap:8px;min-width:0;height:32px;padding:0 14px;border-radius:var(--pill);background:rgba(255,255,255,.055);border:1px solid rgba(255,255,255,.07);font-size:11.5px;color:var(--ink-2);letter-spacing:0}
-  .urlbar svg{width:10px;height:10px;flex:none;color:var(--mint)} .urlbar em{font-style:normal;color:var(--ink)} .urlbar .sep{color:var(--ink-3);opacity:.7}
-  .shield{display:flex;align-items:center;gap:6px;font-size:10.5px;color:var(--mint);padding:6px 11px;border-radius:var(--pill);background:rgba(116,224,192,.07);border:1px solid rgba(116,224,192,.16);white-space:nowrap}
-  .shield svg{width:10px;height:10px}
-  .bookstrip{display:flex;gap:5px;padding:2px 3px 8px;border-bottom:1px solid rgba(255,255,255,.055);overflow:hidden}
-  .bookstrip span{font-size:9.5px;color:var(--ink-3);padding:4px 9px;border-radius:var(--pill);background:rgba(255,255,255,.035);white-space:nowrap}
+  .urlbar{flex:1;display:flex;align-items:center;gap:6px;min-width:0;height:28px;padding:0 8px;border-radius:8px;background:rgba(255,255,255,.055);border:1px solid rgba(255,255,255,.07);font-size:10.5px;color:var(--ink-2);letter-spacing:0}
+  .urlbar > svg{width:9px;height:9px;flex:none;color:var(--mint)} .urlbar em{font-style:normal;color:var(--ink)} .urlbar .sep{color:var(--ink-3);opacity:.7}
+  .urlbar #url-text{white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+  .urlbar .shield{margin-left:auto;flex:none;display:flex;align-items:center;gap:4px;font-size:8.5px;color:var(--mint);padding:2px 6px;border-radius:999px;background:rgba(116,224,192,.07);border:1px solid rgba(116,224,192,.16);white-space:nowrap}
+  .urlbar .shield svg{width:8px;height:8px}
+  .tab{flex:none;display:flex;align-items:center;gap:5px;height:28px;font-size:10px;color:var(--ink-2);background:rgba(255,255,255,.075);border:1px solid rgba(255,255,255,.06);padding:0 8px;border-radius:8px;white-space:nowrap}
+  .tab .mark{width:11px;height:11px}
+  .plus,.bar .tool{flex:none;width:22px;height:22px;border-radius:6px;display:grid;place-items:center;color:var(--ink-3);background:transparent}
+  .plus svg,.bar .tool svg{width:11px;height:11px;display:block}
   .slides{display:grid}
   .slide{grid-area:1/1;opacity:0;visibility:hidden;transform:translateY(10px);transition:opacity .6s cubic-bezier(.2,.8,.2,1),transform .6s cubic-bezier(.2,.8,.2,1),visibility .6s}
   .slide.active{opacity:1;visibility:visible;transform:none}
@@ -289,7 +287,7 @@
     .compare th,.compare td{padding:10px 9px}
     .download{padding:28px 20px} .rest-demo{padding:22px 20px}
     .foot{gap:12px} .foot nav{margin-left:0;flex-wrap:wrap} .legal a{margin-left:0}
-    .bookstrip{display:none} .show-controls{gap:8px} .s-label{display:none}
+    .show-controls{gap:8px} .s-label{display:none}
   }
   @media (prefers-reduced-motion:reduce){
     *,*::before,*::after{animation:none!important;transition-duration:.001s!important}
@@ -308,7 +306,7 @@
     <a class="brand" href="#top" aria-label="Alice home">
       <svg class="mark" viewBox="4 6 22 22" aria-hidden="true"><path d="M6 25c1.4-9.4 6.4-15 11.4-15 3.4 0 5.4 2.3 5.4 5.6 0 4.8-3.9 9-8.8 9" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round"/><circle cx="22.6" cy="9.2" r="1.75" fill="currentColor"/></svg>
       <span class="wordmark">alice</span>
-      <span class="ver">1.1 · Aurora</span>
+      <span class="ver">1.1.2 · Aurora</span>
     </a>
     <nav aria-label="Sections">
       <a href="#showcase">Tour</a>
@@ -345,28 +343,27 @@
         <div class="browser glass" id="tilt">
           <div class="browser-inner">
             <div class="chrome">
-              <div class="chrome-top">
-                <div class="dots" aria-hidden="true"><i></i><i></i><i></i></div>
-                <div class="tab" id="slide-tab">
-                  <svg class="mark" viewBox="4 6 22 22" aria-hidden="true"><path d="M6 25c1.4-9.4 6.4-15 11.4-15 3.4 0 5.4 2.3 5.4 5.6 0 4.8-3.9 9-8.8 9" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"/><circle cx="22.6" cy="9.2" r="1.9" fill="currentColor"/></svg>
-                  <span id="tab-title">new tab</span>
-                </div>
-                <span class="plus" aria-hidden="true"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round"><path d="M12 5v14M5 12h14"/></svg></span>
-              </div>
               <div class="bar">
+                <div class="dots" aria-hidden="true"><i></i><i></i><i></i></div>
                 <span class="ic" aria-hidden="true"><svg viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.4"><path d="M10 3 5 8l5 5" stroke-linecap="round" stroke-linejoin="round"/></svg></span>
                 <span class="ic" aria-hidden="true"><svg viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.4"><path d="m6 3 5 5-5 5" stroke-linecap="round" stroke-linejoin="round"/></svg></span>
                 <span class="ic" aria-hidden="true"><svg viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.4"><path d="M13 8a5 5 0 1 1-1.6-3.7M13 2v3h-3" stroke-linecap="round" stroke-linejoin="round"/></svg></span>
                 <div class="urlbar">
                   <svg viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.4" aria-hidden="true"><rect x="3.5" y="7" width="9" height="6" rx="2.2"/><path d="M6 7V5.4a2 2 0 0 1 4 0V7" stroke-linecap="round"/></svg>
                   <span id="url-text"><em>alice</em><span class="sep">://</span>home</span>
+                  <div class="shield">
+                    <svg viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.4" aria-hidden="true"><path d="M8 2 3.6 3.8v4.4c0 2.6 1.8 4.4 4.4 5.8 2.6-1.4 4.4-3.2 4.4-5.8V3.8L8 2Z" stroke-linejoin="round"/><path d="m6 8 1.5 1.5L10.2 6.8" stroke-linecap="round" stroke-linejoin="round"/></svg>
+                    <span id="shield-text">filtered</span>
+                  </div>
                 </div>
-                <div class="shield">
-                  <svg viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.4" aria-hidden="true"><path d="M8 2 3.6 3.8v4.4c0 2.6 1.8 4.4 4.4 5.8 2.6-1.4 4.4-3.2 4.4-5.8V3.8L8 2Z" stroke-linejoin="round"/><path d="m6 8 1.5 1.5L10.2 6.8" stroke-linecap="round" stroke-linejoin="round"/></svg>
-                  <span id="shield-text">filtered</span>
+                <div class="tab" id="slide-tab">
+                  <svg class="mark" viewBox="4 6 22 22" aria-hidden="true"><path d="M6 25c1.4-9.4 6.4-15 11.4-15 3.4 0 5.4 2.3 5.4 5.6 0 4.8-3.9 9-8.8 9" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"/><circle cx="22.6" cy="9.2" r="1.9" fill="currentColor"/></svg>
+                  <span id="tab-title">new tab</span>
                 </div>
+                <span class="plus" aria-hidden="true"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round"><path d="M12 5v14M5 12h14"/></svg></span>
+                <span class="tool" aria-hidden="true"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linejoin="round"><path d="m12 3.6 2.6 5.3 5.8.8-4.2 4.1 1 5.8-5.2-2.7-5.2 2.7 1-5.8L3.6 9.7l5.8-.8L12 3.6Z"/></svg></span>
+                <span class="tool" aria-hidden="true"><svg viewBox="0 0 24 24" fill="currentColor"><circle cx="12" cy="5.5" r="1.5"/><circle cx="12" cy="12" r="1.5"/><circle cx="12" cy="18.5" r="1.5"/></svg></span>
               </div>
-              <div class="bookstrip" aria-hidden="true"><span>New tab focuses search</span><span>DuckDuckGo only</span><span>Ublock + EasyList rules</span><span>Auto-update</span></div>
             </div>
 
             <div class="slides" id="slides" aria-live="polite">
@@ -389,7 +386,7 @@
                     <div class="k">Refused before the socket opens</div>
                     <div class="chips"><span class="chip">doubleclick.net</span><span class="chip">google-analytics.com</span><span class="chip">googletagservices.com</span><span class="chip">scorecardresearch.com</span></div>
                   </div>
-                  <div class="page-foot"><i></i>Storage erased · referrer withheld · client hints stripped</div>
+                  <div class="page-foot"><i></i>Session erase opt-in · referrer withheld · client hints stripped</div>
                 </div>
               </article>
 
@@ -539,7 +536,7 @@
           </div>
           <div class="item glass-soft reveal">
             <div class="icon"><svg viewBox="0 0 20 20" fill="none" stroke="currentColor" stroke-width="1.3" aria-hidden="true"><circle cx="10" cy="7" r="3.2"/><path d="M4.5 16.5c.8-3 2.8-4.6 5.5-4.6s4.7 1.6 5.5 4.6" stroke-linecap="round"/></svg></div>
-            <div><h4>No identity layer</h4><p>No sign-in, no sync, no server. The profile is erased between launches.</p></div>
+            <div><h4>No identity layer</h4><p>No sign-in, no sync, no server. Erase session data is off by default; turn it on to wipe the profile at launch.</p></div>
             <span class="tag">none</span>
           </div>
         </div>
@@ -613,7 +610,7 @@
           </div>
           <p>Native Win32 app with system WebView2. Per-user setup, portable exe, zip and CLI.</p>
           <span class="pick">Alice-Setup.exe</span>
-          <span class="state">v1.1.1 · available</span>
+          <span class="state">v1.1.2 · available</span>
         </button>
         <button class="plat glass reveal" type="button" data-os="macos">
           <span class="badge">This device</span>
@@ -623,7 +620,7 @@
           </div>
           <p>CLI + launcher. Opens Helium, Chrome, Chromium, Brave or Edge in app mode with a fresh profile.</p>
           <span class="pick">Alice-macOS-arm64.zip</span>
-          <span class="state">v1.1.1 · available</span>
+          <span class="state">v1.1.2 · available</span>
         </button>
         <button class="plat glass reveal" type="button" data-os="linux">
           <span class="badge">This device</span>
@@ -633,7 +630,7 @@
           </div>
           <p>CLI + launcher. Opens Helium, Chromium, Chrome, Brave or Edge in app mode with a fresh profile.</p>
           <span class="pick">Alice-Linux-x86_64.tar.gz</span>
-          <span class="state">v1.1.1 · available</span>
+          <span class="state">v1.1.2 · available</span>
         </button>
         <button class="plat glass reveal" type="button" data-os="steamos">
           <span class="badge">This device</span>
@@ -643,7 +640,7 @@
           </div>
           <p>Same Linux archive. Desktop Mode gets an app window; Game Mode falls back to the system browser.</p>
           <span class="pick">Alice-Linux-x86_64.tar.gz</span>
-          <span class="state">v1.1.1 · available</span>
+          <span class="state">v1.1.2 · available</span>
         </button>
       </div>
     </div>

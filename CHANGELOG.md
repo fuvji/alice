@@ -1,5 +1,22 @@
 # Changelog
 
+## Alice 1.1.2 (Aurora)
+
+### UI — Helium Compact layout
+- **Single 36 px chrome bar:** Back, Forward, Reload, address field, inline tabs with new-tab button, Star and Menu. One `chrome_layout` source drives paint, hit tests, EDIT placement and window layout.
+- **Smaller, cleaner controls:** 28 px buttons and fields, 3 px gaps, 20 px GDI+ glyph boxes, 8 px corners on the address field, active tab, bookmark chips and menu anchors. Tabs are rounded fills with no underline; the close cross shows on the active or hovered tab. Bookmarks strip is 28 px and still hides until a bookmark exists.
+- **Cleaner pages and copy:** New Tab is only the mark, wordmark, rounded search field and flat Search button. Settings drops the Search and Where sections; internal page shells drop brand crumbs and filler copy; About drops its marketing line; blocked-page wording is shorter. Address hint is "Search or enter address".
+- **Zero-size paint fix:** `fill_round` guards a zero-size rect and `paint` skips an empty client, fixing a panic when a minimized window paints.
+- **Site showcase** now mirrors the compact single-row chrome.
+
+### Privacy default
+- **Erase session data is off by default.** The WebView2 profile persists between launches; turn the switch on in Settings to erase it before each normal launch. `Settings::strict()` and the engine test now expect `ephemeral = false`.
+
+### Proofs and checks
+- **New permanent live proof:** `scripts/test-rest-wake.ps1` opens a local ticking page, minimizes the window until `session resting`, `tab 1 sleeping` and `rest trim` appear, checks that ticks stop, restores and focuses the window, and proves `tab 1 resumed`, `session awake`, counter continuation, a 2.5 s awake hold with no rest, and a second trim after another minimize. It handles another desktop window stealing focus.
+- `scripts/verify.sh` runs the proof when Windows PowerShell is available; `docs/BUILDING.md`, `docs/ARCHITECTURE.md`, `docs/PRIVACY.md` and `README.md` document it and the new defaults.
+- 95 automated tests pass; 1.1.2 measured 102 ms to window, 407 ms to New Tab ready, 309.9 MB awake working set, 54.3 MB resting working set (18.6 MB private), 0.78 ms/s awake CPU and 0 ms/s resting CPU.
+
 ## Alice 1.1.1 (Aurora)
 
 ### Rest memory and idle

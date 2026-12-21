@@ -32,7 +32,7 @@ static mut DIALOG: *mut BookmarkDialog = ptr::null_mut();
 /// Return the bookmark index under a client point on the bookmarks bar, or
 /// `None` when the point is outside a chip.
 pub(super) fn bookmark_index_at(app: &App, x: i32, y: i32, width: i32) -> Option<usize> {
-    let top = scaled(app, TABS) + scaled(app, TOOLBAR);
+    let top = scaled(app, BAR_H);
     if y < top || y >= top + books_height(app) {
         return None;
     }

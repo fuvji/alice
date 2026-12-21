@@ -37,12 +37,13 @@ bash scripts/package-unix.sh macos arm64 target/release/alice dist
 ./scripts/test-traffic.ps1
 ./scripts/test-headers.ps1
 ./scripts/test-idle.ps1
+./scripts/test-rest-wake.ps1  # full rest -> trim -> restore -> stay awake
 ./scripts/test-cosmetic.ps1
 ./scripts/bench.ps1
 ./scripts/measure.ps1         # cold start, memory, CPU foreground + resting
 ```
 
-Each test launches the release app in an isolated `ALICE_DATA_DIR` with `ALICE_TRACE=1`. `measure.ps1` uses fresh temporary profiles and `ALICE_NO_REST=1` for the foreground phase so desktop focus changes cannot sleep the app mid-sample; pass `-Runs`, `-SampleSeconds`, `-RestSeconds`, `-Exe` or `-Json` as needed.
+Each test launches the release app in an isolated `ALICE_DATA_DIR` with `ALICE_TRACE=1`. `test-rest-wake.ps1` needs an interactive Windows desktop: it minimizes Alice until the trace shows `session resting`, `tab 1 sleeping` and `rest trim`, checks that page ticks stop, restores and keeps the foreground, then asserts `tab 1 resumed`, `session awake`, counter continuation, a continuous 2.5 s awake hold and a second trim. Its FocusKeeper helper only reacquires the foreground window when another desktop window takes it. Do not click or type in the Alice window while it runs; an external Reload or F5 resets the page counter and fails the check. `scripts/verify.sh` runs this proof when Windows PowerShell is available. `measure.ps1` uses fresh temporary profiles and `ALICE_NO_REST=1` for the foreground phase so desktop focus changes cannot sleep the app mid-sample; pass `-Runs`, `-SampleSeconds`, `-RestSeconds`, `-Exe` or `-Json` as needed.
 
 ## Filters
 

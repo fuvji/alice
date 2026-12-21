@@ -35,14 +35,15 @@ impl Default for Settings {
 }
 
 impl Settings {
-    /// Everything on.
+    /// Protection on. Erase session data is opt-in, so the profile and
+    /// sign-ins persist between launches unless the user turns it on.
     pub fn strict() -> Self {
         Settings {
             block_ads: true,
             strip_trackers: true,
             https_upgrade: true,
             strict_referrer: true,
-            ephemeral: true,
+            ephemeral: false,
             cosmetic_css: true,
             cache_bytes: 8 * 1024 * 1024,
         }

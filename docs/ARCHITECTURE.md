@@ -22,9 +22,9 @@ address bar → omnibox::resolve → Session
 
 `App` owns tabs, each with its own `ICoreWebView2Controller`, core view, title and URL. Closing a tab releases its interfaces and activates the neighbour; closing the last tab closes the window. A named mutex keeps one instance; a second launch restores the existing window.
 
-The tab strip, toolbar and bookmarks bar are painted and hit-tested in Win32, not a web page. Back, forward, reload, star and menu use GDI+ stroked icons on a 24-unit grid (runtime `gdiplus.dll`, no icon font). Disabled Back/Forward dim; the reload/star/menu icons use a brighter resting tint. The address pill is a rounded native EDIT (`CreateRoundRectRgn`) with a 1 px outline that turns into a 2 px accent ring on focus. Right-click opens a native edit menu (Undo, Cut, Copy, Paste, Delete, Select all) that focuses, clears the hint and selects text first.
+The chrome and bookmarks bar are painted and hit-tested in Win32, not a web page. The layout is one Helium Compact bar (36 px): Back, Forward, Reload, address field, inline tabs with the new-tab button, Star and Menu. One `chrome_layout` geometry source feeds paint, hit tests, EDIT placement and window layout. Controls are 28 px tall with 3 px gaps and 8 px corners; GDI+ stroked icons sit in 20 px glyph boxes on a 24-unit grid (runtime `gdiplus.dll`, no icon font). Back/Forward dim when disabled. Tabs are rounded 8 px fills without an underline; the close cross appears on the active or hovered tab. The address field is a rounded native EDIT (radius 8, `CreateRoundRectRgn`) with a 1 px outline that turns into a 2 px accent ring on focus. Right-click opens a native edit menu (Undo, Cut, Copy, Paste, Delete, Select all) that focuses, clears the hint and selects text first.
 
-The bookmarks strip is 30 px and only painted when at least one bookmark exists; the WebView bounds use `books_height()`. Bookmark chips support right-click Open/Copy/Edit/Delete; the editor is a dark modal clamped to the monitor work area; `alice:bookmarks` lists all bookmarks with Edit/Delete. Settings (`alice:settings`) exposes protection switches, zoom and clearing actions; DuckDuckGo is the only search engine.
+The bookmarks strip is 28 px and only painted when at least one bookmark exists; the WebView bounds use `books_height()`. Bookmark chips support right-click Open/Copy/Edit/Delete; the editor is a dark modal clamped to the monitor work area; `alice:bookmarks` lists all bookmarks with Edit/Delete. Settings (`alice:settings`) exposes protection switches, session stats and clearing actions; DuckDuckGo is the only search engine, and **Erase session data** is off by default. `fill_round` guards zero-size rects and paint skips an empty client, so a minimized window cannot panic the chrome.
 
 Keyboard paths: window/edit keys use `WM_KEYDOWN` and the EDIT subclass; page keys use WebView2 `AcceleratorKeyPressed`. Tab mutations from callbacks post window messages to avoid COM re-entry.
 
@@ -40,7 +40,7 @@ Each tick reads `GetForegroundWindow` and `IsIconic`. Alice counts as background
 - Click, middle/right click, key, tab activation, window restore or foreground activation wake the active tab in place and restore the 250 ms timer. `WM_MOUSEMOVE` does not wake: a minimized window gets synthetic mouse messages during the minimize animation, and an unfocused resting window would only wake and immediately rest again.
 - Activating a tab resumes it first if needed, then shows it and restores the normal memory target. Page state, history and URL survive.
 - `ALICE_NO_REST=1` holds a foreground-like state for unattended proof scripts and the foreground phase of `scripts/measure.ps1`; `--idle-check` isolates its own stage machine.
-- `scripts/test-idle.ps1` proves hidden-tab ticks stop while suspended and resume from the next value, with URL/title intact. `scripts/measure.ps1` measures real cold start, process-tree memory, commit and CPU foreground and resting.
+- `scripts/test-idle.ps1` proves hidden-tab ticks stop while suspended and resume from the next value, with URL/title intact. `scripts/test-rest-wake.ps1` is the permanent live proof for full rest: it opens a ticking local page, minimizes until the trace shows `session resting`, `tab 1 sleeping` and `rest trim`, checks that page ticks stop, restores and focuses the window, and asserts `tab 1 resumed`, `session awake`, counter continuation with no reset, a continuous 2.5 s awake hold with Alice in the foreground, and a second rest and trim after another minimize. Its FocusKeeper helper only reacquires the foreground window when another desktop window takes it. `scripts/measure.ps1` measures real cold start, process-tree memory, commit and CPU foreground and resting.
 
 ## New Tab and internal pages
 
@@ -85,7 +85,7 @@ Logs from a failed update stay on disk in `<data>/update` (`update.log`, `instal
 ## Limits
 
 - Rendering/cookies come from WebView2 on Windows (or the launcher's browser on macOS/Linux); storage partition is an engine API only.
-- No scriptlets, procedural cosmetic filters, CNAME uncloaking, path-scoped rules, fingerprint spoofing or third-party-cookie policy beyond the erased profile.
+- No scriptlets, procedural cosmetic filters, CNAME uncloaking, path-scoped rules, fingerprint spoofing or third-party-cookie policy beyond the opt-in **Erase session data** switch.
 - No vertical tabs, split view, tab groups, sync, password manager, download manager, private window or extensions.
 - Unsigned Windows builds; no TLS interception; no anonymity network.
 

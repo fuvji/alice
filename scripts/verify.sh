@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Full local scan: build, test, in-app checks, benchmarks, live-site probe.
+# Full local scan: build, test, in-app checks, benchmarks, rest/wake proof, live-site probe.
 # Exit status is non-zero if any stage fails.
 set -euo pipefail
 
@@ -34,6 +34,14 @@ echo "== policy audit sample =="
 echo
 echo "== engine benchmarks =="
 cargo run --release -p alice-core --bin alice-bench
+
+echo
+echo "== rest/wake proof =="
+if command -v powershell.exe >/dev/null 2>&1; then
+  powershell.exe -NoProfile -ExecutionPolicy Bypass -File scripts/test-rest-wake.ps1
+else
+  echo "skipped: Windows PowerShell and an interactive desktop are required"
+fi
 
 echo
 echo "== live site =="

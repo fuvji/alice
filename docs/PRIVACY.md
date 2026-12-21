@@ -28,7 +28,7 @@ Every request is: (1) upgraded to HTTPS, (2) stripped of tracking parameters, (3
 
 ## Data at rest
 
-- WebView2 profile: `%LOCALAPPDATA%\Alice\WebView2`; erased before each normal launch while **Erase session data** is on (default); a check run leaves its profile for the next normal launch to erase. On macOS/Linux the launcher creates a fresh temp profile per launch.
+- WebView2 profile: `%LOCALAPPDATA%\Alice\WebView2`; stays between launches so sign-ins persist. **Erase session data** (off by default) deletes the profile before each normal launch; a check run never erases its profile. On macOS/Linux the launcher creates a fresh temp profile per launch.
 - Bookmarks, history, settings: `bookmarks.tsv`, `history.tsv`, `settings.conf` in `%LOCALAPPDATA%\Alice` (or `ALICE_DATA_DIR`); local only. Clear history from Settings.
 - Engine cache: in memory, bounded, overwritten before release.
 - Update files: `<data>/update/Alice-Setup.exe`, `ready.txt`, `install-update.ps1`, `update.log` and `install.log`; local only. The logs hold timestamps, version tag, setup size/SHA-256 and setup exit code. The downloaded setup is removed after a successful install and kept for diagnosis if installation fails.

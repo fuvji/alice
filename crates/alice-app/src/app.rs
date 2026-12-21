@@ -30,13 +30,19 @@ use pages::{blocked_html, cosmetic_script, internal_page_html, new_tab_html, FIN
 const LOADER: &[u8] = include_bytes!("../../../runtime/WebView2Loader.dll");
 const ICON: &[u8] = include_bytes!("../../../runtime/alice.ico");
 
-const TABS: i32 = 32;
-const TOOLBAR: i32 = 44;
-const BOOKS: i32 = 30;
-const BUTTON: i32 = 30;
-const GAP: i32 = 6;
-const PAD: i32 = 8;
+// Helium Compact layout: one 36 px bar holds navigation, address field,
+// tabs and actions. Controls follow Helium's compact constants: 28 px
+// fields and buttons, 3 px base padding, 8 px corners.
+const BAR_H: i32 = 36;
+const BOOKS: i32 = 28;
+const BUTTON: i32 = 28;
+const GAP: i32 = 3;
+const PAD: i32 = 6;
 const FIELD: i32 = 28;
+const GLYPH: i32 = 20;
+const FIELD_RADIUS: i32 = 8;
+const TAB_RADIUS: i32 = 8;
+const CLOSE: i32 = 20;
 
 /// Idle governor: a hidden tab lowers its memory target at once and sleeps
 /// after 8 s in a foreground window. When Alice is minimized or in the
@@ -55,24 +61,23 @@ const SLEEP_BACKGROUND_MS: u64 = 0;
 const SIZE_MINIMIZED: usize = 1;
 
 const ADDRESS_HINT: &str = "Search or enter address";
-const NEW_TAB: i32 = 30;
-const TAB_MIN: i32 = 64;
-const TAB_MAX: i32 = 210;
+const NEW_TAB: i32 = 28;
+const TAB_MAX: i32 = 176;
 
-const BG: u32 = rgb(0x10, 0x11, 0x15);
-const BAR: u32 = rgb(0x16, 0x17, 0x1c);
-const BOOKS_BG: u32 = rgb(0x13, 0x14, 0x19);
-const BUTTON_BG: u32 = rgb(0x22, 0x24, 0x2b);
-const BUTTON_HOT: u32 = rgb(0x2e, 0x31, 0x3a);
-const FIELD_BG: u32 = rgb(0x1d, 0x1f, 0x25);
+const BG: u32 = rgb(0x0f, 0x10, 0x14);
+const BAR: u32 = rgb(0x15, 0x16, 0x1b);
+const BOOKS_BG: u32 = rgb(0x12, 0x13, 0x18);
+const BUTTON_BG: u32 = rgb(0x21, 0x23, 0x2a);
+const BUTTON_HOT: u32 = rgb(0x2d, 0x30, 0x39);
+const FIELD_BG: u32 = rgb(0x1c, 0x1e, 0x24);
 const TEXT: u32 = rgb(0xf4, 0xf5, 0xf8);
-const TEXT_DIM: u32 = rgb(0xa9, 0xad, 0xba);
+const TEXT_DIM: u32 = rgb(0xa4, 0xa8, 0xb6);
 const TEXT_OFF: u32 = rgb(0x55, 0x59, 0x64);
-const ICON_TEXT: u32 = rgb(0xcb, 0xd0, 0xdd);
+const ICON_TEXT: u32 = rgb(0xc8, 0xcd, 0xda);
 const ACCENT: u32 = rgb(0x7c, 0x8c, 0xff);
-const LINE: u32 = rgb(0x25, 0x27, 0x2e);
-const FIELD_LINE: u32 = rgb(0x32, 0x35, 0x41);
-const ACTIVE_TAB: u32 = rgb(0x27, 0x2a, 0x35);
+const LINE: u32 = rgb(0x23, 0x25, 0x2c);
+const FIELD_LINE: u32 = rgb(0x31, 0x34, 0x3f);
+const ACTIVE_TAB: u32 = rgb(0x25, 0x28, 0x31);
 
 const WM_APP_NEW_TAB: u32 = 0x8001;
 const WM_APP_CLOSE_TAB: u32 = 0x8002;
@@ -141,6 +146,8 @@ struct App {
     edit: HWND,
     hover: Option<Tool>,
     pressed: Option<Tool>,
+    hover_tab: Option<usize>,
+    hover_new_tab: bool,
     font_ui: HFONT,
     brush_bg: HBRUSH,
     brush_bar: HBRUSH,
@@ -209,6 +216,12 @@ enum Tool {
     Reload,
     Star,
     Menu,
+}
+
+struct ChromeLayout {
+    bar: Toolbar,
+    tabs: Vec<TabHit>,
+    new_tab: RECT,
 }
 
 struct Toolbar {
@@ -420,13 +433,15 @@ pub fn run() {
             edit: ptr::null_mut(),
             hover: None,
             pressed: None,
-            // Thin chrome type, like macOS / Helium title bars.
+            hover_tab: None,
+            hover_new_tab: false,
+            // Compact browser type: 13 px Segoe UI at normal weight.
             font_ui: CreateFontW(
-                -(14 * dpi as i32 / 96),
+                -(13 * dpi as i32 / 96),
                 0,
                 0,
                 0,
-                FW_LIGHT,
+                FW_NORMAL,
                 0,
                 0,
                 0,
@@ -960,7 +975,7 @@ unsafe fn show_app_menu(app: &mut App) {
         }
         let mut client: RECT = std::mem::zeroed();
         GetClientRect(app.hwnd, &mut client);
-        let bar = toolbar_layout(app, client.right);
+        let bar = chrome_layout(app, client.right).bar;
         let mut point = POINT {
             x: bar.menu.right,
             y: bar.menu.bottom,
@@ -1044,9 +1059,9 @@ fn books_height(app: &App) -> i32 {
 
 fn book_hits(app: &App, width: i32) -> Vec<BookHit> {
     let pad = scaled(app, PAD);
-    let gap = scaled(app, 6);
-    let top = scaled(app, TABS + TOOLBAR + 5);
-    let bottom = top + scaled(app, BOOKS - 10);
+    let gap = scaled(app, 4);
+    let top = scaled(app, BAR_H + 3);
+    let bottom = top + scaled(app, BOOKS - 6);
     let mut hits = Vec::with_capacity(app.bookmarks.len());
     let mut x = pad;
     for bookmark in app.bookmarks.iter().take(24) {
@@ -1055,8 +1070,8 @@ fn book_hits(app: &App, width: i32) -> Vec<BookHit> {
         } else {
             &bookmark.title
         };
-        let text_width = label.chars().count() as i32 * scaled(app, 8);
-        let item_width = (text_width + scaled(app, 38)).clamp(scaled(app, 76), scaled(app, 204));
+        let text_width = label.chars().count() as i32 * scaled(app, 7);
+        let item_width = (text_width + scaled(app, 36)).clamp(scaled(app, 72), scaled(app, 200));
         if x + item_width > width - pad {
             break;
         }
@@ -1127,7 +1142,7 @@ unsafe fn show_about(app: &App) {
     let stats = app.session.stats();
     let filter = app.session.filter_stats();
     let text = format!(
-        "Alice {} ({})\n\nA native browser built on alice-core and WebView2.\n\n{} filter rules · {} requests · {} blocked · {} trackers removed · {} upgraded\n\nBookmarks: {} · History: {}\n\n{}",
+        "Alice {} ({})\n\n{} filter rules · {} requests · {} blocked · {} trackers removed · {} upgraded\n\nBookmarks: {} · History: {}\n\n{}",
         alice_core::VERSION,
         alice_core::CODENAME,
         filter.rules,
@@ -1190,15 +1205,17 @@ unsafe fn build_chrome(app: &mut App) {
     }
 }
 
-/// One geometry source for the toolbar, shared by layout, paint and hit tests.
-fn toolbar_layout(app: &App, width: i32) -> Toolbar {
-    let tabs = scaled(app, TABS);
-    let toolbar = scaled(app, TOOLBAR);
+/// One geometry source for the compact bar, shared by layout, paint and hit
+/// tests. Order: back, forward, reload, address field, tabs with new-tab
+/// button, star, menu -- all on a single 36 px row, Helium Compact style.
+fn chrome_layout(app: &App, width: i32) -> ChromeLayout {
+    let width = width.max(1);
     let button = scaled(app, BUTTON);
+    let field = scaled(app, FIELD);
     let gap = scaled(app, GAP);
     let pad = scaled(app, PAD);
-    let field = scaled(app, FIELD);
-    let top = tabs + (toolbar - field) / 2;
+    let bar_h = scaled(app, BAR_H);
+    let top = ((bar_h - field) / 2).max(0);
     let bottom = top + field;
     let mut x = pad;
     let back = RECT {
@@ -1221,35 +1238,94 @@ fn toolbar_layout(app: &App, width: i32) -> Toolbar {
         right: x + button,
         bottom,
     };
-    x += button + gap + scaled(app, 4);
-    let edit_width = (width - x - pad - 2 * button - 2 * gap).max(scaled(app, 120));
-    let edit = RECT {
-        left: x,
-        top,
-        right: x + edit_width,
-        bottom,
-    };
-    x = edit.right + gap;
-    let star = RECT {
-        left: x,
-        top,
-        right: x + button,
-        bottom,
-    };
-    x += button + gap;
+    let left_end = reload.right + gap;
     let menu = RECT {
-        left: x,
+        left: width - pad - button,
         top,
-        right: x + button,
+        right: width - pad,
         bottom,
     };
-    Toolbar {
-        back,
-        forward,
-        reload,
-        edit,
-        star,
-        menu,
+    let star = RECT {
+        left: menu.left - gap - button,
+        top,
+        right: menu.left - gap,
+        bottom,
+    };
+    let tabs_right = star.left - gap;
+    let available = (tabs_right - left_end).max(0);
+
+    let new_width = scaled(app, NEW_TAB);
+    let count = app.tabs.len() as i32;
+    let max_tab = scaled(app, TAB_MAX);
+    let natural_tabs = if count > 0 {
+        count * max_tab + count * gap + new_width
+    } else {
+        new_width
+    };
+    let min_field = scaled(app, 180).min((available / 2).max(1));
+    let field_width = if available >= natural_tabs + gap + min_field {
+        available - gap - natural_tabs
+    } else {
+        let share = ((available - gap) * 2 / 5)
+            .max(scaled(app, 120))
+            .min((available - gap - new_width).max(1));
+        share.max(1)
+    };
+    let tabs_area = (available - gap - field_width).max(0);
+    let edit = RECT {
+        left: left_end,
+        top,
+        right: left_end + field_width,
+        bottom,
+    };
+    let tabs_left = edit.right + gap;
+
+    let mut hits = Vec::with_capacity(app.tabs.len());
+    let mut tx = tabs_left;
+    if count > 0 {
+        let usable = (tabs_area - new_width - count * gap).max(0);
+        let tab_width = (usable / count).clamp(1, max_tab);
+        let close_size = scaled(app, CLOSE);
+        let close_margin = scaled(app, 4);
+        for tab in &app.tabs {
+            let rect = RECT {
+                left: tx,
+                top,
+                right: tx + tab_width,
+                bottom,
+            };
+            let close_left = (rect.right - close_margin - close_size).max(rect.left + 2);
+            let close = RECT {
+                left: close_left,
+                top: top + (field - close_size) / 2,
+                right: close_left + close_size,
+                bottom: top + (field + close_size) / 2,
+            };
+            hits.push(TabHit {
+                id: tab.id,
+                rect,
+                close,
+            });
+            tx += tab_width + gap;
+        }
+    }
+    let new_tab = RECT {
+        left: tx,
+        top,
+        right: (tx + new_width).min(tabs_right.max(tx + 1)),
+        bottom,
+    };
+    ChromeLayout {
+        bar: Toolbar {
+            back,
+            forward,
+            reload,
+            edit,
+            star,
+            menu,
+        },
+        tabs: hits,
+        new_tab,
     }
 }
 
@@ -1258,9 +1334,8 @@ unsafe fn layout(app: &mut App) {
     if GetClientRect(app.hwnd, &mut client) == 0 {
         return;
     }
-    let tabs = scaled(app, TABS);
-    let toolbar = scaled(app, TOOLBAR);
-    let bar = toolbar_layout(app, client.right);
+    let bar = chrome_layout(app, client.right).bar;
+    let bar_h = scaled(app, BAR_H);
 
     if !app.edit.is_null() {
         let field = scaled(app, FIELD);
@@ -1273,14 +1348,13 @@ unsafe fn layout(app: &mut App) {
             1,
         );
         let width = bar.edit.right - bar.edit.left;
-        // CreateRoundRectRgn takes the corner ellipse size, so a diameter equal
-        // to the field height gives the address bar fully rounded pill ends.
-        let corner = field.max(4);
-        let region = CreateRoundRectRgn(0, 0, width + 1, field + 1, corner, corner);
+        let radius = scaled(app, FIELD_RADIUS).max(2);
+        let region = CreateRoundRectRgn(0, 0, width + 1, field + 1, radius * 2, radius * 2);
         if !region.is_null() {
             SetWindowRgn(app.edit, region, 1);
         }
-        let margins = 10isize | (10isize << 16);
+        let margin = scaled(app, 11);
+        let margins = margin as isize | ((margin as isize) << 16);
         SendMessageW(app.edit, EM_SETMARGINS, 1, margins);
     }
 
@@ -1289,7 +1363,7 @@ unsafe fn layout(app: &mut App) {
         if !controller.is_null() {
             let bounds = RECT {
                 left: 0,
-                top: tabs + toolbar + books_height(app),
+                top: bar_h + books_height(app),
                 right: client.right,
                 bottom: client.bottom,
             };
@@ -1302,7 +1376,12 @@ unsafe fn layout(app: &mut App) {
 unsafe fn fill_round(dc: HDC, rect: &RECT, brush: HBRUSH, radius: i32) {
     let width = (rect.right - rect.left).max(1);
     let height = (rect.bottom - rect.top).max(1);
-    let radius = radius.clamp(1, width.min(height) / 2);
+    let limit = width.min(height) / 2;
+    if limit <= 0 {
+        FillRect(dc, rect, brush);
+        return;
+    }
+    let radius = radius.clamp(1, limit);
     let region = CreateRoundRectRgn(
         rect.left,
         rect.top,
@@ -1317,6 +1396,19 @@ unsafe fn fill_round(dc: HDC, rect: &RECT, brush: HBRUSH, radius: i32) {
     }
 }
 
+fn centered_rect(rect: &RECT, size: i32) -> RECT {
+    let width = rect.right - rect.left;
+    let height = rect.bottom - rect.top;
+    let left = rect.left + (width - size).max(0) / 2;
+    let top = rect.top + (height - size).max(0) / 2;
+    RECT {
+        left,
+        top,
+        right: left + size,
+        bottom: top + size,
+    }
+}
+
 unsafe fn paint(hwnd: HWND) {
     let mut paint: PAINTSTRUCT = std::mem::zeroed();
     let dc = BeginPaint(hwnd, &mut paint);
@@ -1326,33 +1418,31 @@ unsafe fn paint(hwnd: HWND) {
     let app = app();
     let mut client: RECT = std::mem::zeroed();
     GetClientRect(hwnd, &mut client);
+    if client.right <= 0 || client.bottom <= 0 {
+        EndPaint(hwnd, &paint);
+        return;
+    }
     FillRect(dc, &client, app.brush_bg);
 
-    let tabs = scaled(app, TABS);
-    let toolbar = scaled(app, TOOLBAR);
-    let tab_bar = RECT {
+    let bar_h = scaled(app, BAR_H);
+    let top_bar = RECT {
         left: 0,
         top: 0,
         right: client.right,
-        bottom: tabs,
+        bottom: bar_h,
     };
-    FillRect(dc, &tab_bar, app.brush_bar);
-    let toolbar_bar = RECT {
-        left: 0,
-        top: tabs,
-        right: client.right,
-        bottom: tabs + toolbar,
-    };
-    FillRect(dc, &toolbar_bar, app.brush_bar);
+    FillRect(dc, &top_bar, app.brush_bar);
     let line = RECT {
         left: 0,
-        top: tabs + toolbar - 1,
+        top: bar_h - 1,
         right: client.right,
-        bottom: tabs + toolbar,
+        bottom: bar_h,
     };
     FillRect(dc, &line, app.brush_line);
 
-    let bar = toolbar_layout(app, client.right);
+    let chrome = chrome_layout(app, client.right);
+    let bar = chrome.bar;
+    let icon_size = scaled(app, GLYPH);
     // A rounded outline sits behind the edit, which has its own rounded region;
     // the ring doubles in accent when the search bar has keyboard focus.
     if !app.edit.is_null() {
@@ -1368,7 +1458,7 @@ unsafe fn paint(hwnd: HWND) {
         } else {
             app.brush_field_line
         };
-        fill_round(dc, &outline, brush, scaled(app, FIELD) / 2 + ring);
+        fill_round(dc, &outline, brush, scaled(app, FIELD_RADIUS) + ring);
     }
     for (tool, icon) in [
         (Tool::Back, Icon::Back),
@@ -1406,16 +1496,82 @@ unsafe fn paint(hwnd: HWND) {
         } else {
             ICON_TEXT
         };
-        icons::draw(dc, icon, &rect, color);
+        icons::draw(dc, icon, &centered_rect(&rect, icon_size), color);
     }
+
+    let active = active_id(app);
+    let old_font = SelectObject(dc, app.font_ui as *mut c_void);
+    SetBkMode(dc, 1);
+
+    for hit in &chrome.tabs {
+        let is_active = active == Some(hit.id);
+        let hovered = app.hover_tab == Some(hit.id);
+        if is_active {
+            fill_round(dc, &hit.rect, app.brush_tab, scaled(app, TAB_RADIUS));
+        } else if hovered {
+            fill_round(dc, &hit.rect, app.brush_button, scaled(app, TAB_RADIUS));
+        }
+        let title = app
+            .tabs
+            .iter()
+            .find(|tab| tab.id == hit.id)
+            .map(|tab| {
+                if tab.title.is_empty() {
+                    "New Tab".to_string()
+                } else {
+                    tab.title.clone()
+                }
+            })
+            .unwrap_or_else(|| "New Tab".to_string());
+        let text = wide(&title);
+        let mut text_rect = RECT {
+            left: hit.rect.left + scaled(app, 10),
+            top: hit.rect.top,
+            right: hit.close.left - scaled(app, 2),
+            bottom: hit.rect.bottom,
+        };
+        SetTextColor(dc, if is_active { TEXT } else { TEXT_DIM });
+        DrawTextW(
+            dc,
+            text.as_ptr(),
+            -1,
+            &mut text_rect,
+            DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS | DT_NOPREFIX,
+        );
+
+        if is_active || hovered {
+            icons::draw(
+                dc,
+                Icon::Close,
+                &hit.close,
+                if is_active { ICON_TEXT } else { TEXT_DIM },
+            );
+        }
+    }
+
+    if app.hover_new_tab {
+        fill_round(
+            dc,
+            &chrome.new_tab,
+            app.brush_button,
+            scaled(app, NEW_TAB) / 2,
+        );
+    }
+    icons::draw(
+        dc,
+        Icon::Plus,
+        &centered_rect(&chrome.new_tab, icon_size),
+        ICON_TEXT,
+    );
+    SelectObject(dc, old_font);
 
     let books_h = books_height(app);
     if books_h > 0 {
         let books_bar = RECT {
             left: 0,
-            top: tabs + toolbar,
+            top: bar_h,
             right: client.right,
-            bottom: tabs + toolbar + books_h,
+            bottom: bar_h + books_h,
         };
         FillRect(dc, &books_bar, app.brush_books);
         let footer = RECT {
@@ -1428,21 +1584,20 @@ unsafe fn paint(hwnd: HWND) {
 
         let books = book_hits(app, client.right);
         let old_font = SelectObject(dc, app.font_ui as *mut c_void);
-        SetBkMode(dc, 1);
         for hit in &books {
-            fill_round(dc, &hit.rect, app.brush_button, scaled(app, 11));
+            fill_round(dc, &hit.rect, app.brush_button, scaled(app, 8));
             let dot = scaled(app, 4);
             let middle = (hit.rect.top + hit.rect.bottom) / 2;
             let dot_rect = RECT {
-                left: hit.rect.left + scaled(app, 11),
+                left: hit.rect.left + scaled(app, 10),
                 top: middle - dot / 2,
-                right: hit.rect.left + scaled(app, 11) + dot,
+                right: hit.rect.left + scaled(app, 10) + dot,
                 bottom: middle - dot / 2 + dot,
             };
             fill_round(dc, &dot_rect, app.brush_accent, dot / 2 + 1);
             let text = wide(&hit.label);
             let mut text_rect = RECT {
-                left: hit.rect.left + scaled(app, 22),
+                left: hit.rect.left + scaled(app, 21),
                 top: hit.rect.top,
                 right: hit.rect.right - scaled(app, 9),
                 bottom: hit.rect.bottom,
@@ -1458,119 +1613,7 @@ unsafe fn paint(hwnd: HWND) {
         }
         SelectObject(dc, old_font);
     }
-
-    let (hits, new_tab) = tab_hits(app, client.right);
-    let active = active_id(app);
-    let old_font = SelectObject(dc, app.font_ui as *mut c_void);
-    SetBkMode(dc, 1);
-
-    for hit in &hits {
-        let is_active = active == Some(hit.id);
-        if is_active {
-            let tab_fill = RECT {
-                left: hit.rect.left + 2,
-                top: hit.rect.top + 3,
-                right: hit.rect.right - 2,
-                bottom: hit.rect.bottom - 3,
-            };
-            fill_round(dc, &tab_fill, app.brush_tab, scaled(app, 9));
-            let underline = RECT {
-                left: hit.rect.left + 14,
-                top: hit.rect.bottom - 4,
-                right: hit.rect.right - 14,
-                bottom: hit.rect.bottom - 1,
-            };
-            fill_round(dc, &underline, app.brush_accent, scaled(app, 2));
-        }
-
-        let title = app
-            .tabs
-            .iter()
-            .find(|tab| tab.id == hit.id)
-            .map(|tab| {
-                if tab.title.is_empty() {
-                    "New Tab".to_string()
-                } else {
-                    tab.title.clone()
-                }
-            })
-            .unwrap_or_else(|| "New Tab".to_string());
-        let text = wide(&title);
-        let mut text_rect = RECT {
-            left: hit.rect.left + 10,
-            top: hit.rect.top,
-            right: hit.close.left - 4,
-            bottom: hit.rect.bottom,
-        };
-        SetTextColor(dc, if is_active { TEXT } else { TEXT_DIM });
-        DrawTextW(
-            dc,
-            text.as_ptr(),
-            -1,
-            &mut text_rect,
-            DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS | DT_NOPREFIX,
-        );
-
-        icons::draw(
-            dc,
-            Icon::Close,
-            &hit.close,
-            if is_active { ICON_TEXT } else { TEXT_DIM },
-        );
-    }
-
-    icons::draw(dc, Icon::Plus, &new_tab, ICON_TEXT);
-    SelectObject(dc, old_font);
     EndPaint(hwnd, &paint);
-}
-
-fn tab_hits(app: &App, width: i32) -> (Vec<TabHit>, RECT) {
-    let tabs = scaled(app, TABS);
-    let pad = scaled(app, PAD);
-    let gap = scaled(app, 4);
-    let new_width = scaled(app, NEW_TAB);
-    let min_width = scaled(app, TAB_MIN);
-    let max_width = scaled(app, TAB_MAX);
-    let count = app.tabs.len() as i32;
-    let usable = (width - 2 * pad - new_width - gap * (count + 1)).max(0);
-    let tab_width = if count > 0 {
-        (usable / count).clamp(min_width, max_width)
-    } else {
-        0
-    };
-    let top = scaled(app, 4);
-    let bottom = (tabs - scaled(app, 4)).max(top + 1);
-
-    let mut hits = Vec::with_capacity(app.tabs.len());
-    let mut x = pad;
-    for tab in &app.tabs {
-        let rect = RECT {
-            left: x,
-            top,
-            right: x + tab_width,
-            bottom,
-        };
-        let close = RECT {
-            left: rect.right - scaled(app, 26),
-            top: rect.top + (rect.bottom - rect.top) / 2 - scaled(app, 10),
-            right: rect.right - scaled(app, 6),
-            bottom: rect.top + (rect.bottom - rect.top) / 2 + scaled(app, 10),
-        };
-        hits.push(TabHit {
-            id: tab.id,
-            rect,
-            close,
-        });
-        x += tab_width + gap;
-    }
-
-    let new_tab = RECT {
-        left: x,
-        top,
-        right: x + new_width,
-        bottom,
-    };
-    (hits, new_tab)
 }
 
 fn inside(rect: &RECT, x: i32, y: i32) -> bool {
@@ -1644,7 +1687,7 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, w: WPARAM, l: LPARAM) ->
                     }
                     let mut client: RECT = std::mem::zeroed();
                     GetClientRect(app.hwnd, &mut client);
-                    let bar = toolbar_layout(app, client.right);
+                    let bar = chrome_layout(app, client.right).bar;
                     if let Some(tool) = bar.tool_at(x, y) {
                         app.pressed = Some(tool);
                         InvalidateRect(app.hwnd, ptr::null(), 0);
@@ -1663,7 +1706,7 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, w: WPARAM, l: LPARAM) ->
                     if let Some(tool) = app.pressed.take() {
                         let mut client: RECT = std::mem::zeroed();
                         GetClientRect(app.hwnd, &mut client);
-                        if toolbar_layout(app, client.right).tool_at(x, y) == Some(tool) {
+                        if chrome_layout(app, client.right).bar.tool_at(x, y) == Some(tool) {
                             activate_tool(app, tool);
                         }
                         InvalidateRect(app.hwnd, ptr::null(), 0);
@@ -1678,13 +1721,30 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, w: WPARAM, l: LPARAM) ->
                     let app = app();
                     let mut client: RECT = std::mem::zeroed();
                     GetClientRect(app.hwnd, &mut client);
-                    let tool = if y >= scaled(app, TABS) && y < scaled(app, TABS + TOOLBAR) {
-                        toolbar_layout(app, client.right).tool_at(x, y)
+                    let bar_h = scaled(app, BAR_H);
+                    let chrome = chrome_layout(app, client.right);
+                    let tool = if y < bar_h {
+                        chrome.bar.tool_at(x, y)
                     } else {
                         None
                     };
-                    if app.hover != tool {
+                    let hover_tab = if y < bar_h {
+                        chrome
+                            .tabs
+                            .iter()
+                            .find(|hit| inside(&hit.rect, x, y))
+                            .map(|hit| hit.id)
+                    } else {
+                        None
+                    };
+                    let hover_new_tab = inside(&chrome.new_tab, x, y);
+                    if app.hover != tool
+                        || app.hover_tab != hover_tab
+                        || app.hover_new_tab != hover_new_tab
+                    {
                         app.hover = tool;
+                        app.hover_tab = hover_tab;
+                        app.hover_new_tab = hover_new_tab;
                         InvalidateRect(app.hwnd, ptr::null(), 0);
                     }
                     let mut track = TRACKMOUSEEVENT {
@@ -1700,8 +1760,10 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, w: WPARAM, l: LPARAM) ->
             WM_MOUSELEAVE => {
                 if !APP.is_null() {
                     let app = app();
-                    if app.hover.is_some() {
+                    if app.hover.is_some() || app.hover_tab.is_some() || app.hover_new_tab {
                         app.hover = None;
+                        app.hover_tab = None;
+                        app.hover_new_tab = false;
                         InvalidateRect(app.hwnd, ptr::null(), 0);
                     }
                 }
@@ -1810,46 +1872,46 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, w: WPARAM, l: LPARAM) ->
 
 unsafe fn tab_click(x: i32, y: i32) {
     let app = app();
-    let tabs = scaled(app, TABS);
     let mut client: RECT = std::mem::zeroed();
     GetClientRect(app.hwnd, &mut client);
-    if y >= tabs {
-        let books_top = tabs + scaled(app, TOOLBAR);
-        let books_h = books_height(app);
-        if books_h > 0 && y >= books_top && y < books_top + books_h {
+    let bar_h = scaled(app, BAR_H);
+    let books_h = books_height(app);
+    if y >= bar_h {
+        if books_h > 0 && y < bar_h + books_h {
             bookmark_click(app, x, y, client.right);
         }
         return;
     }
-    let (hits, new_rect) = tab_hits(app, client.right);
-
-    for hit in &hits {
-        if inside(&hit.close, x, y) {
+    let chrome = chrome_layout(app, client.right);
+    let active = active_id(app);
+    for hit in &chrome.tabs {
+        let close_visible = active == Some(hit.id) || app.hover_tab == Some(hit.id);
+        if close_visible && inside(&hit.close, x, y) {
             close_tab(app, hit.id);
             return;
         }
     }
-    for hit in &hits {
+    for hit in &chrome.tabs {
         if inside(&hit.rect, x, y) {
             activate_tab(app, hit.id);
             return;
         }
     }
-    if inside(&new_rect, x, y) {
+    if inside(&chrome.new_tab, x, y) {
         new_tab(app, String::new(), true);
     }
 }
 
 unsafe fn middle_click(x: i32, y: i32) {
     let app = app();
-    let tabs = scaled(app, TABS);
-    if y >= tabs {
+    let bar_h = scaled(app, BAR_H);
+    if y >= bar_h {
         return;
     }
     let mut client: RECT = std::mem::zeroed();
     GetClientRect(app.hwnd, &mut client);
-    let (hits, _) = tab_hits(app, client.right);
-    for hit in &hits {
+    let chrome = chrome_layout(app, client.right);
+    for hit in &chrome.tabs {
         if inside(&hit.rect, x, y) {
             close_tab(app, hit.id);
             return;
@@ -3389,7 +3451,8 @@ mod tests {
         let html = new_tab_html(engine("ddg"));
         assert!(html.contains("action=\"https://duckduckgo.com/\""));
         assert!(html.contains("name=\"q\""));
-        assert!(html.contains("DuckDuckGo · private search"));
+        assert!(!html.contains("private search"));
+        assert!(!html.contains("Nothing between you and the page"));
         assert!(html.contains("autofocus"));
         assert!(html.contains("input.focus()"));
         assert!(!html.contains("search.brave.com"));
@@ -3397,7 +3460,7 @@ mod tests {
         assert!(!html.contains("google.com"));
         assert!(!html.contains("bing.com"));
         assert!(!html.contains("<b>"));
-        assert!(html.contains("Search, address, or !bang"));
+        assert!(html.contains("Search or enter address"));
         assert!(!html.contains("class=\"links\""));
         assert!(!html.contains("https://github.com/fuvji/alice\""));
     }

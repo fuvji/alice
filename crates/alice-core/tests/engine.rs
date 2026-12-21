@@ -143,6 +143,7 @@ fn cache_is_bounded_and_wipable() {
 #[test]
 fn strict_settings_are_the_default() {
     assert_eq!(Settings::default(), Settings::strict());
+    assert!(!Settings::strict().ephemeral);
     let s = session();
     assert!(s.cosmetic_css().contains("display:none"));
     assert!(s.filter_stats().rules > 100);
