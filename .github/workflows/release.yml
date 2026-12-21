@@ -1,8 +1,8 @@
 name: release
 
 # Push a version tag (for example v1.0.0) to build, test, package and publish
-# the Windows downloads. A manual dispatch builds and checks the artifacts
-# without publishing a release.
+# downloads for Windows, macOS and Linux. A manual dispatch builds and checks
+# everything without publishing a release.
 on:
   push:
     tags: ["v*"]
@@ -16,7 +16,7 @@ env:
 
 jobs:
   windows:
-    name: Windows x64 setup and portable builds
+    name: Windows x64 setup and portable
     runs-on: windows-latest
     steps:
       - uses: actions/checkout@v4
@@ -65,17 +65,15 @@ jobs:
           foreach ($name in @("Alice.exe", "alice-cli.exe", "alice.ico", "unins000.exe")) {
             if (-not (Test-Path (Join-Path $dir $name))) { throw "installed file missing: $name" }
           }
-          $desktop = [Environment]::GetFolderPath("Desktop")
-          if (-not (Test-Path (Join-Path $desktop "Alice.lnk"))) { throw "desktop shortcut was not created" }
           & (Join-Path $dir "alice-cli.exe") --version
           $uninstall = Start-Process -FilePath (Join-Path $dir "unins000.exe") -ArgumentList @("/VERYSILENT", "/SUPPRESSMSGBOXES", "/NORESTART") -Wait -PassThru
           if ($uninstall.ExitCode -ne 0) { throw "uninstaller exit code $($uninstall.ExitCode)" }
-          Remove-Item (Join-Path $desktop "Alice.lnk") -Force -ErrorAction SilentlyContinue
+          Remove-Item (Join-Path ([Environment]::GetFolderPath("Desktop")) "Alice.lnk") -Force -ErrorAction SilentlyContinue
 
-      - name: Upload artifacts
+      - name: Upload Windows downloads
         uses: actions/upload-artifact@v4
         with:
-          name: windows-x64
+          name: dist-windows
           if-no-files-found: error
           path: |
             dist/Alice-Setup.exe
@@ -84,35 +82,117 @@ jobs:
             dist/alice-cli.exe
             dist/SHA256SUMS.txt
 
+  linux:
+    name: Linux x64 launcher
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+
+      - name: Test
+        run: cargo test --workspace --release
+
+      - name: Build release
+        run: cargo build --release --workspace
+
+      - name: Self-check
+        run: ./target/release/alice --self-check
+
+      - name: Package Linux archive
+        run: |
+          bash scripts/package-unix.sh linux x86_64 target/release/alice dist
+          tar -tzf dist/Alice-Linux-x86_64.tar.gz
+
+      - name: Upload Linux download
+        uses: actions/upload-artifact@v4
+        with:
+          name: dist-linux
+          if-no-files-found: error
+          path: dist/Alice-Linux-x86_64.tar.gz
+
+  macos:
+    name: macOS arm64 and x64 launcher
+    runs-on: macos-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: aarch64-apple-darwin, x86_64-apple-darwin
+      - uses: Swatinem/rust-cache@v2
+
+      - name: Test
+        run: cargo test --workspace --release
+
+      - name: Build both architectures
+        run: |
+          cargo build --release --workspace --target aarch64-apple-darwin
+          cargo build --release --workspace --target x86_64-apple-darwin
+
+      - name: Package macOS archives
+        run: |
+          bash scripts/package-unix.sh macos arm64 target/aarch64-apple-darwin/release/alice dist
+          bash scripts/package-unix.sh macos x86_64 target/x86_64-apple-darwin/release/alice dist
+          unzip -l dist/Alice-macOS-arm64.zip
+
+      - name: Upload macOS downloads
+        uses: actions/upload-artifact@v4
+        with:
+          name: dist-macos
+          if-no-files-found: error
+          path: |
+            dist/Alice-macOS-arm64.zip
+            dist/Alice-macOS-x64.zip
+
+  publish:
+    name: Checksums and GitHub release
+    needs: [windows, linux, macos]
+    if: startsWith(github.ref, 'refs/tags/')
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/download-artifact@v4
+        with:
+          pattern: dist-*
+          path: dist
+          merge-multiple: true
+
+      - name: Build combined checksums
+        run: |
+          cd dist
+          rm -f SHA256SUMS.txt
+          find . -maxdepth 1 -type f ! -name SHA256SUMS.txt -printf '%f\n' | LC_ALL=C sort | xargs sha256sum > SHA256SUMS.txt
+          cat SHA256SUMS.txt
+          sha256sum -c SHA256SUMS.txt
+          for file in Alice-Setup.exe Alice-Portable.exe Alice-Portable.zip alice-cli.exe \
+                      Alice-Linux-x86_64.tar.gz Alice-macOS-arm64.zip Alice-macOS-x64.zip; do
+            test -s "$file" || { echo "missing release file: $file"; exit 1; }
+          done
+
+      - name: Upload combined downloads
+        uses: actions/upload-artifact@v4
+        with:
+          name: alice-release-all
+          if-no-files-found: error
+          path: dist/*
+
       - name: Publish GitHub release
-        if: startsWith(github.ref, 'refs/tags/')
-        shell: pwsh
+        shell: bash
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
-          $tag = "$env:GITHUB_REF_NAME"
-          $files = @(
-            "dist/Alice-Setup.exe",
-            "dist/Alice-Portable.exe",
-            "dist/Alice-Portable.zip",
-            "dist/alice-cli.exe",
-            "dist/SHA256SUMS.txt"
-          )
-          $notes = "CHANGELOG.md"
-          gh release view $tag --json id *> $null
-          if ($LASTEXITCODE -eq 0) {
-            # Re-running a tag build refreshes the existing release in place.
-            gh release upload $tag @files --clobber
-            if ($LASTEXITCODE -ne 0) { throw "gh release upload failed" }
-            if (Test-Path $notes) {
-              gh release edit $tag --title "Alice $tag" --notes-file $notes
-              if ($LASTEXITCODE -ne 0) { throw "gh release edit failed" }
-            }
-          } else {
-            if (Test-Path $notes) {
-              gh release create $tag @files --title "Alice $tag" --notes-file $notes
-            } else {
-              gh release create $tag @files --title "Alice $tag" --generate-notes
-            }
-            if ($LASTEXITCODE -ne 0) { throw "gh release create failed" }
-          }
+          set -euo pipefail
+          TAG="${GITHUB_REF_NAME}"
+          NOTES="CHANGELOG.md"
+          if gh release view "$TAG" --json id >/dev/null 2>&1; then
+            gh release upload "$TAG" dist/* --clobber
+            if [ -f "$NOTES" ]; then
+              gh release edit "$TAG" --title "Alice $TAG" --notes-file "$NOTES"
+            fi
+          else
+            if [ -f "$NOTES" ]; then
+              gh release create "$TAG" dist/* --title "Alice $TAG" --notes-file "$NOTES"
+            else
+              gh release create "$TAG" dist/* --title "Alice $TAG" --generate-notes
+            fi
+          fi

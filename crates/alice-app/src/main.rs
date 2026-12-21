@@ -11,6 +11,8 @@ mod icons;
 mod webview2;
 #[cfg(windows)]
 mod win32;
+#[cfg(windows)]
+mod update;
 
 #[cfg(windows)]
 fn main() {

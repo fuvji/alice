@@ -67,7 +67,9 @@ fn main() -> ExitCode {
     }
 }
 
-/// Resolve, apply policy, then hand the destination to the platform webview.
+/// Resolve, apply policy, then hand the destination to the platform launcher.
+/// Windows uses the native Win32 app; macOS and Linux open a Chromium-family
+/// app window with a disposable profile, or the system browser as a fallback.
 fn open(target: &str) -> ExitCode {
     let destination = match resolve(target) {
         Some(Resolution::Navigate(url)) => url,
@@ -92,7 +94,10 @@ fn open(target: &str) -> ExitCode {
     );
     match launch(&decision.url.to_string()) {
         Ok(()) => {
-            println!("window       system webview · disposable profile");
+            #[cfg(target_os = "windows")]
+    println!("window       Chromium app mode · disposable profile");
+    #[cfg(not(target_os = "windows"))]
+    println!("window       Chromium app mode · disposable profile (or system default browser)");
             ExitCode::SUCCESS
         }
         Err(err) => {
@@ -359,8 +364,92 @@ mod tests {
     }
 }
 
+/// A new disposable profile on macOS and Linux. Windows has its own cleaner
+/// with lock checks; the other desktops use the system temp folder directly.
+#[cfg(not(target_os = "windows"))]
+fn fresh_profile() -> std::io::Result<std::path::PathBuf> {
+    use std::time::{SystemTime, UNIX_EPOCH};
+    let stamp = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|since| since.as_nanos())
+        .unwrap_or(0);
+    let profile = std::env::temp_dir().join(format!("alice-profile-{}-{stamp}", std::process::id()));
+    std::fs::create_dir(&profile)?;
+    Ok(profile)
+}
+
+#[cfg(target_os = "macos")]
+fn chromium_candidates() -> Vec<std::path::PathBuf> {
+    let mut roots: Vec<std::path::PathBuf> = vec![
+        "/Applications".into(),
+        "$HOME/Applications".into(),
+    ];
+    if let Some(home) = std::env::var_os("HOME") {
+        let home = std::path::PathBuf::from(home);
+        roots[1] = home.join("Applications");
+        roots.push(home.join("Library/Application Support/imput/Helium/Application"));
+    }
+    let bundle = |root: &std::path::Path, app: &str, exe: &str| root.join(app).join("Contents/MacOS").join(exe);
+    let mut out = Vec::new();
+    for root in &roots {
+        out.push(bundle(root, "Helium.app", "Helium"));
+        out.push(bundle(root, "Chromium.app", "Chromium"));
+        out.push(bundle(root, "Google Chrome.app", "Google Chrome"));
+        out.push(bundle(root, "Brave Browser.app", "Brave Browser"));
+        out.push(bundle(root, "Microsoft Edge.app", "Microsoft Edge"));
+    }
+    out
+}
+
+#[cfg(all(unix, not(target_os = "macos")))]
+fn chromium_candidates() -> Vec<std::path::PathBuf> {
+    let mut out = Vec::new();
+    let Some(path) = std::env::var_os("PATH") else {
+        return out;
+    };
+    const NAMES: &[&str] = &[
+        "helium",
+        "helium-browser",
+        "chromium",
+        "chromium-browser",
+        "google-chrome",
+        "google-chrome-stable",
+        "brave-browser",
+        "microsoft-edge",
+        "microsoft-edge-stable",
+        "vivaldi",
+        "vivaldi-stable",
+    ];
+    for dir in std::env::split_paths(&path) {
+        for name in NAMES {
+            let candidate = dir.join(name);
+            if candidate.is_file() {
+                out.push(candidate);
+            }
+        }
+    }
+    out
+}
+
+/// Open an app-mode window in a disposable profile, with a system fallback.
 #[cfg(target_os = "macos")]
 fn launch(url: &str) -> std::io::Result<()> {
+    let profile = fresh_profile()?;
+    for path in chromium_candidates() {
+        if path.exists() {
+            return std::process::Command::new(path)
+                .arg(format!("--app={url}"))
+                .arg(format!("--user-data-dir={}", profile.display()))
+                .args([
+                    "--no-first-run",
+                    "--no-default-browser-check",
+                    "--disable-sync",
+                    "--disable-background-networking",
+                ])
+                .spawn()
+                .map(|_| ());
+        }
+    }
     std::process::Command::new("open")
         .arg(url)
         .spawn()
@@ -369,6 +458,21 @@ fn launch(url: &str) -> std::io::Result<()> {
 
 #[cfg(all(unix, not(target_os = "macos")))]
 fn launch(url: &str) -> std::io::Result<()> {
+    let profile = fresh_profile()?;
+    for path in chromium_candidates() {
+        return std::process::Command::new(path)
+            .arg(format!("--app={url}"))
+            .arg(format!("--user-data-dir={}", profile.display()))
+            .args([
+                "--class=Alice",
+                "--no-first-run",
+                "--no-default-browser-check",
+                "--disable-sync",
+                "--disable-background-networking",
+            ])
+            .spawn()
+            .map(|_| ());
+    }
     std::process::Command::new("xdg-open")
         .arg(url)
         .spawn()
@@ -398,8 +502,15 @@ fn self_check() -> ExitCode {
             "filter set loaded ({} hosts, {} cosmetic, {} site rules)",
             filters.rules, filters.cosmetic, filters.site_cosmetic
         ),
-        filters.rules > 250 && filters.cosmetic > 0 && filters.site_cosmetic > 100,
+        filters.rules > 90_000 && filters.cosmetic >= 10 && filters.site_cosmetic > 1_000,
     );
+    let ad_host = Url::parse("https://static.doubleclick.net/instream/ad_status.js").unwrap();
+    let tracker_host = Url::parse("https://www.google-analytics.com/analytics.js").unwrap();
+    let ad_decision = session.intercept(&ad_host, ResourceType::Script, Some("news.example"));
+    let tracker_decision =
+        session.intercept(&tracker_host, ResourceType::Script, Some("news.example"));
+    check("EasyList ad host refused", ad_decision.is_blocked());
+    check("EasyPrivacy tracker refused", tracker_decision.is_blocked());
 
     let ad = Url::parse("https://securepubads.g.doubleclick.net/tag/js/gpt.js").unwrap();
     check(
@@ -462,13 +573,14 @@ fn self_check() -> ExitCode {
                     && url.request_target().contains("q=alice")
         ),
     );
-    let engine = alice_core::engine("brave");
+    let engine = alice_core::engine("anything");
     check(
-        "search engine selection",
-        matches!(
-            alice_core::resolve_with("quiet browser", engine),
-            Some(Resolution::Search { url, .. }) if url.host.as_str() == "search.brave.com"
-        ),
+        "DuckDuckGo is the only search engine",
+        alice_core::ENGINES.len() == 1
+            && matches!(
+                alice_core::resolve_with("quiet browser", engine),
+                Some(Resolution::Search { url, .. }) if url.host.as_str() == "duckduckgo.com"
+            ),
     );
     let cookie_css = session.cosmetic_css_for("www.nytimes.com");
     check(

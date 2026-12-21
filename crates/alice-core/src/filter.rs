@@ -311,7 +311,14 @@ const PROCEDURAL: &[&str] = &[
 
 impl FilterData {
     fn parse(text: &str) -> Self {
-        let mut data = FilterData::default();
+        let lines = text.lines().count();
+        let hosts = (lines / 2).max(16);
+        let mut data = FilterData {
+            rules: HashMap::with_capacity_and_hasher(hosts, FastBuild),
+            gate: HashMap::with_capacity_and_hasher(hosts, FastBuild),
+            exceptions: HashSet::with_capacity_and_hasher(16, FastBuild),
+            ..FilterData::default()
+        };
         data.extend(text);
         data
     }
@@ -363,20 +370,33 @@ impl FilterData {
             let body = line.strip_prefix("||").unwrap_or(line);
             match clean_host(body) {
                 Some(host) => {
-                    let key = two_label(&host).map(str::to_owned);
-                    let is_root = key.as_deref() == Some(host.as_str());
-
                     // The first category for a host wins in the rule map. The
                     // gate must publish that same category, not the category of
                     // a later duplicate rule under another section tag.
-                    let stored = *self.rules.entry(host).or_insert(category);
+                    let stored = match self.rules.get(&host) {
+                        Some(&existing) => existing,
+                        None => {
+                            self.rules.insert(host.clone(), category);
+                            category
+                        }
+                    };
 
-                    if let Some(key) = key {
-                        let entry = self.gate.entry(key).or_default();
-                        if is_root {
-                            entry.category = Some(stored);
+                    if let Some(key) = two_label(&host) {
+                        let is_root = key == host;
+                        if let Some(entry) = self.gate.get_mut(key) {
+                            if is_root {
+                                entry.category = Some(stored);
+                            } else {
+                                entry.deeper = true;
+                            }
                         } else {
-                            entry.deeper = true;
+                            let mut entry = Gate::default();
+                            if is_root {
+                                entry.category = Some(stored);
+                            } else {
+                                entry.deeper = true;
+                            }
+                            self.gate.insert(key.to_string(), entry);
                         }
                     }
                 }

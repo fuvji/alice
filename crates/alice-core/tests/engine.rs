@@ -1,8 +1,8 @@
 //! End-to-end policy tests against the public engine API.
 
 use alice_core::{
-    engine, next_engine, resolve, resolve_with, FilterEngine, Note, Resolution, ResourceType,
-    Session, Settings, Url, Verdict, BRAVE, GOOGLE,
+    engine, resolve, resolve_with, FilterEngine, Note, Resolution, ResourceType, Session,
+    Settings, Url, Verdict, DUCKDUCKGO,
 };
 
 fn session() -> Session {
@@ -87,17 +87,17 @@ fn omnibox_feeds_the_engine() {
 }
 
 #[test]
-fn selected_engine_and_bangs_reach_the_right_host() {
+fn duckduckgo_is_the_only_engine_and_bangs_reach_the_right_host() {
     let mut s = session();
-    let google = resolve_with("quiet browser", &GOOGLE).unwrap();
-    let Resolution::Search { url, .. } = google else {
+    let ddg = resolve_with("quiet browser", &DUCKDUCKGO).unwrap();
+    let Resolution::Search { url, .. } = ddg else {
         panic!("expected search");
     };
     let decision = s.intercept(&url, ResourceType::Document, None);
-    assert_eq!(decision.url.host, "www.google.com");
+    assert_eq!(decision.url.host, "duckduckgo.com");
     assert_eq!(
         decision.url.request_target(),
-        "/search?q=quiet+browser"
+        "/?q=quiet+browser"
     );
 
     let bang = resolve("!gh alice").unwrap();
@@ -107,8 +107,8 @@ fn selected_engine_and_bangs_reach_the_right_host() {
     assert_eq!(url.host, "github.com");
     assert_eq!(url.request_target(), "/search?q=alice&type=repositories");
 
-    assert_eq!(engine("brave").key, BRAVE.key);
-    assert_eq!(next_engine("ddg").key, "brave");
+    assert_eq!(engine("brave").key, "ddg");
+    assert_eq!(alice_core::ENGINES.len(), 1);
 }
 
 #[test]

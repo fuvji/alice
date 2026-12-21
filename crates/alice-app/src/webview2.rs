@@ -267,8 +267,8 @@ pub struct CoreVtbl {
     pub _remove_web_message_received: *const c_void,
     pub _call_devtools_protocol_method: *const c_void,
     pub _get_browser_process_id: *const c_void,
-    pub _get_can_go_back: *const c_void,
-    pub _get_can_go_forward: *const c_void,
+    pub get_can_go_back: unsafe extern "system" fn(*mut c_void, *mut i32) -> Hr,
+    pub get_can_go_forward: unsafe extern "system" fn(*mut c_void, *mut i32) -> Hr,
     pub go_back: unsafe extern "system" fn(*mut c_void) -> Hr,
     pub go_forward: unsafe extern "system" fn(*mut c_void) -> Hr,
     pub _get_devtools_protocol_event_receiver: *const c_void,
@@ -977,6 +977,22 @@ pub unsafe fn core_reload(core: *mut c_void) {
     unsafe {
         (vtbl::<CoreVtbl>(core).reload)(core);
     }
+}
+
+pub unsafe fn core_can_go_back(core: *mut c_void) -> bool {
+    let mut value = 0i32;
+    unsafe {
+        (vtbl::<CoreVtbl>(core).get_can_go_back)(core, &mut value);
+    }
+    value != 0
+}
+
+pub unsafe fn core_can_go_forward(core: *mut c_void) -> bool {
+    let mut value = 0i32;
+    unsafe {
+        (vtbl::<CoreVtbl>(core).get_can_go_forward)(core, &mut value);
+    }
+    value != 0
 }
 
 pub unsafe fn core_go_back(core: *mut c_void) {

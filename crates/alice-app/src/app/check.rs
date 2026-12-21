@@ -65,6 +65,10 @@ impl Runtime {
         }
     }
 
+    pub(super) fn is_idle(&self) -> bool {
+        self.mode == Check::Idle
+    }
+
     /// Extra engine arguments a check needs, on top of the normal quiet profile.
     pub(super) fn engine_arguments(&self) -> String {
         if self.mode == Check::Cosmetic {
@@ -213,7 +217,7 @@ pub(super) unsafe fn on_tick(app: &mut App) {
     let elapsed = now.saturating_sub(since);
     match stage {
         IdleStage::Warmup if elapsed >= IDLE_WARMUP_MS => {
-            // Simulate an expired grace period instead of waiting 30 s.
+            // Simulate an expired grace period instead of waiting 8 s.
             if let Some(index) = tab_index(app, first_id) {
                 app.tabs[index].last_active = now.saturating_sub(SLEEP_FOREGROUND_MS + 1);
             }

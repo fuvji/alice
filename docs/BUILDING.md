@@ -2,167 +2,68 @@
 
 ## Requirements
 
-- Rust stable (edition 2021).
-- A linker for the host triple:
-  - Windows: `x86_64-pc-windows-gnu` with rustup's self-contained `dlltool`, or
-    MSVC Build Tools with `x86_64-pc-windows-msvc`.
-  - macOS: Xcode command line tools.
-  - Linux: `build-essential`.
-- For the native Windows app: a complete **Microsoft Edge WebView2 Runtime**.
-  Alice locates it automatically; install it from
-  <https://developer.microsoft.com/microsoft-edge/webview2/> if needed. The
-  per-user installer does not require administrator rights.
+- Rust stable (tested 1.100.1) with `cargo`.
+- Windows: Win32 + WebView2 Runtime (Windows 10/11) for `alice-app`; Inno Setup 6 (`ISCC.exe`) only for `Alice-Setup.exe`.
+- macOS/Linux: builds `alice-core` and the `alice` launcher; `alice-app` compiles as a stub.
 
 ## Commands
 
 ```bash
-./scripts/build.sh debug      # fast build
-./scripts/build.sh release    # LTO, stripped, panic=abort
-./scripts/build.sh test       # full test suite
-./scripts/build.sh bench      # engine micro-benchmarks
+./scripts/build.sh test        # cargo test --workspace --release
+./scripts/build.sh release     # release binaries in target/release
+./target/release/alice --self-check
 ```
 
-On Windows, after a release build:
+Windows packaging and install:
 
 ```powershell
-./scripts/package.ps1         # dist/: Setup, Portable EXE, ZIP, CLI, SHA256SUMS
-./scripts/install.ps1         # per-user Start Menu + Desktop + App Paths + search
-./scripts/test-find.ps1       # repeatable find-in-page runtime proof
-./scripts/test-traffic.ps1    # ad/tracker/telemetry + rewrite proof
-./scripts/test-headers.ps1    # header-shaping proof against a raw socket
-./scripts/test-idle.ps1       # tab suspend/resume + script pause proof
-./scripts/test-cosmetic.ps1   # live cosmetic-rule hiding proof
-./scripts/update.ps1          # pull, rebuild and reinstall
+./scripts/package.ps1          # dist/: setup, portable exe/zip, CLI, SHA256SUMS.txt
+./scripts/package.ps1 -SkipBuild
+./scripts/install.ps1          # per-user App, Start Menu + Desktop shortcuts, App Paths
 ```
 
-`install.ps1` copies `alice-app.exe` to `%LOCALAPPDATA%\Alice\App\Alice.exe`,
-adds the CLI, icon and documents, writes `Alice.lnk` shortcuts under the current
-user's Start Menu and Desktop (pass `-NoDesktop` to skip the Desktop shortcut)
-and registers `Alice.exe` under
-`HKCU:\Software\Microsoft\Windows\CurrentVersion\App Paths`. It needs no
-administrator rights. Windows search indexes the shortcut.
-
-## Downloads and releases
-
-`scripts/package.ps1` builds `dist/Alice-Portable.exe`, `dist/Alice-Portable.zip`,
-`dist/alice-cli.exe` and `dist/SHA256SUMS.txt`, and builds
-`dist/Alice-Setup.exe` from `installer/alice.iss` when Inno Setup 6 is
-installed (`ISCC.exe` on PATH, in `Program Files`, or set in `ISCC`). The
-installer version comes from `crates/alice-core/Cargo.toml`; `SHA256SUMS.txt`
-is written with LF line endings so `sha256sum -c SHA256SUMS.txt` works on every
-platform. Use
-`-SkipBuild` to reuse existing release binaries and `-NoInstaller` on a machine
-without Inno Setup. The setup program is per-user, installs to
-`%LOCALAPPDATA%\Alice\App`, and creates Start Menu, Desktop and App Paths
-entries plus an uninstaller.
-
-Pushing a `v*` tag runs `.github/workflows/release.yml`: workspace tests in
-release mode, release build, `alice --self-check`, Inno Setup install, packaging,
-artifact verification, a silent install/uninstall smoke test, artifact upload
-and a GitHub release with the five files. Running the workflow manually builds
-and checks the artifacts without publishing. The website links to
-`https://github.com/fuvji/alice/releases/latest/download/<file>`.
-
-The downloads are not code-signed yet; SmartScreen can warn on first launch.
-
-`test-find.ps1` runs the app with an isolated `ALICE_DATA_DIR` and the
-`--find-check` flag, so it never touches the real profile and skips the
-single-instance guard. `test-cosmetic.ps1` uses `--cosmetic-check` the same
-way, and `test-idle.ps1` uses `--idle-check` with two local URLs.
-`test-headers.ps1`, `test-idle.ps1` and `test-cosmetic.ps1` share the
-raw-socket HTTP fixture helper in `scripts/lib/http-server.ps1`.
-
-The native app is `target/release/alice-app.exe`; the audit/self-check CLI is
-`target/release/alice.exe`. **Alice Browser.lnk** (through the console-free
-`Alice Browser.vbs`) launches the app. **Alice Browser.cmd** is a developer
-fallback that builds in a console window.
-
-The native window is Win32 + WebView2 and therefore Windows-only in this build.
-The `alice-core` engine and the `alice` audit/CLI are portable and build on
-macOS, Linux and SteamOS with the same `scripts/build.sh release`; those
-platforms currently use `open` or `xdg-open` for the window handoff. The website
-detects the visitor's OS and architecture locally and offers the Windows x64
-setup and portable downloads first, with source build steps elsewhere.
-
-Or directly:
+Unix archives (used by CI, works locally on macOS/Linux):
 
 ```bash
-cargo test -p alice-core
-cargo run --release -p alice-core --bin alice-bench
+cargo build --release --workspace
+bash scripts/package-unix.sh linux x86_64 target/release/alice dist
+bash scripts/package-unix.sh macos arm64 target/release/alice dist
 ```
 
-## Windows + GNU toolchain
-
-`rustc` on `x86_64-pc-windows-gnu` invokes `dlltool` when a crate uses
-`raw-dylib`. rustup ships it inside the toolchain but leaves it off `PATH`.
-Alice's native app deliberately avoids that path: it declares the small Win32
-and WebView2 surface itself and links against the import libraries in
-`lib/rustlib/x86_64-pc-windows-gnu/lib/self-contained`, so it needs no
-assembler.
-
-```
-$(rustc --print sysroot)/lib/rustlib/x86_64-pc-windows-gnu/bin/self-contained
-```
-
-`scripts/build.sh` prepends that directory automatically:
-
-```bash
-export PATH="$(rustc --print sysroot)/lib/rustlib/x86_64-pc-windows-gnu/bin/self-contained:$PATH"
-```
-
-## Profile
-
-Release builds use:
-
-```toml
-opt-level = 3
-lto = "fat"
-codegen-units = 1
-panic = "abort"
-strip = true
-```
-
-That is the difference between a browser that ships a runtime and one that ships
-a decision engine.
-
-## Updating filter data
-
-```bash
-./scripts/update-filters.sh   # opt-in uBlock Origin lists, no identifier
-./scripts/build.sh test
-```
-
-`scripts/update-filters.sh` merges uBlock Origin's `filters`, `privacy`,
-`badware` and `resource-abuse` lists into host-anchored rules and compiles
-plain-CSS site-scoped cosmetic rules (`domain##selector`) from the annoyances
-lists, so cookie notices and overlays are hidden per site. It keeps the
-hand-written Alice sections above the generated marker and drops generated
-subdomains already covered by a hand rule, which keeps the first-category
-answer stable and the startup parse small. Path and wildcard rules are skipped,
-never widened; procedural cosmetic selectors are skipped too. A network rule
-is kept only when its options leave the host scope intact (`$all`, `$doc`,
-`$important`, `$third-party`, `$3p`); rules scoped by resource type, domain,
-path, redirect, CSP or removeparam and `@@` exceptions are skipped. The current
-set is 3,657 host rules (273 hand-written, 3,384 from the lists), 12 generic
-selectors and 1,860 site-scoped rules.
-
-## Icon
-
-`runtime/alice.ico` is generated from the same arc-and-dot mark as the site:
+## Live checks (Windows)
 
 ```powershell
-./scripts/make-icon.ps1
+./scripts/test-find.ps1
+./scripts/test-traffic.ps1
+./scripts/test-headers.ps1
+./scripts/test-idle.ps1
+./scripts/test-cosmetic.ps1
+./scripts/bench.ps1
 ```
 
-It writes 16–256 px 32-bit DIB entries with a fully transparent background. Do
-not add a disc or plate behind the mark; the mark must sit on the taskbar and
-Start menu by itself.
+Each test launches the release app in an isolated `ALICE_DATA_DIR` with `ALICE_TRACE=1`.
 
-## Checking a machine
+## Filters
 
 ```bash
-cargo run --release -p alice-core --bin alice-bench
+./scripts/update-filters.sh    # uBlock Origin + EasyPrivacy + EasyList → blocklist.txt
 ```
 
-Publish the host line with any result you quote. A number without a machine is
-not a benchmark.
+Then rebuild; the filter set is compiled into the binaries.
+
+## Release workflow
+
+`.github/workflows/release.yml` runs on `v*` tags (manual dispatch builds without publishing):
+
+1. **windows** — tests, builds, self-check, packages, checks files, smoke-tests silent install/uninstall, uploads `dist-windows`.
+2. **linux** — tests, builds, self-check, creates `Alice-Linux-x86_64.tar.gz`, uploads `dist-linux`.
+3. **macos** — tests, builds `aarch64-apple-darwin` and `x86_64-apple-darwin`, creates `Alice-macOS-arm64.zip` and `Alice-macOS-x64.zip`, uploads `dist-macos`.
+4. **publish** — merges artifacts, writes LF-only sorted `SHA256SUMS.txt`, verifies it, checks all files exist, uploads `alice-release-all`, creates or clobbers the GitHub release.
+
+Bump the workspace version in `Cargo.toml`, update `CHANGELOG.md`, commit, tag `vX.Y.Z`, push the tag. The installed app's auto-update compares its own version to the latest release tag, so the new tag must be higher.
+
+## Notes
+
+- `cargo check --target x86_64-unknown-linux-gnu` and `--target x86_64-apple-darwin` pass locally after `rustup target add`.
+- `alice-shell` on macOS/Linux launches Helium/Chrome/Chromium/Brave/Edge/Vivaldi with `--app` and a disposable profile; if none is installed it calls `open` or `xdg-open`.
+- Auto-update runs only for installed Windows builds (`%LOCALAPPDATA%\Alice\App\Alice.exe`). Set `ALICE_NO_UPDATE=1` to disable; `alice-app.exe --update-check` writes `update-check.txt` and exits.

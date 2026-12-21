@@ -27,8 +27,7 @@ pub mod url;
 pub use cache::LruCache;
 pub use filter::{BlockReason, Category, FilterEngine, ResourceType, Verdict};
 pub use omnibox::{
-    engine, next_engine, resolve, resolve_with, Resolution, SearchEngine, BANGS, BING, BRAVE,
-    DUCKDUCKGO, ENGINES, GOOGLE, STARTPAGE,
+    engine, resolve, resolve_with, Resolution, SearchEngine, BANGS, DUCKDUCKGO, ENGINES,
 };
 pub use privacy::{header_plan, is_third_party, site_key, strip_tracking, HeaderPlan};
 pub use session::{Decision, Note, Notes, Session, SessionStats, Settings};

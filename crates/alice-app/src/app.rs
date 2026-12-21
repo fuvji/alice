@@ -12,11 +12,12 @@ use std::ptr;
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use alice_core::{
-    engine, next_engine, resolve, resolve_with, BlockReason,
-    HeaderPlan, Resolution, ResourceType, SearchEngine, Session, Settings, Url, Verdict,
+    engine, resolve, BlockReason, HeaderPlan, Resolution, ResourceType, Session, Settings, Url,
+    Verdict,
 };
 
 use crate::icons::{self, Icon};
+use crate::update;
 use crate::webview2;
 use crate::win32::*;
 
@@ -30,23 +31,23 @@ const LOADER: &[u8] = include_bytes!("../../../runtime/WebView2Loader.dll");
 const ICON: &[u8] = include_bytes!("../../../runtime/alice.ico");
 
 const TABS: i32 = 32;
-const TOOLBAR: i32 = 42;
+const TOOLBAR: i32 = 44;
 const BOOKS: i32 = 30;
 const BUTTON: i32 = 30;
 const GAP: i32 = 6;
 const PAD: i32 = 8;
-const FIELD: i32 = 26;
+const FIELD: i32 = 28;
 
 /// Idle governor: a hidden tab lowers its memory target at once and sleeps
-/// after 30 s in a foreground window. When Alice is minimized, in the
-/// background, or the user has been idle for 30 s, every controller is hidden
-/// and suspended after a 3 s grace (full rest). Native input messages and
-/// window activation restore the active tab; no wake-polling timer runs.
+/// after 8 s in a foreground window. When Alice is minimized or in the
+/// background, every controller is hidden and suspended at once (full rest)
+/// with no foreground grace. The visible foreground tab is never hidden, so
+/// reading a page never blanks it. Input and activation restore the active
+/// tab; the 1 Hz tick only checks the state cheaply.
 const TIMER_IDLE: usize = 1;
-const IDLE_TICK_MS: u32 = 2_000;
-const USER_IDLE_MS: u32 = 30_000;
-const SLEEP_FOREGROUND_MS: u64 = 30_000;
-const SLEEP_BACKGROUND_MS: u64 = 3_000;
+const IDLE_TICK_MS: u32 = 1_000;
+const SLEEP_FOREGROUND_MS: u64 = 8_000;
+const SLEEP_BACKGROUND_MS: u64 = 0;
 const SIZE_MINIMIZED: usize = 1;
 
 const ADDRESS_HINT: &str = "Search or enter address";
@@ -61,9 +62,13 @@ const BUTTON_BG: u32 = rgb(0x22, 0x24, 0x2b);
 const BUTTON_HOT: u32 = rgb(0x2e, 0x31, 0x3a);
 const FIELD_BG: u32 = rgb(0x1d, 0x1f, 0x25);
 const TEXT: u32 = rgb(0xf4, 0xf5, 0xf8);
-const TEXT_DIM: u32 = rgb(0x9b, 0x9e, 0xab);
+const TEXT_DIM: u32 = rgb(0xa9, 0xad, 0xba);
+const TEXT_OFF: u32 = rgb(0x55, 0x59, 0x64);
+const ICON_TEXT: u32 = rgb(0xcb, 0xd0, 0xdd);
 const ACCENT: u32 = rgb(0x7c, 0x8c, 0xff);
 const LINE: u32 = rgb(0x25, 0x27, 0x2e);
+const FIELD_LINE: u32 = rgb(0x32, 0x35, 0x41);
+const ACTIVE_TAB: u32 = rgb(0x27, 0x2a, 0x35);
 
 const WM_APP_NEW_TAB: u32 = 0x8001;
 const WM_APP_CLOSE_TAB: u32 = 0x8002;
@@ -72,6 +77,10 @@ const WM_APP_BOOKMARKS: u32 = 0x8004;
 const WM_APP_HISTORY: u32 = 0x8005;
 const WM_APP_REOPEN_TAB: u32 = 0x8006;
 const WM_APP_EDIT_BOOKMARK: u32 = 0x8007;
+const WM_APP_UPDATE: u32 = 0x8008;
+const UPDATE_RECHECK_MS: u64 = 6 * 60 * 60 * 1_000;
+const UPDATE_INSTALL_REST_MS: u64 = 10_000;
+const MB_ICONINFORMATION: u32 = 0x0000_0040;
 
 const MENU_NEW_TAB: usize = 101;
 const MENU_BOOKMARK: usize = 102;
@@ -136,6 +145,8 @@ struct App {
     brush_field: HBRUSH,
     brush_accent: HBRUSH,
     brush_line: HBRUSH,
+    brush_field_line: HBRUSH,
+    brush_tab: HBRUSH,
     brush_books: HBRUSH,
     tabs: Vec<Tab>,
     active: usize,
@@ -148,14 +159,30 @@ struct App {
     dpi: u32,
     initial: String,
     edit_focused: bool,
-    engine_key: String,
     closed: Vec<String>,
     /// All controllers are hidden and suspended while Alice is in the
     /// background or the user is idle. The active tab wakes on input.
     resting: bool,
     /// Tick when Alice last became background or idle.
     background_since: Option<u64>,
+    /// Tick when full rest began, used by the background updater.
+    resting_since: Option<u64>,
+    /// Screen cursor position when rest began. A synthetic mouse move at the
+    /// same spot (from hiding the controller) must not wake the session.
+    rest_pointer: Option<(i32, i32)>,
+    /// Background auto-update state for installed builds.
+    auto_update: bool,
+    update_checking: bool,
+    last_update_check: u64,
+    update_ready: Option<PathBuf>,
+    update_status: String,
     check: check::Runtime,
+}
+
+struct UpdateMessage {
+    result: update::CheckResult,
+    prepared: Option<Result<PathBuf, String>>,
+    manual: bool,
 }
 
 struct TabHit {
@@ -274,11 +301,28 @@ fn enable_dark_menus() {
 
 pub fn run() {
     let args: Vec<String> = std::env::args().skip(1).collect();
+    if args.iter().any(|arg| arg == "--update-check") {
+        let result = update::check();
+        let text = match &result {
+            update::CheckResult::UpToDate(version) => format!("up-to-date {version}\n"),
+            update::CheckResult::Available(info) => {
+                format!("available {} {}\n", info.tag, info.setup_url)
+            }
+            update::CheckResult::Error(error) => format!("error {error}\n"),
+        };
+        let _ = fs::create_dir_all(app_dir());
+        let _ = fs::write(app_dir().join("update-check.txt"), text);
+        std::process::exit(if matches!(result, update::CheckResult::Error(_)) {
+            1
+        } else {
+            0
+        });
+    }
     let (check, targets) = check::parse_flags(&args);
     let target = check::target(check, &targets);
     let mut prefs = load_preferences();
     check::apply_preferences(check, &mut prefs);
-    let initial = initial_url(&target, engine(&prefs.engine_key));
+    let initial = initial_url(&target);
     let runtime = check::Runtime::new(check, &targets, &initial);
 
     unsafe {
@@ -395,6 +439,8 @@ pub fn run() {
             brush_field: CreateSolidBrush(FIELD_BG),
             brush_accent: CreateSolidBrush(ACCENT),
             brush_line: CreateSolidBrush(LINE),
+            brush_field_line: CreateSolidBrush(FIELD_LINE),
+            brush_tab: CreateSolidBrush(ACTIVE_TAB),
             brush_books: CreateSolidBrush(BOOKS_BG),
             tabs: Vec::new(),
             active: usize::MAX,
@@ -407,10 +453,16 @@ pub fn run() {
             dpi,
             initial,
             edit_focused: false,
-            engine_key: prefs.engine_key,
             closed: Vec::new(),
             resting: false,
             background_since: None,
+            resting_since: None,
+            rest_pointer: None,
+            auto_update: false,
+            update_checking: false,
+            last_update_check: 0,
+            update_ready: None,
+            update_status: "Update check has not run yet.".to_string(),
             check: runtime,
         });
 
@@ -436,6 +488,13 @@ pub fn run() {
             purge_profile();
         }
         start_engine(&mut app);
+        app.auto_update = check == Check::None
+            && std::env::var_os("ALICE_DATA_DIR").is_none()
+            && std::env::var_os("ALICE_NO_UPDATE").is_none()
+            && update::is_installed_build();
+        if app.auto_update {
+            spawn_update_check(&mut app, false);
+        }
 
         let mut msg: MSG = std::mem::zeroed();
         while GetMessageW(&mut msg, ptr::null_mut(), 0, 0) > 0 {
@@ -447,7 +506,7 @@ pub fn run() {
     }
 }
 
-fn initial_url(target: &str, engine: &SearchEngine) -> String {
+fn initial_url(target: &str) -> String {
     let target = target.trim();
     if target.is_empty() {
         return String::new();
@@ -455,7 +514,7 @@ fn initial_url(target: &str, engine: &SearchEngine) -> String {
     if target.starts_with("file:///") {
         return target.to_string();
     }
-    match resolve_with(target, engine) {
+    match resolve(target) {
         Some(Resolution::Navigate(url)) => url.to_string(),
         Some(Resolution::Search { url, .. }) => url.to_string(),
         None => String::new(),
@@ -523,13 +582,11 @@ fn history_path() -> PathBuf {
 
 struct Preferences {
     settings: Settings,
-    engine_key: String,
 }
 
 fn load_preferences() -> Preferences {
     let mut prefs = Preferences {
         settings: Settings::strict(),
-        engine_key: "ddg".to_string(),
     };
     let Ok(text) = fs::read_to_string(settings_path()) else {
         return prefs;
@@ -547,26 +604,24 @@ fn load_preferences() -> Preferences {
             "strict_referrer" => prefs.settings.strict_referrer = on,
             "ephemeral" => prefs.settings.ephemeral = on,
             "cosmetic_css" => prefs.settings.cosmetic_css = on,
-            "search_engine" => prefs.engine_key = value.to_ascii_lowercase(),
             _ => {}
         }
     }
     prefs
 }
 
-fn save_preferences(settings: Settings, engine_key: &str) {
+fn save_preferences(settings: Settings) {
     let _ = fs::create_dir_all(app_dir());
     let _ = fs::write(
         settings_path(),
         format!(
-            "block_ads={}\nstrip_trackers={}\nhttps_upgrade={}\nstrict_referrer={}\nephemeral={}\ncosmetic_css={}\nsearch_engine={}\n",
+            "block_ads={}\nstrip_trackers={}\nhttps_upgrade={}\nstrict_referrer={}\nephemeral={}\ncosmetic_css={}\n",
             settings.block_ads as u8,
             settings.strip_trackers as u8,
             settings.https_upgrade as u8,
             settings.strict_referrer as u8,
             settings.ephemeral as u8,
             settings.cosmetic_css as u8,
-            engine_key,
         ),
     );
 }
@@ -768,16 +823,6 @@ unsafe fn apply_settings_command(app: &mut App, index: usize, uri: &str) {
         }
         ("toggle", "ephemeral") => app.settings.ephemeral = !app.settings.ephemeral,
         ("toggle", "cosmetic_css") => app.settings.cosmetic_css = !app.settings.cosmetic_css,
-        ("engine", "next") => {
-            app.engine_key = next_engine(&app.engine_key).key.to_string();
-        }
-        ("engine", key) => {
-            if alice_core::ENGINES.iter().any(|option| option.key == key) {
-                app.engine_key = key.to_string();
-            } else {
-                return;
-            }
-        }
         ("clear", "history") => {
             app.history.clear();
             save_history(&app.history);
@@ -785,7 +830,7 @@ unsafe fn apply_settings_command(app: &mut App, index: usize, uri: &str) {
         ("clear", "cache") => app.session.wipe(),
         _ => return,
     }
-    save_preferences(app.settings, &app.engine_key);
+    save_preferences(app.settings);
     app.session = Session::new(app.settings);
     if let Some(active) = active_index(app) {
         if let Some(url) = Url::parse(&app.tabs[active].url) {
@@ -852,7 +897,7 @@ unsafe fn open_internal(app: &mut App, page: &str) {
 }
 
 fn save_settings_action(app: &mut App) {
-    save_preferences(app.settings, &app.engine_key);
+    save_preferences(app.settings);
     app.session = Session::new(app.settings);
     if let Some(index) = active_index(app) {
         if let Some(url) = Url::parse(&app.tabs[index].url) {
@@ -895,7 +940,7 @@ unsafe fn show_app_menu(app: &mut App) {
     add(MENU_TOGGLE_TRACKERS, "Remove tracking parameters");
     unsafe { AppendMenuW(menu, MF_SEPARATOR, 0, ptr::null()) };
     add(MENU_SETTINGS, "Settings");
-    add(MENU_UPDATE, "Downloads & releases");
+    add(MENU_UPDATE, "Check for updates");
     add(MENU_ABOUT, "About Alice");
     unsafe {
         if app.settings.block_ads {
@@ -948,11 +993,13 @@ unsafe fn handle_menu_command(app: &mut App, command: usize) {
         MENU_BOOKMARKS => open_internal(app, "alice:bookmarks"),
         MENU_HISTORY => open_internal(app, "alice:history"),
         MENU_UPDATE => {
-            new_tab(
-                app,
-                "https://github.com/fuvji/alice/releases/latest".to_string(),
-                true,
-            );
+            if let Some(path) = app.update_ready.take() {
+                if update::install_and_restart(&path) {
+                    PostMessageW(app.hwnd, WM_CLOSE, 0, 0);
+                    return;
+                }
+            }
+            spawn_update_check(app, true);
         }
         MENU_ZOOM_IN => zoom_active(app, 0.1),
         MENU_ZOOM_OUT => zoom_active(app, -0.1),
@@ -978,6 +1025,16 @@ unsafe fn handle_menu_command(app: &mut App, command: usize) {
 
 /// The always-on bookmarks bar is drawn by the same paint pass that owns the
 /// tabs, so it never adds a child window or a layout pass of its own.
+/// The bookmarks strip only takes space when there is a bookmark to show.
+/// An empty browser gets the full content area with no placeholder row.
+pub(super) fn books_height(app: &App) -> i32 {
+    if app.bookmarks.is_empty() {
+        0
+    } else {
+        scaled(app, BOOKS)
+    }
+}
+
 fn book_hits(app: &App, width: i32) -> Vec<BookHit> {
     let pad = scaled(app, PAD);
     let gap = scaled(app, 6);
@@ -1063,7 +1120,7 @@ unsafe fn show_about(app: &App) {
     let stats = app.session.stats();
     let filter = app.session.filter_stats();
     let text = format!(
-        "Alice {} ({})\n\nA native browser built on alice-core and WebView2.\n\n{} filter rules · {} requests · {} blocked · {} trackers removed · {} upgraded\n\nBookmarks: {} · History: {}",
+        "Alice {} ({})\n\nA native browser built on alice-core and WebView2.\n\n{} filter rules · {} requests · {} blocked · {} trackers removed · {} upgraded\n\nBookmarks: {} · History: {}\n\n{}",
         alice_core::VERSION,
         alice_core::CODENAME,
         filter.rules,
@@ -1073,6 +1130,7 @@ unsafe fn show_about(app: &App) {
         stats.upgraded,
         app.bookmarks.len(),
         app.history.len(),
+        app.update_status,
     );
     let text = wide(&text);
     let title = wide("About Alice");
@@ -1224,7 +1282,7 @@ unsafe fn layout(app: &mut App) {
         if !controller.is_null() {
             let bounds = RECT {
                 left: 0,
-                top: tabs + toolbar + scaled(app, BOOKS),
+                top: tabs + toolbar + books_height(app),
                 right: client.right,
                 bottom: client.bottom,
             };
@@ -1301,7 +1359,7 @@ unsafe fn paint(hwnd: HWND) {
         let brush = if app.edit_focused {
             app.brush_accent
         } else {
-            app.brush_line
+            app.brush_field_line
         };
         fill_round(dc, &outline, brush, scaled(app, FIELD) / 2 + ring);
     }
@@ -1320,8 +1378,9 @@ unsafe fn paint(hwnd: HWND) {
         (Tool::Menu, Icon::More),
     ] {
         let rect = bar.rect(tool);
+        let enabled = tool_enabled(app, tool);
         let pressed = app.pressed == Some(tool);
-        let hot = app.hover == Some(tool) || pressed;
+        let hot = enabled && (app.hover == Some(tool) || pressed);
         if hot {
             fill_round(
                 dc,
@@ -1331,51 +1390,38 @@ unsafe fn paint(hwnd: HWND) {
             );
         }
         let bookmarked = tool == Tool::Star && page_is_bookmarked(app);
-        let color = if bookmarked {
+        let color = if !enabled {
+            TEXT_OFF
+        } else if bookmarked {
             ACCENT
         } else if hot {
             TEXT
         } else {
-            TEXT_DIM
+            ICON_TEXT
         };
         icons::draw(dc, icon, &rect, color);
     }
 
-    let books_bar = RECT {
-        left: 0,
-        top: tabs + toolbar,
-        right: client.right,
-        bottom: tabs + toolbar + scaled(app, BOOKS),
-    };
-    FillRect(dc, &books_bar, app.brush_books);
-    let footer = RECT {
-        left: 0,
-        top: books_bar.bottom - 1,
-        right: client.right,
-        bottom: books_bar.bottom,
-    };
-    FillRect(dc, &footer, app.brush_line);
-
-    let books = book_hits(app, client.right);
-    let old_font = SelectObject(dc, app.font_ui as *mut c_void);
-    SetBkMode(dc, 1);
-    if books.is_empty() {
-        let hint = wide("Bookmark a page with Ctrl+D · right-click a bookmark to edit or delete");
-        let mut hint_rect = RECT {
-            left: scaled(app, PAD) + 10,
-            top: books_bar.top,
-            right: client.right - scaled(app, PAD),
+    let books_h = books_height(app);
+    if books_h > 0 {
+        let books_bar = RECT {
+            left: 0,
+            top: tabs + toolbar,
+            right: client.right,
+            bottom: tabs + toolbar + books_h,
+        };
+        FillRect(dc, &books_bar, app.brush_books);
+        let footer = RECT {
+            left: 0,
+            top: books_bar.bottom - 1,
+            right: client.right,
             bottom: books_bar.bottom,
         };
-        SetTextColor(dc, TEXT_DIM);
-        DrawTextW(
-            dc,
-            hint.as_ptr(),
-            -1,
-            &mut hint_rect,
-            DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX,
-        );
-    } else {
+        FillRect(dc, &footer, app.brush_line);
+
+        let books = book_hits(app, client.right);
+        let old_font = SelectObject(dc, app.font_ui as *mut c_void);
+        SetBkMode(dc, 1);
         for hit in &books {
             fill_round(dc, &hit.rect, app.brush_button, scaled(app, 11));
             let dot = scaled(app, 4);
@@ -1403,8 +1449,8 @@ unsafe fn paint(hwnd: HWND) {
                 DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS | DT_NOPREFIX,
             );
         }
+        SelectObject(dc, old_font);
     }
-    SelectObject(dc, old_font);
 
     let (hits, new_tab) = tab_hits(app, client.right);
     let active = active_id(app);
@@ -1420,7 +1466,7 @@ unsafe fn paint(hwnd: HWND) {
                 right: hit.rect.right - 2,
                 bottom: hit.rect.bottom - 3,
             };
-            fill_round(dc, &tab_fill, app.brush_button, scaled(app, 9));
+            fill_round(dc, &tab_fill, app.brush_tab, scaled(app, 9));
             let underline = RECT {
                 left: hit.rect.left + 14,
                 top: hit.rect.bottom - 4,
@@ -1458,10 +1504,15 @@ unsafe fn paint(hwnd: HWND) {
             DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS | DT_NOPREFIX,
         );
 
-        icons::draw(dc, Icon::Close, &hit.close, TEXT_DIM);
+        icons::draw(
+            dc,
+            Icon::Close,
+            &hit.close,
+            if is_active { ICON_TEXT } else { TEXT_DIM },
+        );
     }
 
-    icons::draw(dc, Icon::Plus, &new_tab, TEXT_DIM);
+    icons::draw(dc, Icon::Plus, &new_tab, ICON_TEXT);
     SelectObject(dc, old_font);
     EndPaint(hwnd, &paint);
 }
@@ -1548,12 +1599,11 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, w: WPARAM, l: LPARAM) ->
             }
             WM_ACTIVATE => {
                 let result = DefWindowProcW(hwnd, msg, w, l);
-                if !APP.is_null() {
-                    let app = app();
-                    if w != WA_INACTIVE && app.resting {
-                        wake_rest(app);
-                    }
-                    idle_tick(app);
+                if !APP.is_null() && w != WA_INACTIVE {
+                    // Only the idle governor wakes the session: it checks the
+                    // real foreground window, so WebView2 focus changes cannot
+                    // bounce a background window in and out of rest.
+                    idle_tick(app());
                 }
                 result
             }
@@ -1620,7 +1670,12 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, w: WPARAM, l: LPARAM) ->
                     let y = ((l as u32 >> 16) & 0xffff) as i16 as i32;
                     let app = app();
                     if app.resting {
-                        wake_rest(app);
+                        let mut point = POINT { x: 0, y: 0 };
+                        let moved = GetCursorPos(&mut point) == 0
+                            || app.rest_pointer.map_or(false, |(x, y)| (x, y) != (point.x, point.y));
+                        if moved {
+                            wake_rest(app);
+                        }
                     }
                     let mut client: RECT = std::mem::zeroed();
                     GetClientRect(app.hwnd, &mut client);
@@ -1719,6 +1774,12 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, w: WPARAM, l: LPARAM) ->
                 }
                 0
             }
+            WM_APP_UPDATE => {
+                if !APP.is_null() {
+                    handle_update_message(app(), w);
+                }
+                0
+            }
             WM_APP_EDIT_BOOKMARK => {
                 if !APP.is_null() {
                     let app = app();
@@ -1755,7 +1816,8 @@ unsafe fn tab_click(x: i32, y: i32) {
     GetClientRect(app.hwnd, &mut client);
     if y >= tabs {
         let books_top = tabs + scaled(app, TOOLBAR);
-        if y >= books_top && y < books_top + scaled(app, BOOKS) {
+        let books_h = books_height(app);
+        if books_h > 0 && y >= books_top && y < books_top + books_h {
             bookmark_click(app, x, y, client.right);
         }
         return;
@@ -1895,7 +1957,27 @@ unsafe fn activate_tab(app: &mut App, id: usize) {
     update_star(app);
     update_window_title(app);
     layout(app);
+    if app.tabs[index].url.is_empty() {
+        focus_new_tab_page(app, index);
+    }
     InvalidateRect(app.hwnd, ptr::null(), 1);
+}
+
+/// Give keyboard focus to the New Tab search field. The page script also
+/// focuses the input on load; moving WebView2 focus makes typing work at once.
+unsafe fn focus_new_tab_page(app: &App, index: usize) {
+    let Some(tab) = app.tabs.get(index) else {
+        return;
+    };
+    if !tab.controller.is_null() {
+        webview2::controller_move_focus(tab.controller, 0);
+    }
+    if !tab.core.is_null() {
+        webview2::core_execute_script(
+            tab.core,
+            "(()=>{const q=document.getElementById('q');if(q){q.focus();q.setSelectionRange(q.value.length,q.value.length);}})()",
+        );
+    }
 }
 
 unsafe fn close_tab(app: &mut App, id: usize) {
@@ -1962,10 +2044,11 @@ unsafe fn reopen_closed_tab(app: &mut App) {
     new_tab(app, url, true);
 }
 
-/// True when Alice is minimized, in the background, or the user has been idle
-/// for 30 seconds. Thresholds are pure so the policy is unit-testable.
-fn is_background(minimized: bool, foreground: bool, idle_ms: u32) -> bool {
-    minimized || !foreground || idle_ms >= USER_IDLE_MS
+/// True when Alice is minimized or another window has focus. The active
+/// foreground tab stays visible while being read; there is no short
+/// foreground-idle blank. Thresholds are pure so the policy is unit-testable.
+fn is_background(minimized: bool, foreground: bool) -> bool {
+    minimized || !foreground
 }
 
 fn sleep_threshold_ms(background: bool) -> u64 {
@@ -1976,17 +2059,6 @@ fn sleep_threshold_ms(background: bool) -> u64 {
     }
 }
 
-unsafe fn user_idle_ms() -> u32 {
-    let mut info = LASTINPUTINFO {
-        cb_size: std::mem::size_of::<LASTINPUTINFO>() as u32,
-        tick_count: 0,
-    };
-    if GetLastInputInfo(&mut info) == 0 {
-        return 0;
-    }
-    GetTickCount().wrapping_sub(info.tick_count)
-}
-
 /// Enter full rest: hide every controller and ask each renderer for its low
 /// memory target. The caller then suspends each tab through TrySuspend.
 unsafe fn enter_rest(app: &mut App) {
@@ -1994,6 +2066,13 @@ unsafe fn enter_rest(app: &mut App) {
         return;
     }
     app.resting = true;
+    app.resting_since = Some(GetTickCount64());
+    let mut point = POINT { x: 0, y: 0 };
+    app.rest_pointer = if GetCursorPos(&mut point) != 0 {
+        Some((point.x, point.y))
+    } else {
+        None
+    };
     for tab in &mut app.tabs {
         if tab.controller.is_null() {
             continue;
@@ -2011,6 +2090,8 @@ unsafe fn wake_rest(app: &mut App) {
         return;
     }
     app.resting = false;
+    app.resting_since = None;
+    app.rest_pointer = None;
     app.background_since = None;
     let now = GetTickCount64();
     let active = active_index(app);
@@ -2041,20 +2122,27 @@ unsafe fn wake_rest(app: &mut App) {
 
 /// The idle governor. Every tick it:
 /// - keeps hidden tabs on the low memory target and suspends them after the
-///   grace period (30 s foreground, 3 s background),
-/// - enters full rest after a 3 s grace once Alice is minimized, in the
-///   background, or idle for 30 s (about 33-35 s from the last input): every
-///   controller is hidden and suspended, including the active one, so scripts
-///   stop and renderer resources are released,
-/// - resumes the active tab in place as soon as Alice is foreground again or
-///   native input returns; no timer polls while resting.
+///   grace period (8 s foreground, at once in the background),
+/// - enters full rest at once when Alice is minimized or another window has
+///   focus: every controller is hidden and suspended, so scripts stop and
+///   renderer resources are released,
+/// - keeps the visible foreground tab live so reading never blanks it, and
+///   resumes the active tab in place as soon as input or activation returns.
 unsafe fn idle_tick(app: &mut App) {
     let now = GetTickCount64();
     let minimized = IsIconic(app.hwnd) != 0;
     let foreground = GetForegroundWindow() == app.hwnd;
-    let idle = user_idle_ms();
-    let background = is_background(minimized, foreground, idle);
-    let threshold = sleep_threshold_ms(background);
+    // Isolated check runs and unattended proof scripts hold a foreground-like
+    // state so an unfocused test window does not enter full rest before the
+    // check can observe its fixtures.
+    let hold_awake = app.check.is_idle()
+        || std::env::var_os("ALICE_NO_REST").is_some();
+    let background = !hold_awake && is_background(minimized, foreground);
+    let threshold = if hold_awake {
+        SLEEP_FOREGROUND_MS
+    } else {
+        sleep_threshold_ms(background)
+    };
     let active = active_index(app);
     let app_ptr = app as *mut App as *mut c_void;
 
@@ -2073,6 +2161,7 @@ unsafe fn idle_tick(app: &mut App) {
         }
     }
 
+    idle_update(app, now);
     let resting = app.resting;
     for index in 0..app.tabs.len() {
         let core = app.tabs[index].core;
@@ -2104,6 +2193,38 @@ unsafe fn idle_tick(app: &mut App) {
                 }
             }
         }
+    }
+}
+
+/// Auto-update footer for the idle tick: recheck every six hours, and install
+/// a verified download once Alice has rested for ten seconds.
+unsafe fn idle_update(app: &mut App, now: u64) {
+    if !app.auto_update {
+        return;
+    }
+    if !app.update_checking
+        && app.last_update_check != 0
+        && now.saturating_sub(app.last_update_check) >= UPDATE_RECHECK_MS
+    {
+        spawn_update_check(app, false);
+    }
+    if !app.resting {
+        return;
+    }
+    let Some(since) = app.resting_since else {
+        return;
+    };
+    if now.saturating_sub(since) < UPDATE_INSTALL_REST_MS {
+        return;
+    }
+    let Some(path) = app.update_ready.take() else {
+        return;
+    };
+    log("installing downloaded update");
+    if update::install_and_restart(&path) {
+        PostMessageW(app.hwnd, WM_CLOSE, 0, 0);
+    } else {
+        app.update_status = "Update install could not start.".to_string();
     }
 }
 
@@ -2140,6 +2261,94 @@ unsafe extern "system" fn on_suspend_result(app_ptr: *mut c_void, tag: usize, ok
         }
         tab.suspended = true;
         log(&format!("tab {tag} sleeping"));
+    }
+}
+
+/// Check the latest GitHub release on a worker thread so the window never
+/// blocks on the network. Installed builds also download and verify the setup.
+unsafe fn spawn_update_check(app: &mut App, manual: bool) {
+    if app.update_checking {
+        return;
+    }
+    app.update_checking = true;
+    let hwnd = app.hwnd as usize;
+    let dir = app_dir().join("update");
+    let prepare = app.auto_update;
+    std::thread::spawn(move || {
+        if !manual {
+            std::thread::sleep(std::time::Duration::from_secs(8));
+        }
+        let result = update::check();
+        let prepared = match (&result, prepare) {
+            (update::CheckResult::Available(info), true) => {
+                Some(update::prepare_update(info, &dir))
+            }
+            _ => None,
+        };
+        let message = Box::new(UpdateMessage {
+            result,
+            prepared,
+            manual,
+        });
+        let raw = Box::into_raw(message);
+        PostMessageW(hwnd as HWND, WM_APP_UPDATE, raw as usize, 0);
+    });
+}
+
+unsafe fn show_update_notice(app: &App, text: &str) {
+    let text = wide(text);
+    let title = wide("Alice update");
+    unsafe {
+        MessageBoxW(app.hwnd, text.as_ptr(), title.as_ptr(), MB_OK | MB_ICONINFORMATION);
+    }
+}
+
+unsafe fn handle_update_message(app: &mut App, raw: usize) {
+    if raw == 0 {
+        return;
+    }
+    let UpdateMessage {
+        result,
+        prepared,
+        manual,
+    } = *Box::from_raw(raw as *mut UpdateMessage);
+    app.update_checking = false;
+    app.last_update_check = GetTickCount64();
+    log(&format!("update check · {}", result.summary()));
+    match result {
+        update::CheckResult::UpToDate(version) => {
+            app.update_status = format!("Alice {version} is up to date.");
+            if manual {
+                show_update_notice(app, &app.update_status);
+            }
+        }
+        update::CheckResult::Available(info) => {
+            let version = info.tag.trim_start_matches(['v', 'V']).to_string();
+            match prepared {
+                Some(Ok(path)) => {
+                    app.update_ready = Some(path);
+                    app.update_status =
+                        format!("Alice {version} is ready. It installs while Alice rests.");
+                }
+                Some(Err(error)) => {
+                    app.update_status = format!("Update {version} download failed: {error}");
+                }
+                None => {
+                    app.update_status = format!(
+                        "Alice {version} is available at github.com/fuvji/alice/releases/latest."
+                    );
+                }
+            }
+            if manual {
+                show_update_notice(app, &app.update_status);
+            }
+        }
+        update::CheckResult::Error(error) => {
+            app.update_status = format!("Update check failed: {error}");
+            if manual {
+                show_update_notice(app, &app.update_status);
+            }
+        }
     }
 }
 
@@ -2311,7 +2520,23 @@ unsafe fn handle_shortcut(app: &mut App, key: i32, page_focus: bool) -> bool {
     false
 }
 
+/// Navigation buttons dim when the page has no history in that direction.
+unsafe fn tool_enabled(app: &App, tool: Tool) -> bool {
+    let core = active_core(app);
+    if core.is_null() {
+        return !matches!(tool, Tool::Back | Tool::Forward | Tool::Reload);
+    }
+    match tool {
+        Tool::Back => unsafe { webview2::core_can_go_back(core) },
+        Tool::Forward => unsafe { webview2::core_can_go_forward(core) },
+        _ => true,
+    }
+}
+
 unsafe fn activate_tool(app: &mut App, tool: Tool) {
+    if !tool_enabled(app, tool) {
+        return;
+    }
     match tool {
         Tool::Back => {
             let core = active_core(app);
@@ -2484,7 +2709,7 @@ unsafe fn navigate_from_edit(app: &mut App) {
         focus_page(app);
         return;
     }
-    let Some(resolution) = resolve_with(typed, engine(&app.engine_key)) else {
+    let Some(resolution) = resolve(typed) else {
         return;
     };
     let url = match resolution {
@@ -2847,12 +3072,15 @@ unsafe extern "system" fn controller_created(
                 update_window_title(app);
             }
         } else if url.is_empty() {
-            let html = new_tab_html(engine(&app.engine_key));
+            let html = new_tab_html(engine("ddg"));
             webview2::core_navigate_to_string(core, &html);
             if is_active {
                 show_address(app, "");
                 update_star(app);
                 update_window_title(app);
+                // Opening Alice or a new tab lands the caret in the search
+                // bar, so typing searches without a click.
+                webview2::controller_move_focus(controller, 0);
             }
         } else {
             app.tabs[index].pending_document = url.clone();
@@ -3124,18 +3352,21 @@ mod tests {
     }
 
     #[test]
-    fn new_tab_form_follows_the_selected_engine() {
-        let brave = new_tab_html(engine("brave"));
-        assert!(brave.contains("action=\"https://search.brave.com/search\""));
-        assert!(brave.contains("name=\"q\""));
-        assert!(brave.contains("Searching with Brave Search"));
-        let startpage = new_tab_html(engine("startpage"));
-        assert!(startpage.contains("action=\"https://www.startpage.com/sp/search\""));
-        assert!(startpage.contains("name=\"query\""));
-        assert!(!brave.contains("<b>"));
-        assert!(brave.contains("Search, enter an address, or type a !bang"));
-        assert!(!brave.contains("class=\"links\""));
-        assert!(!brave.contains("https://github.com/fuvji/alice\""));
+    fn new_tab_form_uses_only_duckduckgo_and_autofocuses_search() {
+        let html = new_tab_html(engine("ddg"));
+        assert!(html.contains("action=\"https://duckduckgo.com/\""));
+        assert!(html.contains("name=\"q\""));
+        assert!(html.contains("DuckDuckGo · private search"));
+        assert!(html.contains("autofocus"));
+        assert!(html.contains("input.focus()"));
+        assert!(!html.contains("search.brave.com"));
+        assert!(!html.contains("startpage.com"));
+        assert!(!html.contains("google.com"));
+        assert!(!html.contains("bing.com"));
+        assert!(!html.contains("<b>"));
+        assert!(html.contains("Search, address, or !bang"));
+        assert!(!html.contains("class=\"links\""));
+        assert!(!html.contains("https://github.com/fuvji/alice\""));
     }
 
     #[test]
@@ -3177,19 +3408,17 @@ mod tests {
 
     #[test]
     fn idle_policy_rests_aggressively_without_spinning() {
-        assert_eq!(USER_IDLE_MS, 30_000);
-        assert_eq!(SLEEP_FOREGROUND_MS, 30_000);
-        assert_eq!(SLEEP_BACKGROUND_MS, 3_000);
-        assert_eq!(IDLE_TICK_MS, 2_000);
+        assert_eq!(SLEEP_FOREGROUND_MS, 8_000);
+        assert_eq!(SLEEP_BACKGROUND_MS, 0);
+        assert_eq!(IDLE_TICK_MS, 1_000);
     }
 
     #[test]
     fn idle_policy_sleeps_hidden_tabs_sooner_in_the_background() {
         assert!(sleep_threshold_ms(true) < sleep_threshold_ms(false));
-        assert!(is_background(true, true, 0));
-        assert!(is_background(false, false, 0));
-        assert!(is_background(false, true, USER_IDLE_MS));
-        assert!(!is_background(false, true, USER_IDLE_MS - 1));
+        assert!(is_background(true, true));
+        assert!(is_background(false, false));
+        assert!(!is_background(false, true));
     }
 
     #[test]
@@ -3234,6 +3463,12 @@ unsafe fn shutdown() {
             }
             if !tab.controller.is_null() {
                 webview2::com_release(tab.controller);
+            }
+        }
+        if let Some(path) = app.update_ready.take() {
+            if app.auto_update {
+                log("installing downloaded update on exit");
+                update::install_and_restart(&path);
             }
         }
         if !app.env.is_null() {

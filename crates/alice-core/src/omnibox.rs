@@ -4,9 +4,8 @@
 //! search or a bang. Nothing is sent anywhere to make that decision, and no
 //! suggestion endpoint is wired into it.
 //!
-//! Five search engines can be the default. Bangs (`!gh alice`, `!w rust`,
-//! `!yt`) turn one query into a search on another site without changing the
-//! default and without a round trip.
+//! DuckDuckGo is the only search engine. Bangs (`!gh alice`, `!w rust`,
+//! `!yt`) jump straight to a site's own search page without a round trip.
 
 use crate::url::{Text, Url};
 
@@ -33,7 +32,7 @@ pub struct SearchEngine {
     pub query_key: &'static str,
 }
 
-/// Default: DuckDuckGo, no suggestions, no redirect wrapper.
+/// The only search engine: DuckDuckGo, no suggestions, no redirect wrapper.
 pub const DUCKDUCKGO: SearchEngine = SearchEngine {
     name: "DuckDuckGo",
     key: "ddg",
@@ -44,52 +43,8 @@ pub const DUCKDUCKGO: SearchEngine = SearchEngine {
     query_key: "q",
 };
 
-/// Brave Search, independent index.
-pub const BRAVE: SearchEngine = SearchEngine {
-    name: "Brave Search",
-    key: "brave",
-    template: "https://search.brave.com/search?q=",
-    scheme: "https",
-    host: "search.brave.com",
-    path: "/search",
-    query_key: "q",
-};
-
-/// Startpage, Google results without the profile.
-pub const STARTPAGE: SearchEngine = SearchEngine {
-    name: "Startpage",
-    key: "startpage",
-    template: "https://www.startpage.com/sp/search?query=",
-    scheme: "https",
-    host: "www.startpage.com",
-    path: "/sp/search",
-    query_key: "query",
-};
-
-/// Google.
-pub const GOOGLE: SearchEngine = SearchEngine {
-    name: "Google",
-    key: "google",
-    template: "https://www.google.com/search?q=",
-    scheme: "https",
-    host: "www.google.com",
-    path: "/search",
-    query_key: "q",
-};
-
-/// Bing.
-pub const BING: SearchEngine = SearchEngine {
-    name: "Bing",
-    key: "bing",
-    template: "https://www.bing.com/search?q=",
-    scheme: "https",
-    host: "www.bing.com",
-    path: "/search",
-    query_key: "q",
-};
-
-/// Every selectable engine, in settings-cycle order.
-pub static ENGINES: &[SearchEngine] = &[DUCKDUCKGO, BRAVE, STARTPAGE, GOOGLE, BING];
+/// The selectable engine list. Alice keeps only DuckDuckGo.
+pub static ENGINES: &[SearchEngine] = &[DUCKDUCKGO];
 
 impl SearchEngine {
     /// Origin plus path, suitable for an HTML form action.
@@ -98,21 +53,9 @@ impl SearchEngine {
     }
 }
 
-/// Engine for a settings key; DuckDuckGo when the key is unknown.
-pub fn engine(key: &str) -> &'static SearchEngine {
-    ENGINES
-        .iter()
-        .find(|candidate| candidate.key.eq_ignore_ascii_case(key.trim()))
-        .unwrap_or(&ENGINES[0])
-}
-
-/// Next engine in the settings cycle.
-pub fn next_engine(key: &str) -> &'static SearchEngine {
-    let position = ENGINES
-        .iter()
-        .position(|candidate| candidate.key.eq_ignore_ascii_case(key.trim()))
-        .unwrap_or(0);
-    &ENGINES[(position + 1) % ENGINES.len()]
+/// The active engine. Older settings keys still resolve to DuckDuckGo.
+pub fn engine(_key: &str) -> &'static SearchEngine {
+    &DUCKDUCKGO
 }
 
 /// One bang: `!tag query` searches `host` at `path`.
@@ -137,11 +80,7 @@ pub static BANGS: &[Bang] = &[
     Bang { tag: "mdn", name: "MDN", host: "developer.mozilla.org", path: "/en-US/search", query_key: "q", suffix: "" },
     Bang { tag: "aw", name: "Arch Wiki", host: "wiki.archlinux.org", path: "/index.php", query_key: "search", suffix: "" },
     Bang { tag: "osm", name: "OpenStreetMap", host: "www.openstreetmap.org", path: "/search", query_key: "query", suffix: "" },
-    Bang { tag: "g", name: "Google", host: "www.google.com", path: "/search", query_key: "q", suffix: "" },
     Bang { tag: "ddg", name: "DuckDuckGo", host: "duckduckgo.com", path: "/", query_key: "q", suffix: "" },
-    Bang { tag: "b", name: "Brave Search", host: "search.brave.com", path: "/search", query_key: "q", suffix: "" },
-    Bang { tag: "sp", name: "Startpage", host: "www.startpage.com", path: "/sp/search", query_key: "query", suffix: "" },
-    Bang { tag: "bing", name: "Bing", host: "www.bing.com", path: "/search", query_key: "q", suffix: "" },
 ];
 
 /// Resolve address-bar text with the default engine.
@@ -364,36 +303,15 @@ mod tests {
     }
 
     #[test]
-    fn engines_build_the_right_search_url() {
+    fn only_duckduckgo_is_shipped() {
+        assert_eq!(ENGINES.len(), 1);
+        assert_eq!(ENGINES[0].key, "ddg");
         assert_eq!(
             nav_with("quiet browser", &DUCKDUCKGO),
             "https://duckduckgo.com/?q=quiet+browser"
         );
-        assert_eq!(
-            nav_with("quiet browser", &BRAVE),
-            "https://search.brave.com/search?q=quiet+browser"
-        );
-        assert_eq!(
-            nav_with("quiet browser", &STARTPAGE),
-            "https://www.startpage.com/sp/search?query=quiet+browser"
-        );
-        assert_eq!(
-            nav_with("quiet browser", &GOOGLE),
-            "https://www.google.com/search?q=quiet+browser"
-        );
-        assert_eq!(
-            nav_with("quiet browser", &BING),
-            "https://www.bing.com/search?q=quiet+browser"
-        );
-    }
-
-    #[test]
-    fn engine_lookup_and_cycle() {
-        assert_eq!(engine("brave").name, "Brave Search");
-        assert_eq!(engine("unknown").key, "ddg");
-        assert_eq!(next_engine("ddg").key, "brave");
-        assert_eq!(next_engine("bing").key, "ddg");
-        assert_eq!(engine("google").action(), "https://www.google.com/search");
+        assert_eq!(engine("whatever").name, "DuckDuckGo");
+        assert_eq!(engine("ddg").action(), "https://duckduckgo.com/");
     }
 
     #[test]
@@ -401,10 +319,14 @@ mod tests {
         assert_eq!(nav("!gh alice"), "https://github.com/search?q=alice&type=repositories");
         assert_eq!(nav("!w quiet browser"), "https://en.wikipedia.org/w/index.php?search=quiet+browser");
         assert_eq!(nav("!yt lofi"), "https://www.youtube.com/results?search_query=lofi");
-        assert_eq!(nav("!g rust"), "https://www.google.com/search?q=rust");
         assert_eq!(nav("!crates serde"), "https://crates.io/search?q=serde");
         assert_eq!(nav("!GH alice"), "https://github.com/search?q=alice&type=repositories");
         assert_eq!(nav("!yt"), "https://www.youtube.com/");
+        // Removed search-engine bangs now fall through to DuckDuckGo.
+        assert!(matches!(
+            resolve("!g rust"),
+            Some(Resolution::Search { url, .. }) if url.to_string() == "https://duckduckgo.com/?q=%21g+rust"
+        ));
     }
 
     #[test]

@@ -158,10 +158,10 @@ pub unsafe fn draw(dc: HDC, icon: Icon, rect: &RECT, color: u32) {
     let fill = if matches!(icon, Icon::Close) {
         1.0
     } else {
-        0.84
+        0.9
     };
     let unit = width.min(height) as f32 * fill / 24.0;
-    let stroke = (unit * 1.55).max(1.0);
+    let stroke = (unit * 1.6).max(1.0);
     let origin_x = cx - 12.0 * unit;
     let origin_y = cy - 12.0 * unit;
     let mut graphics: *mut Graphics = ptr::null_mut();

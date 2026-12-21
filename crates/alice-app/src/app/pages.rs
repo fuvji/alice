@@ -5,7 +5,7 @@
 //! here so `app.rs` keeps the native window, tabs and event flow only. Every
 //! template uses no web fonts, no icon library and no third-party request.
 
-use alice_core::{engine, SearchEngine};
+use alice_core::SearchEngine;
 
 use super::App;
 
@@ -256,19 +256,23 @@ main{width:min(620px,86vw);text-align:center;padding:22px 0 8px}.brand{display:f
 .wordmark{font-size:24px;letter-spacing:.2em;color:#f4f5f8}.tagline{color:#9a9dab;font-size:13px;letter-spacing:.02em;margin:0 0 28px}
 form{display:flex;align-items:center;gap:6px;background:rgba(28,30,38,.92);border:1px solid rgba(255,255,255,.09);border-radius:999px;padding:6px 6px 6px 20px;box-shadow:0 22px 52px -26px rgba(0,0,0,.9),inset 0 1px 0 rgba(255,255,255,.055);transition:border-color .18s,box-shadow .18s}
 form:focus-within{border-color:rgba(154,164,255,.58);box-shadow:0 24px 56px -24px rgba(0,0,0,.92),0 0 0 4px rgba(124,140,255,.11),inset 0 1px 0 rgba(255,255,255,.07)}
-input{flex:1;min-width:0;background:transparent;border:0;outline:0;color:#f4f5f8;font:300 15px 'Segoe UI',system-ui;padding:11px 2px}input::placeholder{color:#7e818d}::selection{background:rgba(124,140,255,.42)}
+input{flex:1;min-width:0;background:transparent;border:0;outline:0;color:#f4f5f8;font:300 15px 'Segoe UI',system-ui;padding:11px 2px;caret-color:#aab3ff}input:focus,input:focus-visible{outline:0}input::placeholder{color:#7e818d}::selection{background:rgba(124,140,255,.42)}
 button{background:linear-gradient(150deg,#929dff,#6371ff);color:#0e0f14;border:0;border-radius:999px;padding:11px 21px;font:300 13px 'Segoe UI',system-ui;cursor:pointer;box-shadow:0 10px 22px -12px rgba(111,124,255,.9);transition:filter .16s,transform .16s}button:hover{filter:brightness(1.08)}button:active{transform:scale(.98)}
 .engine{margin-top:18px;color:#6f7280;font-size:10.5px;letter-spacing:.12em;text-transform:uppercase}
-:focus-visible{outline:2px solid #9aa4ff;outline-offset:3px}@media (prefers-reduced-motion:reduce){*{transition:none!important;animation:none!important}}
+button:focus-visible{outline:2px solid #9aa4ff;outline-offset:3px}@media (prefers-reduced-motion:reduce){*{transition:none!important;animation:none!important}}
 </style></head><body><main><div class="brand"><span class="logo">{{MARK}}</span><span class="wordmark">alice</span></div><p class="tagline">Nothing between you and the page.</p>
-<form id="f" action="{{ACTION}}" method="get"><input id="q" name="{{QUERY_KEY}}" autofocus autocomplete="off" spellcheck="false" placeholder="Search, enter an address, or type a !bang" aria-label="Search or enter an address"><button type="submit">Search</button></form>
-<div class="engine">Searching with {{ENGINE}}</div></main>
+<form id="f" action="{{ACTION}}" method="get"><input id="q" name="{{QUERY_KEY}}" autofocus autocomplete="off" spellcheck="false" placeholder="Search, address, or !bang" aria-label="Search or enter an address"><button type="submit">Search</button></form>
+<div class="engine">{{ENGINE}} · private search</div></main>
 <script>
 (function(){
   var form=document.getElementById('f'),input=document.getElementById('q');
   var bangs={{BANGS}},action={{ACTION_JS}},key={{KEY_JS}};
   function enc(v){return encodeURIComponent(v).replace(/%20/g,'+');}
   function go(url){location.href=url;}
+  function focusSearch(){try{input.focus({preventScroll:true});input.setSelectionRange(input.value.length,input.value.length);}catch(_){}}
+  input.focus();focusSearch();setTimeout(focusSearch,0);
+  window.addEventListener('load',focusSearch);window.addEventListener('pageshow',focusSearch);
+  document.addEventListener('visibilitychange',function(){if(!document.hidden)focusSearch();});
   input.addEventListener('keydown',function(e){if(e.key==='Escape')input.value='';});
   form.addEventListener('submit',function(e){
     var text=input.value.trim();
@@ -395,7 +399,7 @@ fn page_shell(title: &str, body: &str) -> String {
          .stat span{{display:block;font-size:10.5px;letter-spacing:.1em;text-transform:uppercase;color:#838692}}.stat .v{{display:block;font-weight:200;font-size:23px;letter-spacing:-.03em;margin-top:4px;font-variant-numeric:tabular-nums}}.host{{color:#f4f5f8;font-weight:300}}\
          .actions{{display:flex;gap:9px;flex-wrap:wrap;margin-top:16px}}.mini{{font-size:12.5px;color:#c9cdd8;padding:9px 16px;border-radius:999px;border:1px solid rgba(255,255,255,.1);background:rgba(255,255,255,.04);text-decoration:none;transition:background .18s,color .18s}}\
          .mini:hover{{background:rgba(255,255,255,.09);color:#fff;text-decoration:none}}\
-         .chips{{margin-left:auto;display:flex;gap:6px;flex-wrap:wrap;justify-content:flex-end}}.chip{{font-size:12px;color:#c3c7d4;padding:6px 12px;border-radius:999px;border:1px solid rgba(255,255,255,.09);background:rgba(255,255,255,.035);text-decoration:none;white-space:nowrap;transition:background .16s,color .16s}}\n         .chip:hover{{background:rgba(255,255,255,.08);color:#fff;text-decoration:none}}.chip.on{{color:#0e0f14;background:#9aa4ff;border-color:transparent;font-weight:400}}\n         .row.engine-row{{flex-wrap:wrap}}.row .chips{{margin-left:auto}}\n         @media (max-width:560px){{.stats{{grid-template-columns:1fr 1fr}}.chips{{margin-left:0;justify-content:flex-start}}.row .chips{{margin-left:0}}}}\n         @media (prefers-reduced-motion:reduce){{*{{transition:none!important;animation:none!important}}}}\
+         @media (max-width:560px){{.stats{{grid-template-columns:1fr 1fr}}}}\n         @media (prefers-reduced-motion:reduce){{*{{transition:none!important;animation:none!important}}}}\
          </style></head><body>\
          <main><div class=\"brand\"><span>{mark}</span><span class=\"name\">alice</span><span class=\"crumb\">{title}</span></div><h1>{title}</h1><div class=\"sub\">{}</div>{body}</main></body></html>",
         escape_html(&format!("{} / {}", alice_core::CODENAME, alice_core::VERSION)),
@@ -443,28 +447,18 @@ pub(super) fn internal_page_html(app: &App, page: &str) -> String {
         "alice:settings" => {
             let stats = app.session.filter_stats();
             let counters = app.session.stats();
-            let current = engine(&app.engine_key);
-            let mut chips = String::new();
-            for option in alice_core::ENGINES {
-                chips.push_str(&format!(
-                    "<a class=\"chip{}\" href=\"alice:settings?engine={}\">{}</a>",
-                    if option.key == current.key { " on" } else { "" },
-                    option.key,
-                    escape_html(option.name),
-                ));
-            }
             let body = format!(
-                "<h2>Search</h2><div class=\"rows\"><div class=\"row engine-row\"><span class=\"copy\"><span class=\"label\">Default search engine</span><small>Used by the address bar and New Tab. Bangs like !g, !gh, !w and !yt also work on New Tab.</small></span><span class=\"chips\">{chips}</span></div></div>\
+                "<h2>Search</h2><div class=\"rows\"><div class=\"row\"><span class=\"copy\"><span class=\"label\">DuckDuckGo</span><small>The only search engine. Type !gh, !w, !yt or another !bang for a site search.</small></span><span class=\"value\">default</span></div></div>\
                  <h2>Protection</h2><div class=\"rows\">{}{}{}{}{}{}</div>\
                  <h2>Session</h2><div class=\"stats\"><div class=\"stat\"><span>Host rules</span><span class=\"v\">{}</span></div><div class=\"stat\"><span>Site rules</span><span class=\"v\">{}</span></div><div class=\"stat\"><span>Blocked</span><span class=\"v\">{}</span></div><div class=\"stat\"><span>Requests</span><span class=\"v\">{}</span></div></div>\
                  <div class=\"actions\"><a class=\"mini\" href=\"alice:settings?clear=history\">Clear history</a><a class=\"mini\" href=\"alice:settings?clear=cache\">Wipe session cache</a></div>\
-                 <h2>Where</h2><p class=\"sub\">Everything local to this Windows account under <code>%LOCALAPPDATA%\\Alice</code> — {} bookmarks, {} history entries. The bookmarks bar stays on under the toolbar; right-click any bookmark chip to edit or delete it. The profile is erased on every launch while <span class=\"label\">Erase session data</span> is on. WebView2 cannot load Chromium extensions, so uBlock Origin's host, privacy, badware, annoyances and cosmetic rules are compiled into the engine. Requests lose client hints and cross-site referrers. Hidden tabs sleep quickly, and Alice enters a full rest state when it is in the background or you are idle.</p>",
-                toggle_row("Block ads, trackers & telemetry", "uBlock Origin host rules answer before a socket opens.", "block_ads", app.settings.block_ads),
-                toggle_row("Hide cookie notices & overlays", "Site-scoped and generic cosmetic rules hide banners and overlays.", "cosmetic_css", app.settings.cosmetic_css),
-                toggle_row("Upgrade links to HTTPS", "Plain HTTP is rewritten before the request leaves the app.", "https_upgrade", app.settings.https_upgrade),
-                toggle_row("Strip tracking parameters", "utm_*, fbclid, gclid and other identifiers are removed in place.", "strip_trackers", app.settings.strip_trackers),
-                toggle_row("Withhold cross-site referrers", "Other sites never learn which page sent you.", "strict_referrer", app.settings.strict_referrer),
-                toggle_row("Erase session data", "Cookies, cache and storage are deleted before each launch.", "ephemeral", app.settings.ephemeral),
+                 <h2>Where</h2><p class=\"sub\">Local data in <code>%LOCALAPPDATA%\\Alice</code> · {} bookmarks · {} history. Right-click a bookmark chip to edit or delete it. uBlock Origin host and cosmetic rules are compiled into the engine. The profile is erased on launch while <span class=\"label\">Erase session data</span> is on. Tabs sleep, and Alice rests when hidden or idle.</p>",
+                toggle_row("Block ads & trackers", "uBlock Origin hosts stop before a socket opens.", "block_ads", app.settings.block_ads),
+                toggle_row("Hide cookie notices", "Cosmetic rules hide banners and overlays.", "cosmetic_css", app.settings.cosmetic_css),
+                toggle_row("Upgrade links to HTTPS", "Plain HTTP is rewritten before it leaves Alice.", "https_upgrade", app.settings.https_upgrade),
+                toggle_row("Strip tracking parameters", "Removes utm_*, fbclid and gclid.", "strip_trackers", app.settings.strip_trackers),
+                toggle_row("Withhold cross-site referrers", "Other sites do not learn the page that sent you.", "strict_referrer", app.settings.strict_referrer),
+                toggle_row("Erase session data", "Deletes cookies, cache and storage on launch.", "ephemeral", app.settings.ephemeral),
                 stats.rules,
                 stats.site_cosmetic,
                 counters.blocked,

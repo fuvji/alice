@@ -61,12 +61,6 @@ pub struct TRACKMOUSEEVENT {
 }
 
 #[repr(C)]
-pub struct LASTINPUTINFO {
-    pub cb_size: u32,
-    pub tick_count: u32,
-}
-
-#[repr(C)]
 pub struct MONITORINFO {
     pub cb_size: u32,
     pub rc_monitor: RECT,
@@ -320,7 +314,6 @@ unsafe extern "system" {
     ) -> i32;
     pub fn SetTimer(hwnd: HWND, id: usize, elapse: u32, func: *mut c_void) -> usize;
     pub fn KillTimer(hwnd: HWND, id: usize) -> i32;
-    pub fn GetLastInputInfo(info: *mut LASTINPUTINFO) -> i32;
     pub fn GetForegroundWindow() -> HWND;
     pub fn IsIconic(hwnd: HWND) -> i32;
     pub fn MonitorFromWindow(hwnd: HWND, flags: u32) -> HMONITOR;
@@ -368,7 +361,6 @@ unsafe extern "system" {
     pub fn CreateMutexW(attributes: *mut c_void, owner: i32, name: *const u16) -> HANDLE;
     pub fn GetLastError() -> u32;
     pub fn CloseHandle(handle: HANDLE) -> i32;
-    pub fn GetTickCount() -> u32;
     pub fn GetTickCount64() -> u64;
     pub fn GlobalAlloc(flags: u32, bytes: usize) -> HANDLE;
     pub fn GlobalLock(handle: HANDLE) -> *mut c_void;

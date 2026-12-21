@@ -4,29 +4,16 @@
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <title>alice — the quiet browser</title>
-<meta name="description" content="Alice is a native browser with a Rust policy engine, zero telemetry, zero accounts and a filter layer that refuses trackers before they leave the machine.">
+<meta name="description" content="Alice: a fast, private browser. 102k ad and tracker hosts refused, DuckDuckGo only, zero telemetry, instant rest when unfocused. Windows, macOS and Linux.">
 <meta name="theme-color" content="#07080c">
 <meta name="color-scheme" content="dark">
 <link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 32 32'%3E%3Cpath d='M6 25c1.4-9.4 6.4-15 11.4-15 3.4 0 5.4 2.3 5.4 5.6 0 4.8-3.9 9-8.8 9' fill='none' stroke='%23aab3ff' stroke-width='1.7' stroke-linecap='round'/%3E%3Ccircle cx='22.6' cy='9.2' r='1.8' fill='%23aab3ff'/%3E%3C/svg%3E">
 <style>
   :root{
-    --bg:#07080c;
-    --bg-2:#0b0d14;
-    --ink:#f3f5fb;
-    --ink-2:rgba(226,231,246,.7);
-    --ink-3:rgba(200,207,230,.46);
-    --line:rgba(255,255,255,.085);
-    --line-2:rgba(255,255,255,.14);
-    --glass:rgba(16,18,28,.66);
-    --glass-2:rgba(20,23,35,.5);
-    --iris:#8b96ff;
-    --iris-2:#6875ff;
-    --mint:#74e0c0;
-    --r-xl:38px;
-    --r-lg:26px;
-    --r-md:18px;
-    --r-sm:13px;
-    --pill:999px;
+    --bg:#07080c;--ink:#f3f5fb;--ink-2:rgba(226,231,246,.7);--ink-3:rgba(200,207,230,.46);
+    --line:rgba(255,255,255,.085);--line-2:rgba(255,255,255,.14);
+    --glass:rgba(16,18,28,.66);--iris:#8b96ff;--mint:#74e0c0;--amber:#ffd28a;
+    --r-xl:38px;--r-lg:26px;--r-md:18px;--pill:999px;
     --sans:"Segoe UI Variable Display","SF Pro Display","Inter",system-ui,-apple-system,sans-serif;
     --mono:"Cascadia Code","SF Mono",ui-monospace,Menlo,Consolas,monospace;
     --shadow:0 40px 120px -60px rgba(0,0,0,.95);
@@ -34,16 +21,8 @@
   *,*::before,*::after{box-sizing:border-box;margin:0;padding:0;font-weight:300}
   html{scroll-behavior:smooth;-webkit-text-size-adjust:100%;scrollbar-color:rgba(139,150,255,.4) transparent}
   body{
-    font-family:var(--sans);
-    color:var(--ink);
-    letter-spacing:-.011em;
-    line-height:1.55;
-    font-synthesis:none;
-    text-rendering:optimizeLegibility;
-    min-height:100vh;
-    overflow-x:hidden;
-    overflow-x:clip;
-    -webkit-font-smoothing:antialiased;
+    font-family:var(--sans);color:var(--ink);letter-spacing:-.011em;line-height:1.55;font-synthesis:none;
+    text-rendering:optimizeLegibility;min-height:100vh;overflow-x:hidden;overflow-x:clip;-webkit-font-smoothing:antialiased;
     background:
       radial-gradient(1200px 800px at 8% -12%,rgba(76,92,255,.18) 0,rgba(7,8,12,0) 60%),
       radial-gradient(1000px 720px at 96% -4%,rgba(68,226,192,.1) 0,rgba(7,8,12,0) 58%),
@@ -51,45 +30,29 @@
       linear-gradient(180deg,#06070b 0%,#090b12 45%,#07080c 100%);
     background-attachment:fixed;
   }
-  b,strong{font-weight:300}
-  a{color:inherit;text-decoration:none}
+  b,strong{font-weight:300} a{color:inherit;text-decoration:none}
   ::selection{background:rgba(139,150,255,.35);color:#fff}
   ::-webkit-scrollbar{width:10px;height:10px}
   ::-webkit-scrollbar-thumb{background:rgba(139,150,255,.38);border-radius:999px;border:3px solid transparent;background-clip:content-box}
   ::-webkit-scrollbar-track{background:transparent}
   :focus-visible{outline:1.5px solid rgba(160,170,255,.8);outline-offset:4px;border-radius:20px}
-  button{font:inherit;color:inherit;background:none;border:0;cursor:pointer}
+  button,input{font:inherit;color:inherit} button{background:none;border:0;cursor:pointer}
 
-  /* ambient light */
   .aurora{position:fixed;inset:-30vmax;z-index:-3;pointer-events:none;filter:blur(90px);opacity:.55;will-change:transform}
   .blob{position:absolute;border-radius:50%;mix-blend-mode:screen}
   .b1{width:58vmax;height:58vmax;left:-10vmax;top:-14vmax;background:radial-gradient(circle at 38% 38%,rgba(96,110,255,.5),rgba(96,110,255,0) 66%)}
   .b2{width:48vmax;height:48vmax;right:-10vmax;top:-6vmax;background:radial-gradient(circle at 50% 45%,rgba(70,225,195,.28),rgba(70,225,195,0) 64%)}
   .b3{width:56vmax;height:56vmax;left:26vmax;top:44vmax;background:radial-gradient(circle at 50% 50%,rgba(126,92,255,.3),rgba(126,92,255,0) 64%)}
   .grid{position:fixed;inset:0;z-index:-2;pointer-events:none;opacity:.5;background-image:
-    linear-gradient(rgba(255,255,255,.022) 1px,transparent 1px),
-    linear-gradient(90deg,rgba(255,255,255,.022) 1px,transparent 1px);
-    background-size:72px 72px;
-    mask-image:radial-gradient(ellipse 80% 55% at 50% 0%,#000 20%,transparent 75%);
-    -webkit-mask-image:radial-gradient(ellipse 80% 55% at 50% 0%,#000 20%,transparent 75%);}
+    linear-gradient(rgba(255,255,255,.022) 1px,transparent 1px),linear-gradient(90deg,rgba(255,255,255,.022) 1px,transparent 1px);
+    background-size:72px 72px;mask-image:radial-gradient(ellipse 80% 55% at 50% 0%,#000 20%,transparent 75%);
+    -webkit-mask-image:radial-gradient(ellipse 80% 55% at 50% 0%,#000 20%,transparent 75%)}
   .grain{position:fixed;inset:0;z-index:-1;pointer-events:none;opacity:.045;background-image:url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' width='160' height='160'%3E%3Cfilter id='n'%3E%3CfeTurbulence type='fractalNoise' baseFrequency='.9' numOctaves='2'/%3E%3C/filter%3E%3Crect width='160' height='160' filter='url(%23n)'/%3E%3C/svg%3E")}
 
-  /* shell */
   .wrap{width:100%;max-width:1220px;margin:0 auto;padding:0 30px}
-  .glass{
-    background:linear-gradient(155deg,rgba(24,27,42,.78),rgba(12,14,22,.62));
-    border:1px solid var(--line);
-    box-shadow:var(--shadow),inset 0 1px 0 rgba(255,255,255,.055);
-    -webkit-backdrop-filter:blur(24px) saturate(150%);
-    backdrop-filter:blur(24px) saturate(150%);
-  }
-  .glass-soft{
-    background:linear-gradient(160deg,rgba(23,26,40,.6),rgba(12,14,22,.4));
-    border:1px solid rgba(255,255,255,.07);
-    box-shadow:inset 0 1px 0 rgba(255,255,255,.04);
-  }
+  .glass{background:linear-gradient(155deg,rgba(24,27,42,.78),rgba(12,14,22,.62));border:1px solid var(--line);box-shadow:var(--shadow),inset 0 1px 0 rgba(255,255,255,.055);-webkit-backdrop-filter:blur(24px) saturate(150%);backdrop-filter:blur(24px) saturate(150%)}
+  .glass-soft{background:linear-gradient(160deg,rgba(23,26,40,.6),rgba(12,14,22,.4));border:1px solid rgba(255,255,255,.07);box-shadow:inset 0 1px 0 rgba(255,255,255,.04)}
 
-  /* nav */
   header{position:fixed;inset:20px 0 auto;z-index:40;display:flex;justify-content:center;pointer-events:none}
   .nav{pointer-events:auto;width:min(1160px,calc(100% - 36px));display:flex;align-items:center;gap:24px;padding:9px 11px 9px 20px;border-radius:var(--pill)}
   .brand{display:flex;align-items:center;gap:10px;min-width:0}
@@ -108,21 +71,20 @@
   .btn-quiet:hover{background:rgba(255,255,255,.08)}
   .btn-sm{padding:9px 16px;font-size:12.5px}
 
-  /* hero */
-  .hero{position:relative;padding:164px 0 34px}
-  .hero .wrap{display:grid;grid-template-columns:1.02fr .98fr;gap:54px;align-items:center}
+  .hero{position:relative;padding:152px 0 26px}
+  .hero .wrap{display:grid;grid-template-columns:1fr 1.04fr;gap:52px;align-items:center}
   .eyebrow{display:inline-flex;align-items:center;gap:9px;font-size:11px;letter-spacing:.13em;text-transform:uppercase;color:var(--ink-2);padding:7px 14px 7px 10px;border-radius:var(--pill);background:rgba(255,255,255,.035);border:1px solid var(--line)}
   .dot{width:6px;height:6px;border-radius:50%;background:var(--mint);box-shadow:0 0 0 4px rgba(116,224,192,.12),0 0 16px rgba(116,224,192,.7)}
-  h1{font-weight:200;font-size:clamp(46px,5.5vw,78px);line-height:.96;letter-spacing:-.05em;margin:26px 0 0;background:linear-gradient(178deg,#ffffff 8%,#cfd6ff 55%,#7d8aff 102%);-webkit-background-clip:text;background-clip:text;color:transparent}
-  .lede{max-width:47ch;margin-top:25px;font-size:16.5px;color:var(--ink-2);line-height:1.65}
-  .row{display:flex;gap:11px;margin-top:32px;flex-wrap:wrap}
-  .facts{display:flex;gap:34px;margin-top:44px;flex-wrap:wrap}
+  h1{font-weight:200;font-size:clamp(46px,5.4vw,76px);line-height:.95;letter-spacing:-.05em;margin:24px 0 0;background:linear-gradient(178deg,#ffffff 8%,#cfd6ff 55%,#7d8aff 102%);-webkit-background-clip:text;background-clip:text;color:transparent}
+  .lede{max-width:44ch;margin-top:22px;font-size:16px;color:var(--ink-2);line-height:1.6}
+  .row{display:flex;gap:10px;margin-top:28px;flex-wrap:wrap}
+  .facts{display:flex;gap:30px;margin-top:38px;flex-wrap:wrap}
   .facts div{display:flex;flex-direction:column;gap:2px}
-  .facts dt{font-size:10.5px;letter-spacing:.12em;text-transform:uppercase;color:var(--ink-3)}
-  .facts dd{font-size:20px;font-weight:200;letter-spacing:-.03em}
-  .facts dd span{font-size:11.5px;color:var(--ink-3);letter-spacing:0;margin-left:4px}
+  .facts dt{font-size:10px;letter-spacing:.12em;text-transform:uppercase;color:var(--ink-3)}
+  .facts dd{font-size:20px;font-weight:200;letter-spacing:-.03em;font-variant-numeric:tabular-nums}
+  .facts dd span{font-size:11px;color:var(--ink-3);letter-spacing:0;margin-left:4px}
 
-  /* browser mock */
+  /* showcase */
   .stage{position:relative;perspective:1400px}
   .stage::before{content:"";position:absolute;inset:-8% 0;border-radius:50%;background:radial-gradient(circle at 50% 45%,rgba(114,128,255,.28),rgba(114,128,255,0) 64%);filter:blur(46px);z-index:-1}
   .browser{border-radius:var(--r-xl);padding:8px;transform-style:preserve-3d;transform:rotateX(var(--rx,0deg)) rotateY(var(--ry,0deg));transition:transform .55s cubic-bezier(.2,.8,.2,1);box-shadow:0 70px 150px -70px rgba(0,0,0,.95),inset 0 1px 0 rgba(255,255,255,.08)}
@@ -131,202 +93,207 @@
   .chrome-top{display:flex;align-items:center;gap:10px}
   .dots{display:flex;gap:6px;padding:0 3px}
   .dots i{width:7px;height:7px;border-radius:50%;background:rgba(255,255,255,.14)}
-  .dots i:nth-child(1){background:rgba(139,150,255,.7)}
-  .dots i:nth-child(2){background:rgba(116,224,192,.55)}
-  .dots i:nth-child(3){background:rgba(255,255,255,.18)}
+  .dots i:nth-child(1){background:rgba(139,150,255,.7)} .dots i:nth-child(2){background:rgba(116,224,192,.55)} .dots i:nth-child(3){background:rgba(255,255,255,.18)}
   .tab{display:flex;align-items:center;gap:8px;font-size:11px;color:var(--ink-2);background:rgba(255,255,255,.06);border:1px solid rgba(255,255,255,.07);padding:6px 13px;border-radius:var(--pill)}
   .tab .mark{width:12px;height:12px}
   .plus{margin-left:auto;width:22px;height:22px;border-radius:50%;display:grid;place-items:center;color:var(--ink-3);background:rgba(255,255,255,.05)}
   .plus svg{width:12px;height:12px;display:block}
-  .bar{display:flex;align-items:center;gap:8px;margin:9px 0 9px}
+  .bar{display:flex;align-items:center;gap:8px;margin:9px 0}
   .ic{width:25px;height:25px;border-radius:50%;display:grid;place-items:center;color:var(--ink-3);background:rgba(255,255,255,.045);border:1px solid rgba(255,255,255,.06)}
   .ic svg{width:11px;height:11px}
   .urlbar{flex:1;display:flex;align-items:center;gap:8px;min-width:0;height:32px;padding:0 14px;border-radius:var(--pill);background:rgba(255,255,255,.055);border:1px solid rgba(255,255,255,.07);font-size:11.5px;color:var(--ink-2);letter-spacing:0}
-  .urlbar svg{width:10px;height:10px;flex:none;color:var(--mint)}
-  .urlbar em{font-style:normal;color:var(--ink)}
-  .urlbar .sep{color:var(--ink-3);opacity:.7}
+  .urlbar svg{width:10px;height:10px;flex:none;color:var(--mint)} .urlbar em{font-style:normal;color:var(--ink)} .urlbar .sep{color:var(--ink-3);opacity:.7}
   .shield{display:flex;align-items:center;gap:6px;font-size:10.5px;color:var(--mint);padding:6px 11px;border-radius:var(--pill);background:rgba(116,224,192,.07);border:1px solid rgba(116,224,192,.16);white-space:nowrap}
   .shield svg{width:10px;height:10px}
-  .bookstrip{display:flex;gap:5px;padding:2px 3px 8px;border-bottom:1px solid rgba(255,255,255,.055)}
-  .bookstrip span{font-size:9.5px;color:var(--ink-3);padding:4px 9px;border-radius:var(--pill);background:rgba(255,255,255,.035)}
-  .bookstrip span:first-child{color:var(--ink-2);background:rgba(255,255,255,.06)}
-  .page{padding:19px 20px 20px}
-  .page-head{display:flex;align-items:flex-end;justify-content:space-between;gap:14px;margin-bottom:14px}
-  .page-title{font-size:clamp(19px,2.3vw,25px);font-weight:200;letter-spacing:-.035em}
+  .bookstrip{display:flex;gap:5px;padding:2px 3px 8px;border-bottom:1px solid rgba(255,255,255,.055);overflow:hidden}
+  .bookstrip span{font-size:9.5px;color:var(--ink-3);padding:4px 9px;border-radius:var(--pill);background:rgba(255,255,255,.035);white-space:nowrap}
+  .slides{display:grid}
+  .slide{grid-area:1/1;opacity:0;visibility:hidden;transform:translateY(10px);transition:opacity .6s cubic-bezier(.2,.8,.2,1),transform .6s cubic-bezier(.2,.8,.2,1),visibility .6s}
+  .slide.active{opacity:1;visibility:visible;transform:none}
+  .page{padding:17px 19px 19px;min-height:300px;display:flex;flex-direction:column}
+  .page-head{display:flex;align-items:flex-end;justify-content:space-between;gap:14px;margin-bottom:12px}
+  .page-title{font-size:clamp(18px,2.1vw,23px);font-weight:200;letter-spacing:-.035em}
   .page-sub{font-size:11px;color:var(--ink-3);margin-top:2px}
   .session{font-size:9px;letter-spacing:.14em;text-transform:uppercase;color:var(--ink-3);white-space:nowrap}
   .tiles{display:grid;grid-template-columns:repeat(3,1fr);gap:8px}
-  .tile{border-radius:var(--r-md);padding:12px 13px;background:rgba(255,255,255,.035);border:1px solid rgba(255,255,255,.06);transition:background .3s,transform .3s}
-  .tile:hover{background:rgba(255,255,255,.06);transform:translateY(-2px)}
-  .tile .k{font-size:9px;letter-spacing:.13em;text-transform:uppercase;color:var(--ink-3)}
-  .tile .v{font-size:20px;font-weight:200;letter-spacing:-.035em;margin-top:3px;font-variant-numeric:tabular-nums}
-  .tile .v small{font-size:9.5px;color:var(--ink-3);letter-spacing:0;margin-left:3px}
-  .refused{margin-top:12px;border-radius:var(--r-md);padding:11px 13px;background:rgba(255,255,255,.025);border:1px solid rgba(255,255,255,.055)}
-  .refused .k{font-size:9px;letter-spacing:.13em;text-transform:uppercase;color:var(--ink-3);margin-bottom:7px}
+  .tile{border-radius:var(--r-md);padding:11px 12px;background:rgba(255,255,255,.035);border:1px solid rgba(255,255,255,.06)}
+  .tile .k{font-size:8.5px;letter-spacing:.12em;text-transform:uppercase;color:var(--ink-3);white-space:nowrap}
+  .tile .v{font-size:19px;font-weight:200;letter-spacing:-.035em;margin-top:3px;font-variant-numeric:tabular-nums}
+  .tile .v small{font-size:9px;color:var(--ink-3);letter-spacing:0;margin-left:3px}
+  .searchbox{margin-top:12px;display:flex;align-items:center;gap:9px;height:40px;padding:0 14px;border-radius:var(--pill);background:rgba(255,255,255,.055);border:1px solid rgba(139,150,255,.32);font-size:12px;color:var(--ink-2);box-shadow:0 0 0 4px rgba(139,150,255,.07)}
+  .searchbox svg{width:12px;height:12px;color:var(--iris);flex:none}
+  .searchbox .cursor{width:1px;height:15px;background:var(--iris);animation:blink 1.1s steps(1) infinite}
+  @keyframes blink{50%{opacity:0}}
+  .refused{margin-top:11px;border-radius:var(--r-md);padding:10px 12px;background:rgba(255,255,255,.025);border:1px solid rgba(255,255,255,.055)}
+  .refused .k{font-size:8.5px;letter-spacing:.13em;text-transform:uppercase;color:var(--ink-3);margin-bottom:6px}
   .chips{display:flex;flex-wrap:wrap;gap:5px}
-  .chip{font-family:var(--mono);font-size:9.5px;letter-spacing:-.02em;color:#b9c1ff;padding:4px 8px;border-radius:var(--pill);background:rgba(139,150,255,.07);border:1px solid rgba(139,150,255,.12);text-decoration:line-through;text-decoration-color:rgba(139,150,255,.55)}
-  .page-foot{display:flex;align-items:center;gap:7px;margin-top:11px;font-size:10px;color:var(--ink-3)}
-  .page-foot i{width:5px;height:5px;border-radius:50%;background:var(--mint);box-shadow:0 0 10px rgba(116,224,192,.8)}
+  .chip{font-family:var(--mono);font-size:9px;letter-spacing:-.02em;color:#b9c1ff;padding:4px 8px;border-radius:var(--pill);background:rgba(139,150,255,.07);border:1px solid rgba(139,150,255,.12);text-decoration:line-through;text-decoration-color:rgba(139,150,255,.55)}
+  .chip.ok{color:var(--mint);background:rgba(116,224,192,.06);border-color:rgba(116,224,192,.16);text-decoration:none}
+  .page-foot{display:flex;align-items:center;gap:7px;margin-top:auto;padding-top:11px;font-size:10px;color:var(--ink-3)}
+  .page-foot i{width:5px;height:5px;border-radius:50%;background:var(--mint);box-shadow:0 0 10px rgba(116,224,192,.8);flex:none}
+  .restbar{margin-top:12px;height:8px;border-radius:var(--pill);background:rgba(255,255,255,.06);overflow:hidden}
+  .restbar i{display:block;height:100%;width:62%;border-radius:inherit;background:linear-gradient(90deg,var(--mint),var(--iris))}
+  .show-controls{display:flex;align-items:center;justify-content:center;gap:12px;margin-top:18px}
+  .s-arrow{width:34px;height:34px;border-radius:50%;display:grid;place-items:center;color:var(--ink-2);background:rgba(255,255,255,.045);border:1px solid var(--line);transition:background .3s,color .3s,transform .3s}
+  .s-arrow:hover{background:rgba(255,255,255,.09);color:#fff;transform:translateY(-1px)}
+  .s-arrow svg{width:12px;height:12px}
+  .s-dots{display:flex;gap:7px}
+  .s-dot{width:22px;height:6px;border-radius:var(--pill);background:rgba(255,255,255,.13);transition:width .4s cubic-bezier(.2,.8,.2,1),background .4s;padding:0}
+  .s-dot[aria-selected="true"]{width:38px;background:linear-gradient(90deg,var(--iris),var(--mint))}
+  .s-label{font-size:10px;letter-spacing:.1em;text-transform:uppercase;color:var(--ink-3);min-width:96px;text-align:center}
 
-  /* bands */
-  .band{padding:24px 0}
+  .band{padding:22px 0 8px}
   .metrics{display:grid;grid-template-columns:repeat(4,1fr);border-radius:var(--r-xl);padding:7px}
-  .metric{padding:23px 25px;display:flex;flex-direction:column;gap:3px;position:relative}
+  .metric{padding:22px 24px;display:flex;flex-direction:column;gap:2px;position:relative}
   .metric + .metric::before{content:"";position:absolute;left:0;top:22%;bottom:22%;width:1px;background:linear-gradient(180deg,transparent,var(--line-2),transparent)}
-  .metric .n{font-size:clamp(27px,3.1vw,37px);font-weight:200;letter-spacing:-.045em;font-variant-numeric:tabular-nums;line-height:1.1;background:linear-gradient(180deg,#fff,#b7c0ff);-webkit-background-clip:text;background-clip:text;color:transparent}
-  .metric .l{font-size:12px;color:var(--ink-2)}
-  .metric .s{font-size:10.5px;color:var(--ink-3)}
+  .metric .n{font-size:clamp(27px,3vw,36px);font-weight:200;letter-spacing:-.045em;font-variant-numeric:tabular-nums;line-height:1.1;background:linear-gradient(180deg,#fff,#b7c0ff);-webkit-background-clip:text;background-clip:text;color:transparent}
+  .metric .l{font-size:12px;color:var(--ink-2)} .metric .s{font-size:10.5px;color:var(--ink-3)}
 
-  section.block{padding:82px 0}
-  .sec-head{display:grid;grid-template-columns:1fr 1fr;gap:40px;align-items:end;margin-bottom:32px}
-  h2{font-size:clamp(31px,4.1vw,50px);font-weight:200;letter-spacing:-.045em;line-height:1.03}
-  .sec-head p{font-size:14.5px;color:var(--ink-2);max-width:44ch;justify-self:end}
-  .kicker{font-size:10.5px;letter-spacing:.18em;text-transform:uppercase;color:var(--iris);margin-bottom:13px}
+  section.block{padding:66px 0}
+  .sec-head{display:grid;grid-template-columns:1fr 1fr;gap:40px;align-items:end;margin-bottom:28px}
+  h2{font-size:clamp(31px,4vw,48px);font-weight:200;letter-spacing:-.045em;line-height:1.03}
+  .sec-head p{font-size:14px;color:var(--ink-2);max-width:42ch;justify-self:end}
+  .kicker{font-size:10.5px;letter-spacing:.18em;text-transform:uppercase;color:var(--iris);margin-bottom:12px}
   .cards{display:grid;grid-template-columns:repeat(3,1fr);gap:14px}
-  .card{border-radius:var(--r-lg);padding:26px 24px;display:flex;flex-direction:column;gap:11px;min-height:214px;transition:transform .45s cubic-bezier(.2,.8,.2,1),box-shadow .45s,border-color .45s,background .45s}
-  .card:hover{transform:translateY(-4px);border-color:rgba(139,150,255,.28);background:linear-gradient(155deg,rgba(32,36,56,.82),rgba(14,16,26,.68));box-shadow:0 46px 90px -62px rgba(0,0,0,.95),inset 0 1px 0 rgba(255,255,255,.08)}
-  .icon{width:38px;height:38px;border-radius:50%;display:grid;place-items:center;background:radial-gradient(circle at 35% 30%,rgba(139,150,255,.2),rgba(139,150,255,.04));border:1px solid rgba(139,150,255,.2);color:#c3caff;box-shadow:0 0 30px -12px rgba(139,150,255,.6)}
-  .icon svg{width:17px;height:17px}
-  .card h3{font-size:17px;letter-spacing:-.02em}
-  .card p{font-size:13px;color:var(--ink-2);line-height:1.62}
-  .card .foot{margin-top:auto;font-family:var(--mono);font-size:10.5px;color:var(--ink-3);letter-spacing:-.02em}
+  .card{border-radius:var(--r-lg);padding:24px 22px;display:flex;flex-direction:column;gap:10px;min-height:190px;transition:transform .45s cubic-bezier(.2,.8,.2,1),box-shadow .45s,border-color .45s,background .45s}
+  .card:hover{transform:translateY(-4px);border-color:rgba(139,150,255,.28);background:linear-gradient(155deg,rgba(32,36,56,.82),rgba(14,16,26,.68))}
+  .icon{width:36px;height:36px;border-radius:50%;display:grid;place-items:center;background:radial-gradient(circle at 35% 30%,rgba(139,150,255,.2),rgba(139,150,255,.04));border:1px solid rgba(139,150,255,.2);color:#c3caff;flex:none}
+  .icon svg{width:16px;height:16px}
+  .card h3{font-size:16px;letter-spacing:-.02em}
+  .card p{font-size:12.5px;color:var(--ink-2);line-height:1.58}
+  .card .foot{margin-top:auto;font-family:var(--mono);font-size:10px;color:var(--ink-3);letter-spacing:-.02em}
 
-  /* privacy */
-  .split{display:grid;grid-template-columns:.86fr 1.14fr;gap:50px;align-items:start}
-  .split h2{margin-bottom:17px}
-  .split .copy{font-size:14px;color:var(--ink-2);max-width:40ch}
-  .stack{display:flex;flex-direction:column;gap:9px}
-  .item{display:flex;gap:15px;align-items:flex-start;padding:17px 19px;border-radius:var(--r-md);transition:transform .35s cubic-bezier(.2,.8,.2,1),background .35s,border-color .35s}
+  .split{display:grid;grid-template-columns:.86fr 1.14fr;gap:46px;align-items:start}
+  .split h2{margin-bottom:14px}
+  .split .copy{font-size:13.5px;color:var(--ink-2);max-width:38ch}
+  .stack{display:flex;flex-direction:column;gap:8px}
+  .item{display:flex;gap:14px;align-items:flex-start;padding:15px 17px;border-radius:var(--r-md);transition:transform .35s cubic-bezier(.2,.8,.2,1),background .35s,border-color .35s}
   .item:hover{transform:translateX(3px);background:rgba(255,255,255,.05);border-color:rgba(139,150,255,.22)}
-  .item .icon{flex:none;width:32px;height:32px;border-radius:50%}
-  .item h4{font-size:13.5px;letter-spacing:-.01em}
-  .item p{font-size:12px;color:var(--ink-2);margin-top:2px;line-height:1.55}
-  .item .tag{margin-left:auto;font-family:var(--mono);font-size:9.5px;color:var(--mint);white-space:nowrap;padding-top:3px}
+  .item .icon{width:30px;height:30px}
+  .item h4{font-size:13px;letter-spacing:-.01em}
+  .item p{font-size:11.5px;color:var(--ink-2);margin-top:2px;line-height:1.5}
+  .item .tag{margin-left:auto;font-family:var(--mono);font-size:9px;color:var(--mint);white-space:nowrap;padding-top:3px}
 
-  /* tables */
+  /* rest slider */
+  .rest-demo{border-radius:var(--r-xl);padding:28px 30px;display:grid;grid-template-columns:.95fr 1.05fr;gap:34px;align-items:center}
+  .rest-demo h2{font-size:clamp(27px,3vw,36px)}
+  .rest-demo p{font-size:12.5px;color:var(--ink-2);margin-top:11px;max-width:40ch}
+  .sleep-panel{border-radius:var(--r-lg);padding:20px;background:rgba(6,8,14,.55);border:1px solid var(--line)}
+  .sleep-top{display:flex;align-items:center;justify-content:space-between;gap:12px;margin-bottom:14px}
+  .sleep-state{font-size:11px;letter-spacing:.12em;text-transform:uppercase;color:var(--mint);display:inline-flex;align-items:center;gap:8px}
+  .sleep-state i{width:6px;height:6px;border-radius:50%;background:currentColor;box-shadow:0 0 12px currentColor}
+  .sleep-state.warm{color:var(--amber)} .sleep-state.cool{color:var(--ink-3)}
+  .sleep-time{font-family:var(--mono);font-size:12px;color:var(--ink-2)}
+  .sleep-panel input[type=range]{width:100%;-webkit-appearance:none;appearance:none;height:6px;border-radius:var(--pill);background:linear-gradient(90deg,var(--iris),var(--mint));outline-offset:8px;cursor:pointer}
+  .sleep-panel input[type=range]::-webkit-slider-thumb{-webkit-appearance:none;width:20px;height:20px;border-radius:50%;background:#f4f6ff;border:4px solid #7784ff;box-shadow:0 4px 18px rgba(120,132,255,.6),0 0 0 5px rgba(139,150,255,.14);cursor:grab}
+  .sleep-panel input[type=range]::-moz-range-thumb{width:16px;height:16px;border-radius:50%;background:#f4f6ff;border:4px solid #7784ff;box-shadow:0 4px 18px rgba(120,132,255,.6)}
+  .sleep-ticks{display:flex;justify-content:space-between;font-size:9px;letter-spacing:.08em;text-transform:uppercase;color:var(--ink-3);margin-top:9px}
+  .sleep-note{font-size:11px;color:var(--ink-3);margin-top:13px;line-height:1.5;min-height:33px}
+
   .table-wrap{border-radius:var(--r-xl);overflow:hidden}
-  table{width:100%;border-collapse:collapse;font-size:13px}
-  thead th{text-align:left;font-size:10px;letter-spacing:.14em;text-transform:uppercase;color:var(--ink-3);padding:19px 25px;border-bottom:1px solid var(--line);font-weight:300}
+  table{width:100%;border-collapse:collapse;font-size:12.5px}
+  thead th{text-align:left;font-size:9.5px;letter-spacing:.14em;text-transform:uppercase;color:var(--ink-3);padding:17px 23px;border-bottom:1px solid var(--line);font-weight:300}
   thead th:last-child,tbody td:last-child{text-align:right}
-  tbody td{padding:15px 25px;border-bottom:1px solid rgba(255,255,255,.05);color:var(--ink-2)}
-  tbody tr:last-child td{border-bottom:0}
-  tbody tr:hover td{background:rgba(255,255,255,.022)}
+  tbody td{padding:13px 23px;border-bottom:1px solid rgba(255,255,255,.05);color:var(--ink-2)}
+  tbody tr:last-child td{border-bottom:0} tbody tr:hover td{background:rgba(255,255,255,.022)}
   tbody td:first-child{color:var(--ink)}
-  .num{font-family:var(--mono);font-variant-numeric:tabular-nums;letter-spacing:-.02em;color:#c9d0ff;font-size:12px}
-  .dotg{display:inline-flex;align-items:center;gap:7px;font-size:11.5px}
+  .num{font-family:var(--mono);font-variant-numeric:tabular-nums;letter-spacing:-.02em;color:#c9d0ff;font-size:11.5px}
+  .dotg{display:inline-flex;align-items:center;gap:7px;font-size:11px}
   .dotg i{width:5px;height:5px;border-radius:50%;background:var(--mint)}
-  .method{margin-top:15px;font-size:11.5px;color:var(--ink-3);line-height:1.7;max-width:92ch}
-  .method code{font-family:var(--mono);font-size:11px;padding:2px 7px;border-radius:8px;background:rgba(255,255,255,.05);border:1px solid var(--line)}
+  .method{margin-top:13px;font-size:11px;color:var(--ink-3);line-height:1.65;max-width:95ch}
+  .method code{font-family:var(--mono);font-size:10.5px;padding:2px 7px;border-radius:8px;background:rgba(255,255,255,.05);border:1px solid var(--line)}
 
-  /* compare */
-  .compare{font-size:12px}
-  .compare th{padding:17px 19px}
-  .compare td{padding:13px 19px}
+  .compare{font-size:11.5px}
+  .compare th{padding:15px 18px} .compare td{padding:12px 18px}
   .compare .alice{background:linear-gradient(180deg,rgba(139,150,255,.1),rgba(139,150,255,.035))}
   .compare th.alice{color:#c3caff}
-  .yes{color:var(--mint)}
-  .no{color:var(--ink-3)}
-  .dim{color:var(--ink-3)}
+  .yes{color:var(--mint)} .no{color:var(--ink-3)} .dim{color:var(--ink-3)}
 
-  /* craft */
-  .craft{display:grid;grid-template-columns:1.05fr .95fr;gap:44px;align-items:center}
-  .swatches{display:grid;grid-template-columns:repeat(2,1fr);gap:11px}
-  .sw{border-radius:var(--r-lg);padding:17px;min-height:128px;display:flex;flex-direction:column;justify-content:flex-end;gap:3px;border:1px solid rgba(255,255,255,.08);overflow:hidden;position:relative}
-  .sw::after{content:"";position:absolute;inset:0;background:radial-gradient(circle at 70% 20%,rgba(255,255,255,.12),transparent 60%);opacity:.6}
-  .sw span{font-size:9.5px;letter-spacing:.14em;text-transform:uppercase;color:rgba(255,255,255,.56)}
-  .sw em{font-style:normal;font-size:12px;color:rgba(255,255,255,.78)}
-  .sw1{background:linear-gradient(155deg,#4a56c8,#1a1d38)}
-  .sw2{background:linear-gradient(155deg,#2f8f7c,#12211f)}
-  .sw3{background:linear-gradient(155deg,#6b4bd8,#1b1430)}
-  .sw4{background:linear-gradient(155deg,#2a2e40,#0d0e14)}
-
-  /* platforms and download */
   .platforms{display:grid;grid-template-columns:repeat(4,1fr);gap:12px}
-  .plat{border-radius:var(--r-lg);padding:22px 21px 20px;display:flex;flex-direction:column;gap:9px;transition:transform .4s cubic-bezier(.2,.8,.2,1),box-shadow .4s,border-color .4s;position:relative}
+  .plat{border-radius:var(--r-lg);padding:20px 19px 18px;display:flex;flex-direction:column;gap:8px;transition:transform .4s cubic-bezier(.2,.8,.2,1),box-shadow .4s,border-color .4s;position:relative;text-align:left;width:100%}
   .plat:hover{transform:translateY(-3px);border-color:rgba(139,150,255,.25)}
   .plat.detected{border-color:rgba(116,224,192,.36);box-shadow:0 0 0 1px rgba(116,224,192,.14),0 30px 70px -55px rgba(0,0,0,.9),inset 0 1px 0 rgba(255,255,255,.06)}
-  .plat .badge{position:absolute;top:14px;right:14px;font-size:8.5px;letter-spacing:.12em;text-transform:uppercase;color:#07120f;background:var(--mint);padding:3px 8px;border-radius:var(--pill);display:none}
+  .plat .badge{position:absolute;top:13px;right:13px;font-size:8px;letter-spacing:.12em;text-transform:uppercase;color:#07120f;background:var(--mint);padding:3px 8px;border-radius:var(--pill);display:none}
   .plat.detected .badge{display:block}
-  .plat .top{display:flex;align-items:center;gap:9px;padding-right:72px}
-  .plat h4{font-size:14.5px}
-  .plat .os{font-size:10px;color:var(--ink-3);margin-left:auto;white-space:nowrap}
-  .plat p{font-size:11.5px;color:var(--ink-3);line-height:1.55;min-height:54px}
-  .plat code{font-family:var(--mono);font-size:10px;color:var(--ink-2);background:rgba(255,255,255,.045);border:1px solid var(--line);padding:8px 10px;border-radius:12px;overflow-wrap:anywhere;line-height:1.5}
-  .plat .state{font-size:10px;letter-spacing:.04em;color:var(--mint);margin-top:auto}
-  .plat .state.soon{color:var(--ink-3)}
-  .download{border-radius:var(--r-xl);padding:48px 44px;display:grid;grid-template-columns:1.1fr .9fr;gap:36px;align-items:center;position:relative;overflow:hidden}
-  .download::after{content:"";position:absolute;right:-14%;top:-45%;width:56%;height:190%;border-radius:50%;background:radial-gradient(circle,rgba(139,150,255,.16),rgba(139,150,255,0) 65%);pointer-events:none}
-  .download h2{font-size:clamp(29px,3.5vw,44px)}
-  .download p{font-size:13.5px;color:var(--ink-2);margin-top:13px;max-width:48ch}
-  .download .row{margin-top:24px}
-  .fineprint{font-size:11px;color:var(--ink-3);margin-top:14px;line-height:1.6}
-  .detected-line{display:inline-flex;align-items:center;gap:8px;font-size:11px;color:var(--mint);margin-bottom:14px;padding:6px 12px;border-radius:var(--pill);background:rgba(116,224,192,.06);border:1px solid rgba(116,224,192,.16)}
-  .detected-line i{width:5px;height:5px;border-radius:50%;background:var(--mint);box-shadow:0 0 10px rgba(116,224,192,.9)}
-  .cmd{font-family:var(--mono);font-size:11px;color:var(--ink-2);background:rgba(6,8,14,.66);border:1px solid var(--line);padding:14px 15px;border-radius:18px;position:relative;z-index:1;line-height:1.75;overflow-wrap:anywhere}
-  .cmd b{display:block;font-weight:300;font-size:9px;letter-spacing:.15em;text-transform:uppercase;color:var(--ink-3);margin-bottom:7px}
-  .cmd .copy{margin-top:10px;font-size:10px;color:#c7ceff;background:rgba(139,150,255,.1);border:1px solid rgba(139,150,255,.2);padding:5px 11px;border-radius:var(--pill)}
-  .cmd .copy:hover{background:rgba(139,150,255,.18)}
-  .cmd .copy:focus-visible{outline:1.5px solid rgba(160,170,255,.8);outline-offset:3px}
-  .cmd a{display:flex;justify-content:space-between;align-items:center;gap:12px;color:#c7ceff;text-decoration:none;padding:5px 0;border-bottom:1px dashed rgba(255,255,255,.07)}
-  .cmd a:last-child{border-bottom:0}
-  .cmd a:hover{color:#fff}
-  .cmd a span{color:var(--ink-3);font-size:9.5px;letter-spacing:.08em;text-transform:uppercase;white-space:nowrap}
-  .dl-links{display:flex;flex-wrap:wrap;gap:7px;margin-top:14px;position:relative;z-index:1}
-  .dl-links a{font-family:var(--mono);font-size:10px;color:var(--ink-2);padding:6px 10px;border-radius:var(--pill);border:1px solid var(--line);background:rgba(255,255,255,.03);transition:background .3s,border-color .3s,color .3s}
-  .dl-links a:hover{color:var(--ink);border-color:rgba(139,150,255,.3);background:rgba(139,150,255,.08)}
-  .dl-links a span{color:var(--ink-3);margin-left:4px}
+  .plat .top{display:flex;align-items:center;gap:9px;padding-right:68px}
+  .plat h4{font-size:14px} .plat .os{font-size:9.5px;color:var(--ink-3);margin-left:auto;white-space:nowrap}
+  .plat p{font-size:11px;color:var(--ink-2);line-height:1.5;flex:1}
+  .plat .state{font-size:9.5px;letter-spacing:.04em;color:var(--mint)}
+  .plat .pick{font-family:var(--mono);font-size:9.5px;color:var(--ink-3)}
 
-  footer{padding:52px 0 42px;border-top:1px solid rgba(255,255,255,.06);margin-top:38px}
+  .download{border-radius:var(--r-xl);padding:40px 40px 34px;position:relative;overflow:hidden}
+  .download::after{content:"";position:absolute;right:-14%;top:-45%;width:56%;height:190%;border-radius:50%;background:radial-gradient(circle,rgba(139,150,255,.16),rgba(139,150,255,0) 65%);pointer-events:none}
+  .dl-head{display:flex;align-items:flex-end;justify-content:space-between;gap:24px;flex-wrap:wrap;position:relative;z-index:1}
+  .dl-head h2{font-size:clamp(29px,3.4vw,42px)}
+  .detected-line{display:inline-flex;align-items:center;gap:8px;font-size:10.5px;color:var(--mint);margin-bottom:11px;padding:6px 12px;border-radius:var(--pill);background:rgba(116,224,192,.06);border:1px solid rgba(116,224,192,.16)}
+  .detected-line i{width:5px;height:5px;border-radius:50%;background:var(--mint);box-shadow:0 0 10px rgba(116,224,192,.9)}
+  .os-tabs{display:flex;gap:4px;padding:4px;border-radius:var(--pill);background:rgba(255,255,255,.04);border:1px solid var(--line);position:relative;z-index:1;flex-wrap:wrap}
+  .os-tab{padding:8px 15px;border-radius:var(--pill);font-size:12px;color:var(--ink-2);transition:background .3s,color .3s}
+  .os-tab:hover{color:var(--ink)}
+  .os-tab[aria-selected="true"]{color:#0a0b10;background:linear-gradient(155deg,#c3c9ff,#8b96ff)}
+  .os-panel{display:block;margin-top:22px;position:relative;z-index:1}
+  .js .os-panel{display:none}
+  .js .os-panel.active{display:block}
+  .os-panel h3{font-size:16px;letter-spacing:-.02em}
+  .panel-copy{font-size:12.5px;color:var(--ink-2);margin-top:5px;max-width:62ch}
+  .panel-copy b{color:var(--ink)}
+  .os-panel .row{margin-top:17px}
+  .dl-links{display:flex;flex-wrap:wrap;gap:7px;margin-top:15px}
+  .dl-links a{font-family:var(--mono);font-size:10px;color:var(--ink-2);padding:7px 10px;border-radius:var(--pill);border:1px solid var(--line);background:rgba(255,255,255,.03);transition:background .3s,border-color .3s,color .3s;display:inline-flex;align-items:center;gap:7px}
+  .dl-links a:hover{color:var(--ink);border-color:rgba(139,150,255,.3);background:rgba(139,150,255,.08)}
+  .dl-links a span{color:var(--ink-3);font-size:9px;letter-spacing:.05em;text-transform:uppercase}
+  .dl-links a.primary-link{border-color:rgba(116,224,192,.3);color:#d7fff5;background:rgba(116,224,192,.08)}
+  .fineprint{font-size:10.5px;color:var(--ink-3);margin-top:12px;line-height:1.6;max-width:76ch}
+  .source{margin-top:24px;border-radius:18px;padding:14px 16px;background:rgba(6,8,14,.6);border:1px solid var(--line);position:relative;z-index:1;display:flex;align-items:center;gap:14px;flex-wrap:wrap}
+  .source code{font-family:var(--mono);font-size:10.5px;color:var(--ink-2);line-height:1.7;flex:1;min-width:220px;overflow-wrap:anywhere;white-space:pre-wrap}
+  .copy{margin-left:auto;font-size:10px;color:#c7ceff;background:rgba(139,150,255,.1);border:1px solid rgba(139,150,255,.2);padding:7px 13px;border-radius:var(--pill);white-space:nowrap}
+  .copy:hover{background:rgba(139,150,255,.18)}
+
+  .faq{display:grid;grid-template-columns:1fr 1fr;gap:10px}
+  details{border-radius:var(--r-md);padding:0 18px;background:rgba(255,255,255,.025);border:1px solid rgba(255,255,255,.065)}
+  summary{cursor:pointer;list-style:none;padding:15px 22px 15px 0;font-size:12.5px;position:relative;color:var(--ink)}
+  summary::-webkit-details-marker{display:none}
+  summary::after{content:"+";position:absolute;right:0;top:50%;transform:translateY(-50%);color:var(--iris);font-size:16px;transition:transform .3s}
+  details[open] summary::after{content:"–"}
+  details p{font-size:11.5px;color:var(--ink-2);line-height:1.6;padding:0 0 15px}
+
+  footer{padding:44px 0 38px;border-top:1px solid rgba(255,255,255,.06);margin-top:30px}
   .foot{display:flex;align-items:center;gap:18px;flex-wrap:wrap}
   .foot .brand{opacity:.9}
-  .foot nav{display:flex;gap:19px;margin-left:auto;font-size:12px;color:var(--ink-2)}
+  .foot nav{display:flex;gap:18px;margin-left:auto;font-size:12px;color:var(--ink-2)}
   .foot nav a:hover{color:var(--ink)}
-  .legal{display:flex;gap:18px;margin-top:20px;font-size:11px;color:var(--ink-3);flex-wrap:wrap}
-  .legal a{margin-left:auto;color:#aeb8ff}
-  .legal a:hover{text-decoration:underline;text-underline-offset:3px}
+  .legal{display:flex;gap:18px;margin-top:18px;font-size:11px;color:var(--ink-3);flex-wrap:wrap}
+  .legal a{margin-left:auto;color:#aeb8ff} .legal a:hover{text-decoration:underline;text-underline-offset:3px}
 
   .reveal{opacity:0;transform:translateY(16px);transition:opacity .9s cubic-bezier(.2,.8,.2,1),transform .9s cubic-bezier(.2,.8,.2,1)}
   .reveal.in{opacity:1;transform:none}
 
   @media (max-width:1040px){
-    .hero .wrap{grid-template-columns:1fr;gap:44px}
-    .stage{max-width:640px}
-    .sec-head{grid-template-columns:1fr;gap:14px}
-    .sec-head p{justify-self:start}
-    .split{grid-template-columns:1fr;gap:28px}
-    .cards{grid-template-columns:1fr 1fr}
-    .platforms{grid-template-columns:1fr 1fr}
-    .craft{grid-template-columns:1fr}
-    .download{grid-template-columns:1fr;padding:38px 28px}
-    .metrics{grid-template-columns:1fr 1fr}
-    .metric:nth-child(3)::before,.metric:nth-child(1)::before{display:none}
+    .hero .wrap{grid-template-columns:1fr;gap:40px} .stage{max-width:660px}
+    .sec-head{grid-template-columns:1fr;gap:12px} .sec-head p{justify-self:start}
+    .split,.rest-demo{grid-template-columns:1fr;gap:26px}
+    .cards{grid-template-columns:1fr 1fr} .platforms{grid-template-columns:1fr 1fr}
+    .metrics{grid-template-columns:1fr 1fr} .metric:nth-child(3)::before,.metric:nth-child(1)::before{display:none}
+    .faq{grid-template-columns:1fr}
   }
   @media (max-width:720px){
-    .wrap{padding:0 20px}
-    .nav{gap:12px;padding:8px 10px 8px 16px}
-    .nav nav{display:none}
-    .ver{display:none}
-    h1{font-size:clamp(40px,10.5vw,58px)}
-    .hero{padding-top:128px}
+    .wrap{padding:0 20px} .nav{gap:12px;padding:8px 10px 8px 16px} .nav nav{display:none} .ver{display:none}
+    h1{font-size:clamp(40px,10.5vw,56px)} .hero{padding-top:124px}
     .cards,.platforms{grid-template-columns:1fr}
-    .tiles{grid-template-columns:1fr 1fr}
-    .tiles .tile:last-child{display:none}
-    .metrics{grid-template-columns:1fr}
-    .metric + .metric::before{display:none}
-    table{font-size:11.5px}
-    thead th,tbody td{padding:12px 14px}
+    .tiles{grid-template-columns:1fr 1fr} .tiles .tile:last-child{display:none}
+    .metrics{grid-template-columns:1fr} .metric + .metric::before{display:none}
+    .page{min-height:280px}
+    table{font-size:11px} thead th,tbody td{padding:11px 12px}
     .table-wrap{max-width:100%;overflow-x:auto}
     #numbers thead th:nth-child(2),#numbers tbody td:nth-child(2){display:none}
-    .compare th,.compare td{padding:11px 10px}
-    .foot{gap:12px}
-    .foot nav{margin-left:0;flex-wrap:wrap}
-    .legal a{margin-left:0}
-    .bookstrip{display:none}
+    .compare th,.compare td{padding:10px 9px}
+    .download{padding:28px 20px} .rest-demo{padding:22px 20px}
+    .foot{gap:12px} .foot nav{margin-left:0;flex-wrap:wrap} .legal a{margin-left:0}
+    .bookstrip{display:none} .show-controls{gap:8px} .s-label{display:none}
   }
   @media (prefers-reduced-motion:reduce){
     *,*::before,*::after{animation:none!important;transition-duration:.001s!important}
-    html{scroll-behavior:auto}
-    .reveal{opacity:1;transform:none}
+    html{scroll-behavior:auto} .reveal{opacity:1;transform:none}
   }
 </style>
 </head>
@@ -339,40 +306,38 @@
 <header>
   <div class="nav glass">
     <a class="brand" href="#top" aria-label="Alice home">
-      <svg class="mark" viewBox="4 6 22 22" aria-hidden="true">
-        <path d="M6 25c1.4-9.4 6.4-15 11.4-15 3.4 0 5.4 2.3 5.4 5.6 0 4.8-3.9 9-8.8 9" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round"/>
-        <circle cx="22.6" cy="9.2" r="1.75" fill="currentColor"/>
-      </svg>
+      <svg class="mark" viewBox="4 6 22 22" aria-hidden="true"><path d="M6 25c1.4-9.4 6.4-15 11.4-15 3.4 0 5.4 2.3 5.4 5.6 0 4.8-3.9 9-8.8 9" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round"/><circle cx="22.6" cy="9.2" r="1.75" fill="currentColor"/></svg>
       <span class="wordmark">alice</span>
-      <span class="ver">1.0 · Aurora</span>
+      <span class="ver">1.1 · Aurora</span>
     </a>
     <nav aria-label="Sections">
-      <a href="#engine">Engine</a>
+      <a href="#showcase">Tour</a>
       <a href="#privacy">Privacy</a>
       <a href="#numbers">Numbers</a>
       <a href="#platforms">Platforms</a>
       <a href="#download">Download</a>
     </nav>
-    <a class="btn btn-quiet btn-sm" href="https://github.com/fuvji/alice" rel="noopener">Repository</a>
+    <a class="btn btn-quiet btn-sm" href="https://github.com/fuvji/alice" rel="noopener">GitHub</a>
   </div>
 </header>
 
 <main id="top">
 
-  <section class="hero">
+  <section class="hero" id="showcase">
     <div class="wrap">
       <div class="hero-copy reveal">
         <span class="eyebrow"><span class="dot"></span>Rust engine · zero telemetry</span>
         <h1>Nothing between<br>you and the page.</h1>
-        <p class="lede">A browser built like an instrument: no account, no telemetry, no ad network, no wasted motion. Every request is upgraded, stripped and judged before it leaves your machine.</p>
+        <p class="lede">A fast native browser. 102k ad and tracker hosts refused, DuckDuckGo only, zero accounts — and it rests the instant you switch away.</p>
         <div class="row">
-          <a class="btn btn-primary" href="#download" id="hero-download">Get alice</a>
-          <a class="btn btn-quiet" href="#numbers">Read the numbers</a>
+          <a class="btn btn-primary" href="#download" id="hero-download">Get Alice</a>
+          <button class="btn btn-quiet" type="button" id="hero-tour">See it in motion</button>
         </div>
         <dl class="facts">
-          <div><dt>Hosts refused</dt><dd>3,657<span>rules</span></dd></div>
+          <div><dt>Hosts refused</dt><dd>102,316<span>rules</span></dd></div>
           <div><dt>Core dependencies</dt><dd>0<span>crates</span></dd></div>
-          <div><dt>Telemetry endpoints</dt><dd>0<span>ever</span></dd></div>
+          <div><dt>Full rest</dt><dd>instant<span>unfocused</span></dd></div>
+          <div><dt>Telemetry</dt><dd>0<span>ever</span></dd></div>
         </dl>
       </div>
 
@@ -382,9 +347,9 @@
             <div class="chrome">
               <div class="chrome-top">
                 <div class="dots" aria-hidden="true"><i></i><i></i><i></i></div>
-                <div class="tab">
+                <div class="tab" id="slide-tab">
                   <svg class="mark" viewBox="4 6 22 22" aria-hidden="true"><path d="M6 25c1.4-9.4 6.4-15 11.4-15 3.4 0 5.4 2.3 5.4 5.6 0 4.8-3.9 9-8.8 9" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"/><circle cx="22.6" cy="9.2" r="1.9" fill="currentColor"/></svg>
-                  new tab
+                  <span id="tab-title">new tab</span>
                 </div>
                 <span class="plus" aria-hidden="true"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round"><path d="M12 5v14M5 12h14"/></svg></span>
               </div>
@@ -394,43 +359,91 @@
                 <span class="ic" aria-hidden="true"><svg viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.4"><path d="M13 8a5 5 0 1 1-1.6-3.7M13 2v3h-3" stroke-linecap="round" stroke-linejoin="round"/></svg></span>
                 <div class="urlbar">
                   <svg viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.4" aria-hidden="true"><rect x="3.5" y="7" width="9" height="6" rx="2.2"/><path d="M6 7V5.4a2 2 0 0 1 4 0V7" stroke-linecap="round"/></svg>
-                  <em>alice</em><span class="sep">://</span>home
+                  <span id="url-text"><em>alice</em><span class="sep">://</span>home</span>
                 </div>
                 <div class="shield">
                   <svg viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.4" aria-hidden="true"><path d="M8 2 3.6 3.8v4.4c0 2.6 1.8 4.4 4.4 5.8 2.6-1.4 4.4-3.2 4.4-5.8V3.8L8 2Z" stroke-linejoin="round"/><path d="m6 8 1.5 1.5L10.2 6.8" stroke-linecap="round" stroke-linejoin="round"/></svg>
-                  filtered
+                  <span id="shield-text">filtered</span>
                 </div>
               </div>
-              <div class="bookstrip" aria-hidden="true">
-                <span>Docs</span><span>Privacy</span><span>Benchmarks</span><span>GitHub</span>
-              </div>
+              <div class="bookstrip" aria-hidden="true"><span>New tab focuses search</span><span>DuckDuckGo only</span><span>Ublock + EasyList rules</span><span>Auto-update</span></div>
             </div>
 
-            <div class="page">
-              <div class="page-head">
-                <div>
-                  <div class="page-title">Quiet by default.</div>
-                  <div class="page-sub">No account. No sync. Nothing left behind.</div>
+            <div class="slides" id="slides" aria-live="polite">
+              <article class="slide active" data-tab="new tab" data-url="<em>alice</em><span class='sep'>://</span>home" data-shield="ready">
+                <div class="page">
+                  <div class="page-head">
+                    <div><div class="page-title">Type. Enter. Done.</div><div class="page-sub">Search bar is focused the moment a tab opens.</div></div>
+                    <div class="session">DuckDuckGo only</div>
+                  </div>
+                  <div class="searchbox">
+                    <svg viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5" aria-hidden="true"><circle cx="7" cy="7" r="4.2"/><path d="m10.2 10.2 3 3" stroke-linecap="round"/></svg>
+                    Search, address, or !bang<span class="cursor"></span>
+                  </div>
+                  <div class="tiles" style="margin-top:11px">
+                    <div class="tile"><div class="k">Hosts refused</div><div class="v">102k<small>rules</small></div></div>
+                    <div class="tile"><div class="k">Trackers sent</div><div class="v">0<small>bytes</small></div></div>
+                    <div class="tile"><div class="k">Rest unfocused</div><div class="v">0<small>sec</small></div></div>
+                  </div>
+                  <div class="refused">
+                    <div class="k">Refused before the socket opens</div>
+                    <div class="chips"><span class="chip">doubleclick.net</span><span class="chip">google-analytics.com</span><span class="chip">googletagservices.com</span><span class="chip">scorecardresearch.com</span></div>
+                  </div>
+                  <div class="page-foot"><i></i>Storage erased · referrer withheld · client hints stripped</div>
                 </div>
-                <div class="session">ephemeral session</div>
-              </div>
-              <div class="tiles">
-                <div class="tile"><div class="k">Blocked</div><div class="v">3,657<small>rules</small></div></div>
-                <div class="tile"><div class="k">Trackers sent</div><div class="v">0<small>bytes</small></div></div>
-                <div class="tile"><div class="k">Decision</div><div class="v">20<small>ns</small></div></div>
-              </div>
-              <div class="refused">
-                <div class="k">Refused before the socket</div>
-                <div class="chips">
-                  <span class="chip">doubleclick.net</span>
-                  <span class="chip">google-analytics.com</span>
-                  <span class="chip">connect.facebook.net</span>
-                  <span class="chip">telemetry.mozilla.org</span>
+              </article>
+
+              <article class="slide" data-tab="theverge.com" data-url="theverge.com" data-shield="12 blocked">
+                <div class="page">
+                  <div class="page-head">
+                    <div><div class="page-title">Ads never arrive.</div><div class="page-sub">uBlock Origin + EasyList + EasyPrivacy hosts, decided locally.</div></div>
+                    <div class="session">session · 12 blocked</div>
+                  </div>
+                  <div class="tiles" style="margin-top:2px">
+                    <div class="tile"><div class="k">Blocked this page</div><div class="v">12<small>hosts</small></div></div>
+                    <div class="tile"><div class="k">Cosmetic sites</div><div class="v">1,879<small>rules</small></div></div>
+                    <div class="tile"><div class="k">Decision</div><div class="v">59<small>ns</small></div></div>
+                  </div>
+                  <div class="refused">
+                    <div class="k">Blocked hosts on this page</div>
+                    <div class="chips"><span class="chip">doubleclick.net</span><span class="chip">amazon-adsystem.com</span><span class="chip">googletagservices.com</span><span class="chip">doubleverify.com</span><span class="chip">scorecardresearch.com</span></div>
+                  </div>
+                  <div class="refused">
+                    <div class="k">Cleaned up</div>
+                    <div class="chips"><span class="chip ok">cookie banner hidden</span><span class="chip ok">utm parameters stripped</span><span class="chip ok">https upgraded</span></div>
+                  </div>
+                  <div class="page-foot"><i></i>No connection was opened to any refused host</div>
                 </div>
-              </div>
-              <div class="page-foot"><i></i>Storage erased · referrer withheld · client hints stripped</div>
+              </article>
+
+              <article class="slide" data-tab="rest" data-url="<em>alice</em><span class='sep'>://</span>rest" data-shield="asleep">
+                <div class="page">
+                  <div class="page-head">
+                    <div><div class="page-title">Asleep the moment you look away.</div><div class="page-sub">Minimized or unfocused means full rest at once. Hidden tabs sleep in 8 s.</div></div>
+                    <div class="session">auto idle governor</div>
+                  </div>
+                  <div class="tiles" style="margin-top:2px">
+                    <div class="tile"><div class="k">Network</div><div class="v">0<small>requests</small></div></div>
+                    <div class="tile"><div class="k">Timers</div><div class="v">off<small>suspended</small></div></div>
+                    <div class="tile"><div class="k">Wake</div><div class="v">instant<small>on input</small></div></div>
+                  </div>
+                  <div class="refused">
+                    <div class="k">Rest timeline</div>
+                    <div class="restbar" aria-hidden="true"><i></i></div>
+                    <div class="chips" style="margin-top:9px"><span class="chip ok">0 s unfocused → full rest</span><span class="chip ok">8 s hidden tab sleep</span><span class="chip ok">10 s update install window</span></div>
+                  </div>
+                  <div class="page-foot"><i></i>Updates check at startup and every 6 hours · verified with SHA-256</div>
+                </div>
+              </article>
             </div>
           </div>
+        </div>
+
+        <div class="show-controls">
+          <button class="s-arrow" id="show-prev" type="button" aria-label="Previous slide"><svg viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.7"><path d="M10 3 5 8l5 5" stroke-linecap="round" stroke-linejoin="round"/></svg></button>
+          <div class="s-dots" id="show-dots" role="tablist" aria-label="Showcase slides"></div>
+          <span class="s-label" id="show-label">new tab</span>
+          <button class="s-arrow" id="show-next" type="button" aria-label="Next slide"><svg viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.7"><path d="m6 3 5 5-5 5" stroke-linecap="round" stroke-linejoin="round"/></svg></button>
         </div>
       </div>
     </div>
@@ -439,10 +452,10 @@
   <div class="band">
     <div class="wrap">
       <div class="metrics glass reveal">
+        <div class="metric"><div class="n">0<span style="font-size:13px"> s</span></div><div class="l">To full rest</div><div class="s">minimized or unfocused</div></div>
+        <div class="metric"><div class="n">102k<span style="font-size:13px">+</span></div><div class="l">Hosts refused</div><div class="s">1,879 site cosmetic rules</div></div>
         <div class="metric"><div class="n">0</div><div class="l">Accounts</div><div class="s">nothing to sign into</div></div>
-        <div class="metric"><div class="n">0</div><div class="l">Dependencies</div><div class="s">in the policy engine</div></div>
-        <div class="metric"><div class="n">26<span style="font-size:13px"> ns</span></div><div class="l">Blocked-host decision</div><div class="s">measured on this machine</div></div>
-        <div class="metric"><div class="n">100%</div><div class="l">Local filtering</div><div class="s">no remote rule service</div></div>
+        <div class="metric"><div class="n">0</div><div class="l">Telemetry</div><div class="s">no code path for it</div></div>
       </div>
     </div>
   </div>
@@ -450,34 +463,49 @@
   <section class="block" id="engine">
     <div class="wrap">
       <div class="sec-head reveal">
-        <div>
-          <div class="kicker">Engine</div>
-          <h2>Speed you can<br>measure.</h2>
-        </div>
-        <p>The engine has no runtime, no IPC hop and no dependency tree. A clean host is decided in 20 ns and a blocked one answered in 26 ns, on the machine that built this page.</p>
+        <div><div class="kicker">Engine</div><h2>Fast by construction.</h2></div>
+        <p>No runtime, no IPC hop, no dependency tree. Every request is upgraded, stripped and judged in one pass.</p>
       </div>
-
       <div class="cards">
         <article class="card glass reveal">
           <div class="icon"><svg viewBox="0 0 20 20" fill="none" stroke="currentColor" stroke-width="1.3" aria-hidden="true"><path d="M11 2 4 12h5l-1 6 7-10h-5l1-6Z" stroke-linejoin="round"/></svg></div>
-          <h3>No runtime between clicks</h3>
-          <p>The engine is plain Rust with an intentionally empty dependency list. No JavaScript framework, no bundled Chromium runtime, nothing to boot before the first decision.</p>
-          <div class="foot">alice-core · 0 crates</div>
+          <h3>Zero-dependency core</h3>
+          <p>Plain Rust, no crates. Nothing boots before the first privacy decision.</p>
+          <div class="foot">alice-core · 0 dependencies</div>
         </article>
-
         <article class="card glass reveal">
           <div class="icon"><svg viewBox="0 0 20 20" fill="none" stroke="currentColor" stroke-width="1.3" aria-hidden="true"><path d="M3 10h4l2-5 2 10 2-5h4" stroke-linecap="round" stroke-linejoin="round"/></svg></div>
           <h3>One pass per request</h3>
-          <p>Upgrade, strip, decide and shape headers in one pass. A clean subresource is decided in 52 ns, and it borrows its URL instead of copying one.</p>
-          <div class="foot">clean intercept · 52 ns</div>
+          <p>Upgrade, strip, decide, shape headers. Speed you can measure below.</p>
+          <div class="foot" id="clean-foot">clean decision · 44 ns</div>
         </article>
-
         <article class="card glass reveal">
           <div class="icon"><svg viewBox="0 0 20 20" fill="none" stroke="currentColor" stroke-width="1.3" aria-hidden="true"><path d="M10 2.8 4 5.4v4.9c0 3.2 2.3 5.6 6 7.1 3.7-1.5 6-3.9 6-7.1V5.4L10 2.8Z" stroke-linejoin="round"/></svg></div>
-          <h3>Small on purpose</h3>
-          <p>Fat LTO, a single codegen unit, panic=abort and stripped symbols. Every byte has to justify itself, and the filter set compiles into the binary.</p>
-          <div class="foot">release profile · stripped</div>
+          <h3>Small and tuned</h3>
+          <p>Fat LTO, one codegen unit, panic=abort, stripped symbols. Filter data lives inside the binary.</p>
+          <div class="foot">release profile · ~3.6 MB app</div>
         </article>
+      </div>
+    </div>
+  </section>
+
+  <section class="block" id="rest">
+    <div class="wrap">
+      <div class="rest-demo glass reveal">
+        <div>
+          <div class="kicker">Auto idle</div>
+          <h2>Awake when you are.<br>Gone when you aren't.</h2>
+          <p>Minimized or unfocused? Every controller hides and suspends at once. Hidden tabs get low memory, then sleep after 8 seconds. The visible tab never blanks while you read.</p>
+        </div>
+        <div class="sleep-panel">
+          <div class="sleep-top">
+            <span class="sleep-state" id="sleep-state"><i></i><span id="sleep-state-text">Low memory</span></span>
+            <span class="sleep-time" id="sleep-time">0.0 s hidden</span>
+          </div>
+          <input type="range" id="sleep-slider" min="0" max="10" step="0.5" value="0" aria-label="Seconds a hidden tab has been inactive">
+          <div class="sleep-ticks" aria-hidden="true"><span>0 s</span><span>low memory</span><span>8 s tab sleep</span><span>10 s</span></div>
+          <p class="sleep-note" id="sleep-note">A hidden tab drops to WebView2's low memory target at once. Unfocus Alice and every tab rests immediately.</p>
+        </div>
       </div>
     </div>
   </section>
@@ -488,34 +516,30 @@
         <div class="reveal">
           <div class="kicker">Privacy</div>
           <h2>Refused,<br>not promised.</h2>
-          <p class="copy">A privacy policy is a sentence. A request funnel is a mechanism. Alice ships the mechanism and points at the code that runs it.</p>
-          <div class="row" style="margin-top:24px">
-            <a class="btn btn-quiet btn-sm" href="https://github.com/fuvji/alice/blob/main/docs/PRIVACY.md" rel="noopener">Read the privacy notes</a>
+          <p class="copy">A request funnel, not a policy sentence. Read the short spec or audit any URL from the CLI.</p>
+          <div class="row" style="margin-top:22px">
+            <a class="btn btn-quiet btn-sm" href="https://github.com/fuvji/alice/blob/main/docs/PRIVACY.md" rel="noopener">Privacy notes</a>
           </div>
         </div>
-
         <div class="stack">
           <div class="item glass-soft reveal">
             <div class="icon"><svg viewBox="0 0 20 20" fill="none" stroke="currentColor" stroke-width="1.3" aria-hidden="true"><circle cx="10" cy="10" r="7"/><path d="M6 6l8 8" stroke-linecap="round"/></svg></div>
-            <div><h4>Ads, trackers and pixels</h4><p>3,657 uBlock-compatible host rules cover every subdomain, and 1,860 site-scoped cosmetic rules hide cookie notices and overlays. The decision happens in the engine, before a connection is ever opened.</p></div>
+            <div><h4>Ads, trackers, pixels</h4><p>102,316 uBlock Origin, EasyList and EasyPrivacy host rules cover every subdomain. 1,879 site cosmetic rules hide cookie banners. Refused in the engine.</p></div>
             <span class="tag">refused</span>
           </div>
-
           <div class="item glass-soft reveal">
             <div class="icon"><svg viewBox="0 0 20 20" fill="none" stroke="currentColor" stroke-width="1.3" aria-hidden="true"><path d="M4 16V9m6 7V5m6 11v-4" stroke-linecap="round"/></svg></div>
-            <div><h4>Telemetry</h4><p>There is no telemetry code path in the binary. Not disabled, not opt-out — absent, and auditable in a dependency-free crate.</p></div>
+            <div><h4>Telemetry</h4><p>No telemetry code exists in the binary. Not opt-out — absent.</p></div>
             <span class="tag">absent</span>
           </div>
-
           <div class="item glass-soft reveal">
-            <div class="icon"><svg viewBox="0 0 20 20" fill="none" stroke="currentColor" stroke-width="1.3" aria-hidden="true"><path d="M10 3v3m0 8v3m7-7h-3M6 10H3m12.2-5.2-2.1 2.1M6.9 13.1l-2.1 2.1m10.4 0-2.1-2.1M6.9 6.9 4.8 4.8" stroke-linecap="round"/><circle cx="10" cy="10" r="2.4"/></svg></div>
-            <div><h4>Location and sensors</h4><p>Every permission request is denied at the engine boundary. No location prompt, no camera, no microphone, no clipboard read.</p></div>
+            <div class="icon"><svg viewBox="0 0 20 20" fill="none" stroke="currentColor" stroke-width="1.3" aria-hidden="true"><circle cx="10" cy="10" r="2.4"/><path d="M10 3v3m0 8v3m7-7h-3M6 10H3" stroke-linecap="round"/></svg></div>
+            <div><h4>Location and sensors</h4><p>Permission requests are denied at the engine boundary.</p></div>
             <span class="tag">denied</span>
           </div>
-
           <div class="item glass-soft reveal">
             <div class="icon"><svg viewBox="0 0 20 20" fill="none" stroke="currentColor" stroke-width="1.3" aria-hidden="true"><circle cx="10" cy="7" r="3.2"/><path d="M4.5 16.5c.8-3 2.8-4.6 5.5-4.6s4.7 1.6 5.5 4.6" stroke-linecap="round"/></svg></div>
-            <div><h4>No identity layer</h4><p>No sign-in, no profile, no sync, no server that could hold a history. The profile is erased before the next launch.</p></div>
+            <div><h4>No identity layer</h4><p>No sign-in, no sync, no server. The profile is erased between launches.</p></div>
             <span class="tag">none</span>
           </div>
         </div>
@@ -526,169 +550,190 @@
   <section class="block" id="numbers">
     <div class="wrap">
       <div class="sec-head reveal">
-        <div>
-          <div class="kicker">Benchmarks</div>
-          <h2>The numbers,<br>with the machine.</h2>
-        </div>
-        <p>Published with the host because a nanosecond figure without a machine is a slogan. Every value is one operation, black-boxed, after warm-up.</p>
+        <div><div class="kicker">Benchmarks</div><h2>Numbers,<br>with the machine.</h2></div>
+        <p>One operation per row, black-boxed after warm-up. Published with the host, because a nanosecond without a machine is a slogan.</p>
       </div>
-
       <div class="table-wrap glass reveal">
         <table>
-          <thead>
-            <tr><th>Operation</th><th>Engine path</th><th>Time</th><th>Throughput</th></tr>
-          </thead>
+          <thead><tr><th>Operation</th><th>Engine path</th><th>Time</th><th>Throughput</th></tr></thead>
           <tbody>
-            <tr><td>Filter decision — blocked host</td><td>one gate probe answers shallow rules</td><td class="num">26.5 ns</td><td class="num">37.8 M/s</td></tr>
-            <tr><td>Filter decision — clean host</td><td>one gate probe, no allocation</td><td class="num">19.8 ns</td><td class="num">50.5 M/s</td></tr>
-            <tr><td>Filter decision — deep listed host</td><td>suffix walk under a populated subtree</td><td class="num">27.1 ns</td><td class="num">36.9 M/s</td></tr>
-            <tr><td>URL parse</td><td>path and query in one owned target buffer</td><td class="num">194 ns</td><td class="num">5.2 M/s</td></tr>
-            <tr><td>Intercept — rewritten navigation</td><td>owned target copy, strip in place, upgrade, decide</td><td class="num">193 ns</td><td class="num">5.2 M/s</td></tr>
-            <tr><td>Intercept — clean subresource</td><td>borrowed URL, decide, headers, partition</td><td class="num">51.6 ns</td><td class="num">19.4 M/s</td></tr>
-            <tr><td>Omnibox resolve — search query</td><td>engine selection and query encode, no regex</td><td class="num">171 ns</td><td class="num">5.8 M/s</td></tr>
-            <tr><td>Cosmetic stylesheet — site page</td><td>generic plus site-scoped rules, one pass</td><td class="num">173 ns</td><td class="num">5.77 M/s</td></tr>
-            <tr><td>Cache hit — internal page</td><td>hash probe, recycled arena key, no allocation</td><td class="num">40.7 ns</td><td class="num">24.6 M/s</td></tr>
+            <tr><td>Filter decision — blocked host</td><td>one gate probe answers shallow rules</td><td class="num">58.9 ns</td><td class="num">17.0 M/s</td></tr>
+            <tr><td>Filter decision — clean host</td><td>one gate probe, no allocation</td><td class="num">43.6 ns</td><td class="num">22.9 M/s</td></tr>
+            <tr><td>Filter decision — deep listed host</td><td>suffix walk under a populated subtree</td><td class="num">62.6 ns</td><td class="num">16.0 M/s</td></tr>
+            <tr><td>URL parse</td><td>path and query in one owned target buffer</td><td class="num">468 ns</td><td class="num">2.14 M/s</td></tr>
+            <tr><td>Intercept — rewritten navigation</td><td>owned target copy, strip in place, upgrade, decide</td><td class="num">436 ns</td><td class="num">2.29 M/s</td></tr>
+            <tr><td>Intercept — clean subresource</td><td>borrowed URL, decide, headers, partition</td><td class="num">117 ns</td><td class="num">8.53 M/s</td></tr>
+            <tr><td>Header plan — cross-site</td><td>referrer withheld, client hints trimmed</td><td class="num">1.6 ns</td><td class="num">630 M/s</td></tr>
+            <tr><td>Session create</td><td>shared filter set, no copies</td><td class="num">30.4 ns</td><td class="num">32.9 M/s</td></tr>
+            <tr><td>Omnibox resolve — search</td><td>DuckDuckGo query encode, no regex</td><td class="num">411 ns</td><td class="num">2.43 M/s</td></tr>
+            <tr><td>Cosmetic stylesheet — site page</td><td>generic plus site rules, one pass</td><td class="num">419 ns</td><td class="num">2.39 M/s</td></tr>
           </tbody>
         </table>
       </div>
-      <p class="method reveal">Host <span class="dotg"><i></i>Windows · x86_64</span>, Rust 1.100.1, release profile. Each row runs 200,000–2,000,000 iterations after a 10% warm-up; three runs at high process priority, median published. Reproduce with <code>cargo run --release -p alice-core --bin alice-bench</code>. Your machine will differ; the method will not.</p>
+      <p class="method reveal">Host <span class="dotg"><i></i>Windows · x86_64</span>, Rust 1.100.1, release profile. Reproduce with <code>cargo run --release -p alice-core --bin alice-bench</code>. Bundled filter parse takes about 0.1 s once per process for 102,316 hosts.</p>
     </div>
   </section>
 
   <section class="block" id="compare">
     <div class="wrap">
       <div class="sec-head reveal">
-        <div>
-          <div class="kicker">Position</div>
-          <h2>Different tools,<br>different jobs.</h2>
-        </div>
-        <p>Alice removes profiling surfaces. Tor routes traffic. Helium hardens Chromium. Comparing them on one axis would be dishonest, so here is the whole shape.</p>
+        <div><div class="kicker">Position</div>          <h2>Different tools,<br>different jobs.</h2></div>
+        <p>Alice removes profiling surfaces. Helium hardens Chromium. Tor routes traffic. No single score fits all three.</p>
       </div>
-
       <div class="table-wrap glass reveal" style="overflow-x:auto">
         <table class="compare">
-          <thead>
-            <tr><th>Property</th><th class="alice">Alice</th><th>Helium</th><th>Tor Browser</th><th>Typical Chromium</th></tr>
-          </thead>
+          <thead><tr><th>Property</th><th class="alice">Alice</th><th>Helium</th><th>Tor Browser</th><th>Chromium</th></tr></thead>
           <tbody>
-            <tr><td>Rendering engine</td><td class="alice">OS webview shell</td><td>Chromium</td><td>Firefox ESR</td><td>Chromium</td></tr>
-            <tr><td>Ad blocking by default</td><td class="alice yes">yes, built in</td><td class="yes">yes, uBlock Origin</td><td class="dim">partial</td><td class="no">no</td></tr>
+            <tr><td>Window host</td><td class="alice">Win32 + WebView2; Chromium app-mode launcher on macOS/Linux</td><td>Chromium</td><td>Firefox ESR</td><td>Chromium</td></tr>
+            <tr><td>Ad blocking by default</td><td class="alice yes">yes, 102k host rules</td><td class="yes">yes, uBlock Origin</td><td class="dim">partial</td><td class="no">no</td></tr>
             <tr><td>Telemetry in the binary</td><td class="alice yes">none</td><td class="yes">none by default</td><td class="yes">none</td><td class="no">present</td></tr>
+            <tr><td>Search engines</td><td class="alice">DuckDuckGo only</td><td>DuckDuckGo default</td><td>Tor / DuckDuckGo</td><td>many</td></tr>
             <tr><td>Accounts or sync</td><td class="alice no">none</td><td class="dim">optional</td><td class="no">none</td><td class="dim">optional</td></tr>
             <tr><td>Anonymity network</td><td class="alice no">no</td><td class="no">no</td><td class="yes">Tor</td><td class="no">no</td></tr>
-            <tr><td>Engine dependencies</td><td class="alice">zero in core</td><td>full Chromium</td><td>full Firefox</td><td>full Chromium</td></tr>
-            <tr><td>Licence</td><td class="alice">proprietary</td><td>open source</td><td>open source</td><td>mixed</td></tr>
+            <tr><td>Core dependencies</td><td class="alice">zero</td><td>full Chromium</td><td>full Firefox</td><td>full Chromium</td></tr>
           </tbody>
         </table>
       </div>
-      <p class="method reveal">Alice does not claim to defeat a global adversary. It claims that nothing in its own stack profiles you, and that the claim is small enough to check.</p>
-    </div>
-  </section>
-
-  <section class="block" id="craft">
-    <div class="wrap">
-      <div class="craft">
-        <div class="reveal">
-          <div class="kicker">Craft</div>
-          <h2>Soft where software<br>is usually sharp.</h2>
-          <p class="copy" style="margin-top:17px;font-size:14px;color:var(--ink-2);max-width:46ch">Light moves behind glass instead of sitting on top of it. Type is thin, corners are curves, and no icon carries a plate or a letter. Every control in the native window is rounded by GDI, not faked with a bitmap.</p>
-          <p class="copy" style="margin-top:13px;font-size:12.5px;color:var(--ink-3);max-width:46ch">The interface is one inline document. No web fonts, no icon library, no spinner that phones home.</p>
-        </div>
-        <div class="swatches reveal">
-          <div class="sw sw1"><span>Iris</span><em>the mark, the focus ring</em></div>
-          <div class="sw sw2"><span>Mint</span><em>quiet confirmation</em></div>
-          <div class="sw sw3"><span>Violet</span><em>depth without weight</em></div>
-          <div class="sw sw4"><span>Ink</span><em>glass over black</em></div>
-        </div>
-      </div>
+      <p class="method reveal">Alice does not claim to defeat a global adversary. It claims nothing in its own stack profiles you, and the claim is small enough to check.</p>
     </div>
   </section>
 
   <section class="block" id="platforms">
     <div class="wrap">
       <div class="sec-head reveal">
-        <div>
-          <div class="kicker">Platforms</div>
-          <h2>One engine,<br>every desktop.</h2>
-        </div>
-        <p>The policy engine is pure Rust and builds anywhere. Alice reads this device's operating system and architecture and puts the matching target first.</p>
+        <div><div class="kicker">Platforms</div><h2>Windows, macOS,<br>Linux, SteamOS.</h2></div>
+        <p>Pick a platform to open its downloads. Windows gets the native window; macOS and Linux use a Chromium-family app window with a disposable profile.</p>
       </div>
-
       <div class="platforms" id="platform-grid">
-        <div class="plat glass reveal" data-os="windows">
+        <button class="plat glass reveal" type="button" data-os="windows">
           <span class="badge">This device</span>
           <div class="top">
-            <div class="icon" style="width:30px;height:30px"><svg viewBox="0 0 20 20" fill="none" stroke="currentColor" stroke-width="1.3" aria-hidden="true"><path d="M3 5.2 9.2 4v5.4H3V5.2Zm7.3-1.4L17 2.5v6.9h-6.7V3.8ZM3 10.6h6.2V16L3 14.8v-4.2Zm7.3 0H17v6.9l-6.7-1.3v-5.6Z" stroke-linejoin="round"/></svg></div>
-            <h4>Windows</h4><span class="os" data-arch>10 · 11</span>
+            <div class="icon"><svg viewBox="0 0 20 20" fill="none" stroke="currentColor" stroke-width="1.3" aria-hidden="true"><path d="M3 5.2 9.2 4v5.4H3V5.2Zm7.3-1.4L17 2.5v6.9h-6.7V3.8ZM3 10.6h6.2V16L3 14.8v-4.2Zm7.3 0H17v6.9l-6.7-1.3v-5.6Z" stroke-linejoin="round"/></svg></div>
+            <h4>Windows</h4><span class="os">10 · 11 x64</span>
           </div>
-          <p>Native Win32 window with the system WebView2 runtime. Per-user setup with Desktop and Start Menu shortcuts, or one portable executable.</p>
-          <code data-cmd>Alice-Setup.exe · Alice-Portable.exe</code>
-          <span class="state">Windows 10 / 11 x64 · v1.0.0</span>
-        </div>
-
-        <div class="plat glass reveal" data-os="macos">
+          <p>Native Win32 app with system WebView2. Per-user setup, portable exe, zip and CLI.</p>
+          <span class="pick">Alice-Setup.exe</span>
+          <span class="state">v1.1.0 · available</span>
+        </button>
+        <button class="plat glass reveal" type="button" data-os="macos">
           <span class="badge">This device</span>
           <div class="top">
-            <div class="icon" style="width:30px;height:30px"><svg viewBox="0 0 20 20" fill="none" stroke="currentColor" stroke-width="1.3" aria-hidden="true"><path d="M12.8 2.5c.2 1.3-.4 2.5-1.2 3.3-.8.8-2 1.3-3 1.2-.2-1.2.5-2.5 1.2-3.2.8-.8 2-1.2 3-1.3Z"/><path d="M15 14.3c-.6 1.4-1.4 2.6-2.6 2.6-1 0-1.4-.6-2.6-.6s-1.7.6-2.6.6c-1.2 0-2.4-1.6-3-3-1.2-2.8-.6-6 1.8-6.9 1-.4 1.9.3 2.6.3.7 0 1.8-.8 3-.5 1.2.2 2.1.8 2.7 1.6-2.4 1.3-2 4.6.7 5.9Z"/></svg></div>
-            <h4>macOS</h4><span class="os" data-arch>11+</span>
+            <div class="icon"><svg viewBox="0 0 20 20" fill="none" stroke="currentColor" stroke-width="1.3" aria-hidden="true"><path d="M12.8 2.5c.2 1.3-.4 2.5-1.2 3.3-.8.8-2 1.3-3 1.2-.2-1.2.5-2.5 1.2-3.2.8-.8 2-1.2 3-1.3Z"/><path d="M15 14.3c-.6 1.4-1.4 2.6-2.6 2.6-1 0-1.4-.6-2.6-.6s-1.7.6-2.6.6c-1.2 0-2.4-1.6-3-3-1.2-2.8-.6-6 1.8-6.9 1-.4 1.9.3 2.6.3.7 0 1.8-.8 3-.5 1.2.2 2.1.8 2.7 1.6-2.4 1.3-2 4.6.7 5.9Z"/></svg></div>
+            <h4>macOS</h4><span class="os">11+ · arm64 · x64</span>
           </div>
-          <p>The engine and audit CLI build with the Xcode toolchain. Prebuilt downloads are Windows x64 today.</p>
-          <code data-cmd>./scripts/build.sh release</code>
-          <span class="state soon">engine + CLI from source</span>
-        </div>
-
-        <div class="plat glass reveal" data-os="linux">
+          <p>CLI + launcher. Opens Helium, Chrome, Chromium, Brave or Edge in app mode with a fresh profile.</p>
+          <span class="pick">Alice-macOS-arm64.zip</span>
+          <span class="state">v1.1.0 · available</span>
+        </button>
+        <button class="plat glass reveal" type="button" data-os="linux">
           <span class="badge">This device</span>
           <div class="top">
-            <div class="icon" style="width:30px;height:30px"><svg viewBox="0 0 20 20" fill="none" stroke="currentColor" stroke-width="1.3" aria-hidden="true"><path d="M10 2.5c3 0 5.5 2.5 5.5 5.5v1H15c.6 0 1 .4 1 1v4c0 .6-.4 1-1 1h-1.2c-.4 1-1.3 1.7-2.3 1.7-1.4 0-2.5-1.1-2.5-2.5h-2c0 1.4-1.1 2.5-2.5 2.5-1 0-1.9-.7-2.3-1.7H4.5c-.6 0-1-.4-1-1v-4c0-.6.4-1 1-1h.5v-1c0-3 2.5-5.5 5-5.5Z" stroke-linejoin="round"/></svg></div>
-            <h4>Linux</h4><span class="os" data-arch>x86_64 · arm64</span>
+            <div class="icon"><svg viewBox="0 0 20 20" fill="none" stroke="currentColor" stroke-width="1.3" aria-hidden="true"><path d="M10 2.5c3 0 5.5 2.5 5.5 5.5v1H15c.6 0 1 .4 1 1v4c0 .6-.4 1-1 1h-1.2c-.4 1-1.3 1.7-2.3 1.7-1.4 0-2.5-1.1-2.5-2.5h-2c0 1.4-1.1 2.5-2.5 2.5-1 0-1.9-.7-2.3-1.7H4.5c-.6 0-1-.4-1-1v-4c0-.6.4-1 1-1h.5v-1c0-3 2.5-5.5 5-5.5Z" stroke-linejoin="round"/></svg></div>
+            <h4>Linux</h4><span class="os">x86_64 · glibc</span>
           </div>
-          <p>Engine + CLI on glibc or musl. The window host will use WebKitGTK on Wayland or X11.</p>
-          <code data-cmd>./scripts/build.sh release</code>
-          <span class="state soon">engine + CLI from source</span>
-        </div>
-
-        <div class="plat glass reveal" data-os="steamos">
+          <p>CLI + launcher. Opens Helium, Chromium, Chrome, Brave or Edge in app mode with a fresh profile.</p>
+          <span class="pick">Alice-Linux-x86_64.tar.gz</span>
+          <span class="state">v1.1.0 · available</span>
+        </button>
+        <button class="plat glass reveal" type="button" data-os="steamos">
           <span class="badge">This device</span>
           <div class="top">
-            <div class="icon" style="width:30px;height:30px"><svg viewBox="0 0 20 20" fill="none" stroke="currentColor" stroke-width="1.3" aria-hidden="true"><circle cx="10" cy="10" r="7.2"/><circle cx="10" cy="7" r="2.1"/><path d="M5.5 13.6c1.7-1.2 3-1.7 4.5-1.7s2.8.5 4.5 1.7" stroke-linecap="round"/></svg></div>
-            <h4>SteamOS</h4><span class="os" data-arch>Deck · Linux</span>
+            <div class="icon"><svg viewBox="0 0 20 20" fill="none" stroke="currentColor" stroke-width="1.3" aria-hidden="true"><circle cx="10" cy="10" r="7.2"/><circle cx="10" cy="7" r="2.1"/><path d="M5.5 13.6c1.7-1.2 3-1.7 4.5-1.7s2.8.5 4.5 1.7" stroke-linecap="round"/></svg></div>
+            <h4>SteamOS</h4><span class="os">Deck · x86_64</span>
           </div>
-          <p>Same portable engine and CLI, built in a SteamOS toolbox. Game Mode integration follows the Linux shell.</p>
-          <code data-cmd>./scripts/build.sh release</code>
-          <span class="state soon">engine + CLI from source</span>
-        </div>
+          <p>Same Linux archive. Desktop Mode gets an app window; Game Mode falls back to the system browser.</p>
+          <span class="pick">Alice-Linux-x86_64.tar.gz</span>
+          <span class="state">v1.1.0 · available</span>
+        </button>
       </div>
     </div>
   </section>
 
-  <section class="block" id="download" style="padding-top:18px">
+  <section class="block" id="download" style="padding-top:12px">
     <div class="wrap">
       <div class="download glass reveal">
-        <div>
-          <div class="detected-line"><i></i><span id="detected-copy">Scanning this device…</span></div>
-          <div class="kicker">Download</div>
-          <h2 id="download-title">Take the quiet<br>with you.</h2>
-          <p id="download-copy">Download the Windows x64 release: a per-user setup, a single-file portable app, a zip with the CLI, and SHA-256 checksums.</p>
-          <div class="row">
-            <a class="btn btn-primary" id="download-button" href="https://github.com/fuvji/alice/releases/latest/download/Alice-Setup.exe" rel="noopener">Download Alice-Setup.exe</a>
-            <a class="btn btn-quiet" id="download-releases" href="https://github.com/fuvji/alice/releases/latest" rel="noopener">All releases</a>
-            <a class="btn btn-quiet" href="https://github.com/fuvji/alice/blob/main/docs/BUILDING.md" rel="noopener">Build instructions</a>
+        <div class="dl-head">
+          <div>
+            <div class="detected-line"><i></i><span id="detected-copy">Scanning this device…</span></div>
+            <div class="kicker">Download</div>
+            <h2>Get Alice.</h2>
           </div>
-          <div class="dl-links" id="dl-links" aria-label="Release files">
-            <a href="https://github.com/fuvji/alice/releases/latest/download/Alice-Setup.exe" rel="noopener">Alice-Setup.exe<span>setup</span></a>
+          <div class="os-tabs" role="tablist" aria-label="Downloads by operating system">
+            <button class="os-tab" role="tab" type="button" id="tab-windows" data-os="windows" aria-controls="panel-windows" aria-selected="false">Windows</button>
+            <button class="os-tab" role="tab" type="button" id="tab-macos" data-os="macos" aria-controls="panel-macos" aria-selected="false">macOS</button>
+            <button class="os-tab" role="tab" type="button" id="tab-linux" data-os="linux" aria-controls="panel-linux" aria-selected="false">Linux</button>
+            <button class="os-tab" role="tab" type="button" id="tab-steamos" data-os="steamos" aria-controls="panel-linux" aria-selected="false">SteamOS</button>
+          </div>
+        </div>
+
+        <div class="os-panel" id="panel-windows" data-panel="windows" role="tabpanel" aria-labelledby="tab-windows">
+          <h3>Windows 10 / 11 · x64</h3>
+          <p class="panel-copy"><b>Native app.</b> Per-user setup with shortcuts and uninstaller, or one portable executable. Needs Microsoft Edge WebView2 Runtime (built into Windows 10 and 11).</p>
+          <div class="row">
+            <a class="btn btn-primary dl-primary" href="https://github.com/fuvji/alice/releases/latest/download/Alice-Setup.exe" rel="noopener">Download Alice-Setup.exe</a>
+            <a class="btn btn-quiet" href="https://github.com/fuvji/alice/releases/latest" rel="noopener">All releases</a>
+          </div>
+          <div class="dl-links" aria-label="Windows files">
+            <a class="primary-link" href="https://github.com/fuvji/alice/releases/latest/download/Alice-Setup.exe" rel="noopener">Alice-Setup.exe<span>setup</span></a>
             <a href="https://github.com/fuvji/alice/releases/latest/download/Alice-Portable.exe" rel="noopener">Alice-Portable.exe<span>portable</span></a>
             <a href="https://github.com/fuvji/alice/releases/latest/download/Alice-Portable.zip" rel="noopener">Alice-Portable.zip<span>zip + CLI</span></a>
             <a href="https://github.com/fuvji/alice/releases/latest/download/alice-cli.exe" rel="noopener">alice-cli.exe<span>audit CLI</span></a>
             <a href="https://github.com/fuvji/alice/releases/latest/download/SHA256SUMS.txt" rel="noopener">SHA256SUMS.txt<span>checksums</span></a>
           </div>
-          <p class="fineprint" id="fineprint">Needs the Microsoft Edge WebView2 Runtime (included with Windows 10 and 11). Per-user install, no administrator rights, no bundled engine, no account. Windows downloads are not code-signed yet. macOS, Linux and SteamOS run the portable engine and CLI from source while their window hosts land.</p>
+          <p class="fineprint">Windows downloads are not code-signed yet. Auto-update checks GitHub releases at startup and every 6 hours, verifies SHA-256, then installs while Alice rests.</p>
         </div>
-        <div class="cmd">
-          <b id="cmd-label">windows x64 · release files</b>
-          <div id="cmd-body"></div>
+
+        <div class="os-panel" id="panel-macos" data-panel="macos" role="tabpanel" aria-labelledby="tab-macos">
+          <h3>macOS 11+ · arm64 and Intel x64</h3>
+          <p class="panel-copy"><b>Launcher + CLI.</b> Unzip, then run <code style="font-family:var(--mono);font-size:10.5px">./alice</code>. Opens a Chromium-family browser in app mode with a disposable profile. No native macOS window yet.</p>
+          <div class="row">
+            <a class="btn btn-primary dl-primary" id="mac-primary" href="https://github.com/fuvji/alice/releases/latest/download/Alice-macOS-arm64.zip" rel="noopener">Download Alice-macOS-arm64.zip</a>
+            <a class="btn btn-quiet" href="https://github.com/fuvji/alice/releases/latest" rel="noopener">All releases</a>
+          </div>
+          <div class="dl-links" aria-label="macOS files">
+            <a class="primary-link" id="mac-arm-link" href="https://github.com/fuvji/alice/releases/latest/download/Alice-macOS-arm64.zip" rel="noopener">Alice-macOS-arm64.zip<span>Apple Silicon</span></a>
+            <a id="mac-x64-link" href="https://github.com/fuvji/alice/releases/latest/download/Alice-macOS-x64.zip" rel="noopener">Alice-macOS-x64.zip<span>Intel</span></a>
+            <a href="https://github.com/fuvji/alice/releases/latest/download/SHA256SUMS.txt" rel="noopener">SHA256SUMS.txt<span>checksums</span></a>
+          </div>
+          <p class="fineprint">Unsigned build: allow it in System Settings → Privacy &amp; Security after first launch. Uses an installed Helium, Chrome, Chromium, Brave or Edge; falls back to the default browser if none is found. Build from source with Xcode tools.</p>
+        </div>
+
+        <div class="os-panel" id="panel-linux" data-panel="linux" role="tabpanel" aria-labelledby="tab-linux">
+          <h3>Linux x86_64 (glibc) · SteamOS Desktop Mode</h3>
+          <p class="panel-copy"><b>Launcher + CLI.</b> Extract, then run <code style="font-family:var(--mono);font-size:10.5px">./alice</code>. Opens a Chromium-family browser in app mode with a disposable profile; falls back to <code style="font-family:var(--mono);font-size:10.5px">xdg-open</code>. No native Linux window yet.</p>
+          <div class="row">
+            <a class="btn btn-primary dl-primary" id="linux-primary" href="https://github.com/fuvji/alice/releases/latest/download/Alice-Linux-x86_64.tar.gz" rel="noopener">Download Alice-Linux-x86_64.tar.gz</a>
+            <a class="btn btn-quiet" href="https://github.com/fuvji/alice/releases/latest" rel="noopener">All releases</a>
+          </div>
+          <div class="dl-links" aria-label="Linux files">
+            <a class="primary-link" href="https://github.com/fuvji/alice/releases/latest/download/Alice-Linux-x86_64.tar.gz" rel="noopener">Alice-Linux-x86_64.tar.gz<span>Linux · SteamOS</span></a>
+            <a href="https://github.com/fuvji/alice/releases/latest/download/SHA256SUMS.txt" rel="noopener">SHA256SUMS.txt<span>checksums</span></a>
+          </div>
+          <p class="fineprint">Uses an installed Helium, Chromium, Chrome, Brave, Edge or Vivaldi. On SteamOS use Desktop Mode for app mode; Game Mode opens the system browser. Build from source with Rust (cargo build --release --workspace).</p>
+        </div>
+
+        <div class="source">
+          <code id="build-cmd">git clone https://github.com/fuvji/alice
+cd alice
+./scripts/build.sh release</code>
           <button class="copy" id="copy-command" type="button">Copy build command</button>
         </div>
+      </div>
+    </div>
+  </section>
+
+  <section class="block" id="faq" style="padding-top:18px">
+    <div class="wrap">
+      <div class="sec-head reveal">
+        <div><div class="kicker">Short answers</div><h2>No small print.</h2></div>
+        <p>Short answers, no small print.</p>
+      </div>
+      <div class="faq reveal">
+        <details open><summary>Does ad blocking really block requests?</summary><p>Yes. 102,316 host rules from uBlock Origin, EasyList and EasyPrivacy refuse connections at the engine boundary before a socket opens. Site cosmetic rules also hide banners and overlays.</p></details>
+        <details><summary>What rests automatically?</summary><p>Minimized or unfocused: every controller hides and suspends at once. In a foreground window, hidden tabs get low memory and sleep after 8 seconds; the visible page stays on screen.</p></details>
+        <details><summary>Which search engine does Alice use?</summary><p>DuckDuckGo only. Search the bar, use a <code>!bang</code>, or type a URL — there is no other engine to switch to.</p></details>
+        <details><summary>What is the macOS / Linux build?</summary><p>A CLI and launcher: it opens an installed Chromium-family browser in app mode with a fresh disposable profile. The native Win32 + WebView2 app is Windows-only today; this is stated in the app, docs and downloads.</p></details>
+        <details><summary>How does auto-update work?</summary><p>Installed Windows builds check GitHub releases at startup and every 6 hours. A newer setup is downloaded, SHA-256 verified, then installed after 10 seconds of rest or on exit, and Alice restarts.</p></details>
       </div>
     </div>
   </section>
@@ -708,7 +753,7 @@
         </nav>
       </div>
       <div class="legal">
-        <span>© <span id="year">2026</span> alice · proprietary</span>
+        <span>© <span id="year">2026</span> Alice · proprietary</span>
         <span>No cookies, no analytics, zero third-party requests on this page.</span>
         <a class="site-url" id="site-url" href="/">alice</a>
       </div>
@@ -719,15 +764,12 @@
 
 <script>
 (function(){
+  document.documentElement.classList.add('js');
   var siteUrl = document.getElementById('site-url');
-  if (siteUrl) {
-    siteUrl.href = location.origin + '/';
-    siteUrl.textContent = location.host;
-  }
-
+  if (siteUrl) { siteUrl.href = location.origin + '/'; siteUrl.textContent = location.host; }
   var reduce = window.matchMedia('(prefers-reduced-motion: reduce)').matches;
 
-  // Reveal on scroll.
+  /* reveal on scroll */
   var items = document.querySelectorAll('.reveal');
   if (!('IntersectionObserver' in window) || reduce) {
     items.forEach(function(el){ el.classList.add('in'); });
@@ -740,7 +782,7 @@
     items.forEach(function(el){ io.observe(el); });
   }
 
-  // Ambient drift tied to the pointer, rAF-throttled.
+  /* ambient drift */
   var aurora = document.querySelector('.aurora');
   if (aurora && !reduce) {
     var tx = 0, ty = 0, cx = 0, cy = 0, raf = 0;
@@ -756,7 +798,7 @@
     }
   }
 
-  // Subtle tilt on the window mock.
+  /* browser mock tilt */
   var tilt = document.getElementById('tilt');
   if (tilt && !reduce && window.matchMedia('(pointer: fine)').matches) {
     var stage = tilt.parentElement;
@@ -764,101 +806,146 @@
       var r = stage.getBoundingClientRect();
       var px = (e.clientX - r.left) / r.width - .5;
       var py = (e.clientY - r.top) / r.height - .5;
-      tilt.style.setProperty('--ry', (px * 4.5).toFixed(2) + 'deg');
-      tilt.style.setProperty('--rx', (-py * 3.5).toFixed(2) + 'deg');
+      tilt.style.setProperty('--ry', (px * 3.8).toFixed(2) + 'deg');
+      tilt.style.setProperty('--rx', (-py * 3).toFixed(2) + 'deg');
     }, { passive: true });
     stage.addEventListener('pointerleave', function(){
-      tilt.style.setProperty('--ry', '0deg');
-      tilt.style.setProperty('--rx', '0deg');
+      tilt.style.setProperty('--ry', '0deg'); tilt.style.setProperty('--rx', '0deg');
     });
   }
 
-  /* ---------- platform detection ---------- */
-  var BUILD_LINES = ['git clone https://github.com/fuvji/alice', 'cd alice', './scripts/build.sh release'];
+  /* showcase slider */
+  var slides = Array.prototype.slice.call(document.querySelectorAll('.slide'));
+  var dotsWrap = document.getElementById('show-dots');
+  var label = document.getElementById('show-label');
+  var tabTitle = document.getElementById('tab-title');
+  var urlText = document.getElementById('url-text');
+  var shieldText = document.getElementById('shield-text');
+  var index = 0, timer = 0;
+  function buildDots(){
+    if (!dotsWrap) return;
+    slides.forEach(function(_, i){
+      var b = document.createElement('button');
+      b.type = 'button'; b.className = 's-dot'; b.setAttribute('role', 'tab');
+      b.setAttribute('aria-label', 'Show slide ' + (i + 1));
+      b.addEventListener('click', function(){ show(i, true); });
+      dotsWrap.appendChild(b);
+    });
+  }
+  function show(next, user){
+    if (!slides.length) return;
+    index = (next + slides.length) % slides.length;
+    slides.forEach(function(slide, i){
+      slide.classList.toggle('active', i === index);
+      slide.setAttribute('aria-hidden', i === index ? 'false' : 'true');
+    });
+    if (dotsWrap) {
+      Array.prototype.forEach.call(dotsWrap.children, function(dot, i){
+        dot.setAttribute('aria-selected', i === index ? 'true' : 'false');
+      });
+    }
+    var s = slides[index];
+    if (label) label.textContent = s.dataset.tab || '';
+    if (tabTitle) tabTitle.textContent = s.dataset.tab || '';
+    if (urlText) urlText.innerHTML = s.dataset.url || '';
+    if (shieldText) shieldText.textContent = s.dataset.shield || 'filtered';
+    if (user) restart();
+  }
+  function restart(){
+    if (reduce || slides.length < 2) return;
+    clearInterval(timer);
+    timer = setInterval(function(){ show(index + 1); }, 5600);
+  }
+  buildDots();
+  show(0);
+  restart();
+  var stageBox = document.querySelector('.stage');
+  if (stageBox) {
+    stageBox.addEventListener('pointerenter', function(){ clearInterval(timer); });
+    stageBox.addEventListener('pointerleave', restart);
+    stageBox.addEventListener('focusin', function(){ clearInterval(timer); });
+    stageBox.addEventListener('focusout', restart);
+    stageBox.addEventListener('keydown', function(e){
+      if (e.key === 'ArrowLeft') show(index - 1, true);
+      if (e.key === 'ArrowRight') show(index + 1, true);
+    });
+  }
+  var prev = document.getElementById('show-prev'), nextBtn = document.getElementById('show-next');
+  if (prev) prev.addEventListener('click', function(){ show(index - 1, true); });
+  if (nextBtn) nextBtn.addEventListener('click', function(){ show(index + 1, true); });
+  var heroTour = document.getElementById('hero-tour');
+  if (heroTour) heroTour.addEventListener('click', function(){
+    show(1, true);
+    var box = document.querySelector('.stage');
+    if (box) box.scrollIntoView({ behavior: reduce ? 'auto' : 'smooth', block: 'center' });
+  });
+
+  /* idle rest slider */
+  var sleep = document.getElementById('sleep-slider');
+  var sleepState = document.getElementById('sleep-state');
+  var sleepText = document.getElementById('sleep-state-text');
+  var sleepTime = document.getElementById('sleep-time');
+  var sleepNote = document.getElementById('sleep-note');
+  function updateSleep(){
+    if (!sleep) return;
+    var t = parseFloat(sleep.value);
+    if (sleepTime) sleepTime.textContent = t.toFixed(1) + ' s hidden';
+    var state = 'Low memory', cls = 'warm', note = "A hidden tab drops to WebView2's low memory target at once. Unfocus Alice and every tab rests immediately.";
+    if (t >= 8) {
+      state = 'Tab sleeping'; cls = 'cool';
+      note = 'Hidden tab scripts are suspended after 8 seconds, so timers and animations stop. Unfocused or minimized, all tabs rest at once.';
+    }
+    if (sleepText) sleepText.textContent = state;
+    if (sleepState) sleepState.className = 'sleep-state ' + cls;
+    if (sleepNote) sleepNote.textContent = note;
+  }
+  if (sleep) { sleep.addEventListener('input', updateSleep); updateSleep(); }
+
+  /* platform detection */
   var RELEASE_BASE = 'https://github.com/fuvji/alice/releases/latest/download/';
   var RELEASE_PAGE = 'https://github.com/fuvji/alice/releases/latest';
-  var RELEASE_FILES = [
-    { name: 'Alice-Setup.exe', note: 'setup' },
-    { name: 'Alice-Portable.exe', note: 'portable' },
-    { name: 'Alice-Portable.zip', note: 'zip + CLI' },
-    { name: 'alice-cli.exe', note: 'audit CLI' },
-    { name: 'SHA256SUMS.txt', note: 'checksums' }
-  ];
-  var NAMES = {
-    windows: { name: 'Windows', lines: BUILD_LINES },
-    macos:   { name: 'macOS',   lines: BUILD_LINES },
-    linux:   { name: 'Linux',   lines: BUILD_LINES },
-    steamos: { name: 'SteamOS', lines: BUILD_LINES }
+  var BUILD_LINES = ['git clone https://github.com/fuvji/alice', 'cd alice', './scripts/build.sh release'];
+  var OS = {
+    windows: { name: 'Windows', label: 'windows x64', panel: 'windows', primary: 'Alice-Setup.exe', primaryText: 'Download Alice-Setup.exe', files: ['Alice-Setup.exe','Alice-Portable.exe','Alice-Portable.zip','alice-cli.exe','SHA256SUMS.txt'] },
+    macos:   { name: 'macOS', label: 'macOS', panel: 'macos', primary: 'Alice-macOS-arm64.zip', primaryText: 'Download Alice-macOS-arm64.zip', files: ['Alice-macOS-arm64.zip','Alice-macOS-x64.zip','SHA256SUMS.txt'] },
+    linux:   { name: 'Linux', label: 'Linux x86_64', panel: 'linux', primary: 'Alice-Linux-x86_64.tar.gz', primaryText: 'Download Alice-Linux-x86_64.tar.gz', files: ['Alice-Linux-x86_64.tar.gz','SHA256SUMS.txt'] },
+    steamos: { name: 'SteamOS', label: 'SteamOS x86_64', panel: 'linux', primary: 'Alice-Linux-x86_64.tar.gz', primaryText: 'Download Alice-Linux-x86_64.tar.gz', files: ['Alice-Linux-x86_64.tar.gz','SHA256SUMS.txt'] }
   };
-  var current = 'windows';
-  var arch = 'x86_64';
+  var current = 'windows', arch = 'x86_64', detectedBy = 'user agent';
 
-  function appendLines(body, lines){
-    body.textContent = '';
-    lines.forEach(function(line, index){
-      if (index) body.appendChild(document.createElement('br'));
-      body.appendChild(document.createTextNode(line));
+  function selectOS(os, source){
+    if (!OS[os]) os = 'windows';
+    current = os;
+    var info = OS[os];
+    var panel = info.panel;
+    document.querySelectorAll('.os-tab').forEach(function(tab){
+      tab.setAttribute('aria-selected', tab.dataset.os === os ? 'true' : 'false');
     });
-  }
-
-  function appendDownloads(body){
-    body.textContent = '';
-    RELEASE_FILES.forEach(function(file){
-      var link = document.createElement('a');
-      link.href = RELEASE_BASE + file.name;
-      link.rel = 'noopener';
-      link.appendChild(document.createTextNode(file.name));
-      var note = document.createElement('span');
-      note.textContent = file.note;
-      link.appendChild(note);
-      body.appendChild(link);
+    document.querySelectorAll('.os-panel').forEach(function(el){
+      el.classList.toggle('active', el.dataset.panel === panel);
     });
-  }
-
-  function applyPlatform(os, source){
-    current = NAMES[os] ? os : 'windows';
     document.querySelectorAll('.plat').forEach(function(card){
-      card.classList.toggle('detected', card.dataset.os === current);
+      card.classList.toggle('detected', card.dataset.os === os);
     });
-    var name = NAMES[current].name;
     var detected = document.getElementById('detected-copy');
-    var button = document.getElementById('download-button');
-    var title = document.getElementById('download-title');
-    var copy = document.getElementById('download-copy');
-    var body = document.getElementById('cmd-body');
-    var label = document.getElementById('cmd-label');
+    if (detected) detected.textContent = info.label + ' · ' + arch + ' detected' + (source ? ' · ' + source : '');
     var hero = document.getElementById('hero-download');
-    var links = document.getElementById('dl-links');
-    var copyBuild = document.getElementById('copy-command');
-    var isWindows = current === 'windows';
-    var canInstall = isWindows && arch === 'x86_64';
-    if (detected) detected.textContent = name + ' · ' + arch + ' detected' + (source ? ' · ' + source : '');
-    if (button) {
-      button.textContent = canInstall ? 'Download Alice-Setup.exe' : (isWindows ? 'Windows x64 release' : 'Windows release · GitHub');
-      button.href = canInstall ? RELEASE_BASE + 'Alice-Setup.exe' : RELEASE_PAGE;
-    }
     if (hero) {
-      hero.textContent = canInstall ? 'Get alice for Windows' : 'Get alice for ' + name;
-      hero.href = canInstall ? RELEASE_BASE + 'Alice-Setup.exe' : '#download';
+      hero.textContent = 'Get Alice for ' + info.name;
+      hero.href = RELEASE_BASE + info.primary;
+      hero.setAttribute('download', info.primary);
     }
-    if (title) title.innerHTML = 'Take the quiet<br>with you.';
-    if (links) links.style.display = canInstall ? '' : 'none';
-    if (label) label.textContent = canInstall ? 'windows x64 · release files' : 'build for ' + name.toLowerCase() + ' · ' + arch;
-    if (body) {
-      if (canInstall) appendDownloads(body);
-      else appendLines(body, NAMES[current].lines);
-    }
-    if (copyBuild) copyBuild.textContent = canInstall ? 'Copy build command' : 'Copy command';
-    if (copy) {
-      copy.textContent = canInstall
-        ? 'Download the per-user setup (Start Menu and Desktop shortcuts, uninstaller) or the single-file portable app. Every release also ships the CLI and SHA-256 checksums; Alice needs the Microsoft Edge WebView2 Runtime that ships with Windows 10 and 11.'
-        : (isWindows
-          ? 'Prebuilt downloads are Windows x64 today; this device reports ' + arch + '. The portable engine and CLI build from source with the command shown.'
-          : 'Prebuilt downloads are Windows x64 today. The portable engine and CLI build with this command on this platform; releases hold the Windows setup, portable app, CLI and checksums.');
+    if (os === 'macos') {
+      var primary = arch === 'arm64' ? 'Alice-macOS-arm64.zip' : 'Alice-macOS-x64.zip';
+      var macButton = document.querySelector('#panel-macos .dl-primary');
+      if (macButton) { macButton.textContent = 'Download ' + primary; macButton.href = RELEASE_BASE + primary; }
+      var armLink = document.getElementById('mac-arm-link');
+      var x64Link = document.getElementById('mac-x64-link');
+      if (armLink) armLink.classList.toggle('primary-link', primary === 'Alice-macOS-arm64.zip');
+      if (x64Link) x64Link.classList.toggle('primary-link', primary === 'Alice-macOS-x64.zip');
     }
   }
-
-  function platformFromUserAgent(){
+  function detectOS(){
     var platform = (navigator.userAgentData && navigator.userAgentData.platform) || navigator.platform || '';
     var ua = navigator.userAgent || '';
     if (/steamos|valve/i.test(ua)) return 'steamos';
@@ -867,36 +954,35 @@
     if (/win/i.test(platform) || /Windows/i.test(ua)) return 'windows';
     return 'windows';
   }
-
-  applyPlatform(platformFromUserAgent(), 'user agent');
+  var initialOS = detectOS();
+  if (initialOS === 'macos') arch = 'arm64';
+  selectOS(initialOS, 'user agent');
   if (navigator.userAgentData && navigator.userAgentData.getHighEntropyValues) {
     navigator.userAgentData.getHighEntropyValues(['architecture','bitness']).then(function(values){
       var a = (values.architecture || '').toLowerCase();
       if (a === 'arm') arch = 'arm64';
       else if (a === 'x86') arch = values.bitness === '64' ? 'x86_64' : 'x86';
-      applyPlatform(current, 'user agent');
+      selectOS(current, 'user agent');
     }).catch(function(){});
   }
-  document.querySelectorAll('.plat:not([data-os="windows"]) code').forEach(function(code){
-    var os = code.closest('.plat').dataset.os;
-    code.textContent = NAMES[os].lines[NAMES[os].lines.length - 1];
-  });
 
-  // Manual platform switch, for a download chosen on someone else's behalf.
+  /* OS tabs, cards, copy */
+  document.querySelectorAll('.os-tab').forEach(function(tab){
+    tab.addEventListener('click', function(){ selectOS(tab.dataset.os, 'selected'); });
+  });
   document.querySelectorAll('.plat').forEach(function(card){
-    card.addEventListener('click', function(){ applyPlatform(card.dataset.os, 'selected'); });
-    card.setAttribute('role', 'button');
-    card.setAttribute('tabindex', '0');
-    card.addEventListener('keydown', function(e){
-      if (e.key === 'Enter' || e.key === ' ') { e.preventDefault(); applyPlatform(card.dataset.os, 'selected'); }
+    card.addEventListener('click', function(){
+      selectOS(card.dataset.os, 'selected');
+      var target = document.getElementById('download');
+      if (target) target.scrollIntoView({ behavior: reduce ? 'auto' : 'smooth', block: 'start' });
     });
   });
-
   var copyButton = document.getElementById('copy-command');
+  var buildCmd = document.getElementById('build-cmd');
   if (copyButton) {
     copyButton.addEventListener('click', function(){
-      var text = NAMES[current].lines.join('\n');
-      var done = function(){ copyButton.textContent = 'Copied'; setTimeout(function(){ copyButton.textContent = 'Copy command'; }, 1600); };
+      var text = BUILD_LINES.join('\n');
+      var done = function(){ copyButton.textContent = 'Copied'; setTimeout(function(){ copyButton.textContent = 'Copy build command'; }, 1600); };
       if (navigator.clipboard && navigator.clipboard.writeText) {
         navigator.clipboard.writeText(text).then(done, function(){});
       } else {

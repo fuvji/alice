@@ -22,8 +22,12 @@ New-Item -ItemType Directory -Path $data | Out-Null
 
 $oldDataDir = $env:ALICE_DATA_DIR
 $oldTrace = $env:ALICE_TRACE
+$oldNoRest = $env:ALICE_NO_REST
 $env:ALICE_DATA_DIR = $data
 $env:ALICE_TRACE = "1"
+# The unattended test window is never foreground, so keep the idle governor
+# from resting before the fixture's scripted link click runs.
+$env:ALICE_NO_REST = "1"
 $uri = "file:///" + ($fixture -replace '\\', '/')
 $app = $null
 $failed = $false
@@ -77,6 +81,11 @@ finally {
         Remove-Item Env:ALICE_TRACE -ErrorAction SilentlyContinue
     } else {
         $env:ALICE_TRACE = $oldTrace
+    }
+    if ($null -eq $oldNoRest) {
+        Remove-Item Env:ALICE_NO_REST -ErrorAction SilentlyContinue
+    } else {
+        $env:ALICE_NO_REST = $oldNoRest
     }
     # WebView2 child processes can hold files for a moment after the app exits.
     for ($try = 0; $try -lt 10 -and (Test-Path $data); $try++) {
