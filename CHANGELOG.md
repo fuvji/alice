@@ -1,6 +1,6 @@
 # Changelog
 
-## Alice 1.1.8 (Borealis)
+## Alice 1.1.8 (Aurora)
 
 ### YouTube video ads blocked
 - **First-party ad endpoints refused:** host lists cannot stop YouTube's own ad URLs, so `Session::intercept` now refuses `/youtubei/v1/player/ad_break`, `/api/stats/ads`, `/get_midroll_info`, `/pagead` and `/pagead/...` for non-document requests on `youtube.com`, `youtube-nocookie.com` and `youtubei.googleapis.com` while **Block ads** is on. Top-level navigation, `/youtubei/v1/player`, `/youtubei/v1/next` and `/watch` stay allowed. Added `blocks_youtube_ad_endpoints_but_not_player_or_watch`.
