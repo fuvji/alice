@@ -48,7 +48,7 @@ function makeXhr() {
 
 function boot(host, fetchImpl) {
   const win = { fetch: fetchImpl, XMLHttpRequest: makeXhr() };
-  const location = { hostname: host, href: 'https://' + host + '/watch?v=abc' };
+  const location = { hostname: host, href: 'https://' + host + '/' };
   const mount = new Function(
     'window',
     'location',
@@ -173,7 +173,8 @@ check(
 );
 
 const external = await win.fetch(new URL('https://example.com/api'));
-check('URL object external untouched', 'adPlacements' in (await external.json()));
+const externalBody = nativeParse(await external.text());
+check('URL object external untouched', 'adPlacements' in externalBody);
 
 const xhr = new win.XMLHttpRequest();
 xhr.open('POST', '/youtubei/v1/player?key=1');
