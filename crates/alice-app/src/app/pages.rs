@@ -9,6 +9,10 @@ use alice_core::SearchEngine;
 
 use super::App;
 
+/// Runs on every YouTube document before the page scripts and removes ad
+/// breaks from player responses and inline bootstrap data.
+pub(super) const YOUTUBE_AD_SCRIPT: &str = include_str!("../../assets/youtube-ads.js");
+
 const ALICE_MARK: &str = r#"<svg viewBox="4 6 22 22" aria-hidden="true"><path d="M6 25c1.4-9.4 6.4-15 11.4-15 3.4 0 5.4 2.3 5.4 5.6 0 4.8-3.9 9-8.8 9" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round"/><circle cx="22.6" cy="9.2" r="1.8" fill="currentColor"/></svg>"#;
 
 pub(super) const FIND_SCRIPT: &str = r#"

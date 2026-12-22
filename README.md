@@ -2,7 +2,7 @@
 
 **The quiet browser.** A Rust policy engine plus a native Windows window that upgrades, strips and filters every request before it leaves the machine.
 
-`alice-core 1.1.7` · codename **Aurora** · Windows native app · macOS/Linux/SteamOS launcher + CLI · [live site](https://alice-nb1tvs.freebuff.site)
+`alice-core 1.1.8` · codename **Borealis** · Windows native app · macOS/Linux/SteamOS launcher + CLI · [live site](https://alice-nb1tvs.freebuff.site)
 
 ## Pieces
 
@@ -11,6 +11,12 @@
 | `alice-core` | Zero-dependency engine: URL parse, DuckDuckGo-only omnibox, tracking strip, 102,725-host filter, header plan, storage partition, bounded cache. |
 | `alice-app` | Native Windows app: Win32 frame, Helium Compact single-row chrome, tabs, address field, bookmarks, settings, raw WebView2 host, auto-updater. Windows-only. |
 | `alice-shell` | `alice` CLI/launcher: audit, self-check, stats; opens a Chromium-family app window with a disposable profile on macOS/Linux (system browser fallback). |
+
+## What changed in 1.1.8
+
+- **YouTube video ads blocked** — host rules cannot stop YouTube's first-party ad traffic, so 1.1.8 adds three layers. The engine refuses first-party ad endpoints (`/youtubei/v1/player/ad_break`, `/api/stats/ads`, `/get_midroll_info`, `/pagead/...`) for subresources while **Block ads** is on. A YouTube-only script is registered with `AddScriptToExecuteOnDocumentCreated` before page scripts run; it wraps `fetch`, `XMLHttpRequest`, `JSON.parse` and the inline `ytInitialPlayerResponse`/`ytInitialData`/`ytInitialReelWatchSequenceResponse` setters, and removes `adPlacements`, `playerAds`, `adSlots`, `adBreakHeartbeatParams` and Shorts ad entries from player JSON. Twenty more plain CSS selectors hide player ad overlays, skip buttons, companion and promoted slots (1,899 site cosmetic rules). The script is only registered while **Block ads** is on; toggling the setting removes or re-adds it per tab and reloads open YouTube tabs so the change applies at once. A 22-case JavaScript harness is committed at `scripts/test-youtube-js.mjs` and runs in `scripts/verify.sh` and CI.
+- **Verified live on YouTube** — baseline 1.1.7 left `adPlacements`, `playerAds` and `adBreakHeartbeatParams` in `ytInitialPlayerResponse`; 1.1.8 removed all three, exposed the wrapped `fetch`/`XMLHttpRequest` and accessor, started the main video at 5.2 s with no ad UI and no `ad-created` player class, and a related-video SPA navigation played normally. A 22-case JavaScript harness covers fetch, URL-object fetches, XHR (JSON and text), `JSON.parse`, inline data, Shorts ad entries, `youtube-nocookie.com` embeds, non-YouTube hosts and non-JSON bodies.
+- **Tests, size and release** — see [CHANGELOG.md](CHANGELOG.md) for the 1.1.8 build sizes, published asset checksums and verification run. Server-stitched ads (SSAI) and changed response shapes are not covered.
 
 ## What changed in 1.1.7
 
@@ -186,13 +192,13 @@ On 1.1.4 with 15 tabs, renderers were 15 processes at 287.8 MB commit (about 19 
 
 ## Tests
 
-`cargo test --workspace --release` — 111 automated tests: 66 core unit, 10 engine integration, 31 native app (Windows), 3 shell, 1 documentation. `alice --self-check` adds 16 in-binary checks against the shipped filter set. Six PowerShell proof scripts drive the live WebView2 app: headers, traffic blocking, find-in-page, tab suspend/resume, cosmetic hiding, and full rest → trim → restore → stay awake (`test-rest-wake.ps1`).
+`cargo test --workspace --release` — 114 automated tests: 67 core unit, 10 engine integration, 33 native app (Windows), 3 shell, 1 documentation; `scripts/test-youtube-js.mjs` adds 22 JavaScript cases for the injected YouTube filter. `alice --self-check` adds 16 in-binary checks against the shipped filter set. Six PowerShell proof scripts drive the live WebView2 app: headers, traffic blocking, find-in-page, tab suspend/resume, cosmetic hiding, and full rest → trim → restore → stay awake (`test-rest-wake.ps1`).
 
 ## Layout
 
 ```
 crates/alice-core/   engine + blocklist asset + alice-bench
-crates/alice-app/    Win32 app, WebView2 host, pages, icons, update.rs
+crates/alice-app/    Win32 app, WebView2 host, pages, icons, update.rs, assets/youtube-ads.js
 crates/alice-shell/  alice CLI, audit, macOS/Linux/SteamOS launcher
 scripts/             build, package, install, package-unix.sh, proof tests, filter update
 site/                single-file dark site with sliders and OS downloads
@@ -203,7 +209,7 @@ docs/                ARCHITECTURE.md · PRIVACY.md · BUILDING.md
 ## Honest limits
 
 - WebView2 does the rendering and owns the cookie jar; Alice is the policy layer and chrome around it.
-- Ad blocking matches 102,725 host rules plus plain CSS cosmetic rules (no scriptlets, path rules, procedural selectors or CNAME uncloaking). EasyList/Privacy lists are refreshed by `scripts/update-filters.sh`.
+- Ad blocking matches 102,725 host rules plus plain CSS cosmetic rules and the built-in YouTube response filter and first-party ad endpoint blocks; server-stitched ads (SSAI) and changed player response shapes may still appear (no general scriptlet engine, path rules, procedural selectors or CNAME uncloaking). EasyList/Privacy lists are refreshed by `scripts/update-filters.sh`.
 - macOS/Linux/SteamOS have no native window host yet: the launcher reuses an installed Chromium-family browser in app mode.
 - Auto-update applies to the installed Windows build only. macOS/Linux users update the archive manually.
 - No account, sync, password manager, download manager, vertical tabs, split view, tab groups or extension support. Not a Tor replacement; no anonymity network or TLS interception.

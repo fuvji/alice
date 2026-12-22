@@ -17,7 +17,7 @@ Alice collects nothing. This page lists what leaves the machine.
 
 ## Request policy
 
-Every request is: (1) upgraded to HTTPS, (2) stripped of tracking parameters, (3) matched against 102,725 ad/tracker/telemetry hosts, (4) header-shaped. Documents pass ad rules so deliberate navigation lands; telemetry is blocked at all types. On Windows, WebView2 runs with background networking, component updates, crash upload, pings, field trials, sync, Privacy Sandbox, ad topics, attribution, Edge identity/shopping/on-ramp and SmartScreen checks disabled, plus dark mode and `en-US`. Full switch list: [ARCHITECTURE.md](ARCHITECTURE.md).
+Every request is: (1) upgraded to HTTPS, (2) stripped of tracking parameters, (3) matched against 102,725 ad/tracker/telemetry hosts, (4) header-shaped. Documents pass ad rules so deliberate navigation lands; telemetry is blocked at all types. On YouTube, while **Block ads** is on, Alice also refuses first-party ad endpoints and runs a local script before page scripts that removes ad breaks from player responses and inline data; the script adds no network requests and no identifiers. On Windows, WebView2 runs with background networking, component updates, crash upload, pings, field trials, sync, Privacy Sandbox, ad topics, attribution, Edge identity/shopping/on-ramp and SmartScreen checks disabled, plus dark mode and `en-US`. Full switch list: [ARCHITECTURE.md](ARCHITECTURE.md).
 
 ## Network calls Alice itself makes
 
@@ -38,4 +38,4 @@ Every request is: (1) upgraded to HTTPS, (2) stripped of tracking parameters, (3
 
 ## Limits
 
-Alice is not Tor. It does not hide your IP from sites, does not spoof canvas/WebGL/fonts/timezone, and relies on WebView2's process isolation. Windows builds are not code-signed yet; the signing options and the repository hook are in [CODE_SIGNING.md](CODE_SIGNING.md).
+Alice is not Tor. It does not hide your IP from sites, does not spoof canvas/WebGL/fonts/timezone, and relies on WebView2's process isolation. The YouTube filter removes client-delivered ad breaks from player JSON; server-stitched ads (SSAI) and changed response shapes are not covered. Windows builds are not code-signed yet; the signing options and the repository hook are in [CODE_SIGNING.md](CODE_SIGNING.md).

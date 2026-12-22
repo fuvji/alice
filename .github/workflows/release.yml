@@ -23,6 +23,9 @@ jobs:
       - uses: dtolnay/rust-toolchain@stable
       - uses: Swatinem/rust-cache@v2
 
+      - name: YouTube ad script
+        run: node scripts/test-youtube-js.mjs
+
       - name: Test
         run: cargo test --workspace --release
 

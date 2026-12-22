@@ -17,6 +17,29 @@ use crate::filter::{BlockReason, FilterEngine, FilterStats, ResourceType, Verdic
 use crate::privacy::{self, HeaderPlan};
 use crate::url::Url;
 
+/// First-party YouTube paths that serve ad breaks, ad stats and mid-roll ad
+/// info. Only subresources are blocked; a top-level navigation is left alone.
+fn is_youtube_ad_request(url: &Url, resource: ResourceType) -> bool {
+    if resource == ResourceType::Document {
+        return false;
+    }
+    let host: &str = &url.host;
+    let youtube = host == "youtube.com"
+        || host.ends_with(".youtube.com")
+        || host == "youtubei.googleapis.com"
+        || host == "youtube-nocookie.com"
+        || host.ends_with(".youtube-nocookie.com");
+    if !youtube {
+        return false;
+    }
+    let path = url.path();
+    path == "/youtubei/v1/player/ad_break"
+        || path == "/api/stats/ads"
+        || path == "/get_midroll_info"
+        || path == "/pagead"
+        || path.starts_with("/pagead/")
+}
+
 /// User-facing switches. `Settings::strict()` is the shipping default.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Settings {
@@ -272,7 +295,11 @@ impl Session {
         }
 
         let verdict = if self.settings.block_ads {
-            self.filter().decide(&target.host, resource)
+            if is_youtube_ad_request(&target, resource) {
+                Verdict::Block(BlockReason::Ad)
+            } else {
+                self.filter().decide(&target.host, resource)
+            }
         } else {
             Verdict::Allow
         };
@@ -410,6 +437,49 @@ mod tests {
         let telemetry = Url::parse("https://incoming.telemetry.mozilla.org/x").unwrap();
         assert!(s
             .intercept(&telemetry, ResourceType::Xhr, Some("news.example"))
+            .is_blocked());
+    }
+
+    #[test]
+    fn blocks_youtube_ad_endpoints_but_not_player_or_watch() {
+        let mut s = strict();
+        for raw in [
+            "https://www.youtube.com/youtubei/v1/player/ad_break?x=1",
+            "https://www.youtube.com/api/stats/ads?ad=1",
+            "https://www.youtube.com/get_midroll_info?x=1",
+            "https://www.youtube.com/pagead/adview?ai=1",
+            "https://youtubei.googleapis.com/youtubei/v1/player/ad_break",
+            "https://www.youtube-nocookie.com/pagead/x",
+        ] {
+            let url = Url::parse(raw).unwrap();
+            assert!(
+                s.intercept(&url, ResourceType::Xhr, Some("youtube.com"))
+                    .is_blocked(),
+                "expected ad endpoint to be blocked: {raw}"
+            );
+        }
+        for raw in [
+            "https://www.youtube.com/youtubei/v1/player?key=1",
+            "https://www.youtube.com/youtubei/v1/next",
+            "https://www.youtube.com/watch?v=abc",
+            "https://www.youtube.com/",
+            "https://notyoutube.com/api/stats/ads",
+        ] {
+            let url = Url::parse(raw).unwrap();
+            assert!(
+                !s.intercept(&url, ResourceType::Xhr, Some("youtube.com"))
+                    .is_blocked(),
+                "expected normal request to pass: {raw}"
+            );
+        }
+        let document = Url::parse("https://www.youtube.com/pagead/adview?ai=1").unwrap();
+        assert!(!s
+            .intercept(&document, ResourceType::Document, None)
+            .is_blocked());
+        let mut off = Session::with_filter(Settings::off(), FilterEngine::from_text(""));
+        let ad = Url::parse("https://www.youtube.com/api/stats/ads").unwrap();
+        assert!(!off
+            .intercept(&ad, ResourceType::Xhr, Some("youtube.com"))
             .is_blocked());
     }
 

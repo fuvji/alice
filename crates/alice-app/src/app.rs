@@ -29,7 +29,10 @@ use check::Check;
 mod bookmark_ui;
 mod menu;
 mod pages;
-use pages::{blocked_html, cosmetic_script, internal_page_html, new_tab_html, FIND_SCRIPT};
+use pages::{
+    blocked_html, cosmetic_script, internal_page_html, new_tab_html, FIND_SCRIPT,
+    YOUTUBE_AD_SCRIPT,
+};
 
 const GW_OWNER: u32 = 4;
 const LOADER: &[u8] = include_bytes!("../../../runtime/WebView2Loader.dll");
@@ -179,6 +182,13 @@ struct Tab {
     audible: bool,
     /// The whole view is muted (ICoreWebView2_8 IsMuted).
     muted: bool,
+    /// WebView2 id of the registered YouTube ad script, empty when none.
+    ad_script_id: String,
+    /// Increments for every new controller so late callbacks cannot attach an
+    /// old script id to a rebuilt tab.
+    ad_script_gen: u64,
+    /// Reload the tab once a pending script registration completes.
+    ad_reload_pending: bool,
 }
 
 impl Tab {
@@ -1158,6 +1168,145 @@ fn internal_title(page: &str) -> &'static str {
     }
 }
 
+unsafe fn copy_wide(ptr: *const u16) -> String {
+    if ptr.is_null() {
+        return String::new();
+    }
+    let mut len = 0usize;
+    while unsafe { *ptr.add(len) } != 0 {
+        len += 1;
+    }
+    String::from_utf16_lossy(unsafe { std::slice::from_raw_parts(ptr, len) })
+}
+
+fn is_youtube_host(host: &str) -> bool {
+    host == "youtube.com"
+        || host.ends_with(".youtube.com")
+        || host == "youtube-nocookie.com"
+        || host.ends_with(".youtube-nocookie.com")
+}
+
+unsafe extern "system" fn on_ad_script(
+    app_ptr: *mut c_void,
+    tag: usize,
+    generation: u64,
+    hr: i32,
+    id: *const u16,
+) {
+    if app_ptr.is_null() {
+        return;
+    }
+    if hr < 0 {
+        log(&format!(
+            "ad script registration failed for tab {tag} (0x{:08X})",
+            hr as u32
+        ));
+        return;
+    }
+    let id = unsafe { copy_wide(id) };
+    if id.is_empty() {
+        return;
+    }
+    let app = unsafe { &mut *(app_ptr as *mut App) };
+    let Some(index) = tab_index(app, tag) else {
+        return;
+    };
+    let core = app.tabs[index].core;
+    if core.is_null() || app.tabs[index].ad_script_gen != generation {
+        return;
+    }
+    if !app.settings.block_ads {
+        // The toggle changed while registration was in flight.
+        app.tabs[index].ad_script_id.clear();
+        app.tabs[index].ad_reload_pending = false;
+        let removed = unsafe { webview2::core_remove_document_script(core, &id) };
+        if removed < 0 {
+            log(&format!(
+                "ad script removal failed for tab {tag} (0x{:08X})",
+                removed as u32
+            ));
+        }
+        return;
+    }
+    if app.tabs[index].ad_script_id.is_empty() {
+        app.tabs[index].ad_script_id = id;
+        log(&format!("ad script active · tab {tag}"));
+    } else {
+        // A registration raced an earlier one; drop the duplicate so no
+        // active script is left without a tracked id.
+        let removed = unsafe { webview2::core_remove_document_script(core, &id) };
+        if removed < 0 {
+            log(&format!(
+                "ad script duplicate cleanup failed for tab {tag} (0x{:08X})",
+                removed as u32
+            ));
+        }
+    }
+    if app.tabs[index].ad_reload_pending {
+        app.tabs[index].ad_reload_pending = false;
+        unsafe {
+            webview2::core_reload(core);
+        }
+        log(&format!("ad script toggle reload · tab {tag}"));
+    }
+}
+
+/// Add or remove the YouTube ad script for the current block-ads setting.
+/// Open YouTube tabs reload so the new setting applies to the current page at
+/// once; other tabs only need the registration for future navigations.
+unsafe fn sync_ad_scripts(app: &mut App) {
+    let enabled = app.settings.block_ads;
+    let app_ptr = app as *mut App as *mut c_void;
+    for index in 0..app.tabs.len() {
+        let core = app.tabs[index].core;
+        if core.is_null() {
+            continue;
+        }
+        let id = app.tabs[index].ad_script_id.clone();
+        let tag = app.tabs[index].id;
+        let generation = app.tabs[index].ad_script_gen;
+        let youtube = is_youtube_host(&app.tabs[index].host);
+        if enabled {
+            if id.is_empty() {
+                if youtube {
+                    app.tabs[index].ad_reload_pending = true;
+                }
+                unsafe {
+                    webview2::core_add_document_script(
+                        core,
+                        YOUTUBE_AD_SCRIPT,
+                        app_ptr,
+                        tag,
+                        generation,
+                        on_ad_script,
+                    );
+                }
+            } else if youtube {
+                unsafe {
+                    webview2::core_reload(core);
+                }
+            }
+        } else {
+            app.tabs[index].ad_reload_pending = false;
+            if !id.is_empty() {
+                app.tabs[index].ad_script_id.clear();
+                let removed = unsafe { webview2::core_remove_document_script(core, &id) };
+                if removed < 0 {
+                    log(&format!(
+                        "ad script removal failed for tab {tag} (0x{:08X})",
+                        removed as u32
+                    ));
+                }
+            }
+            if youtube {
+                unsafe {
+                    webview2::core_reload(core);
+                }
+            }
+        }
+    }
+}
+
 /// Apply a toggle or action from the settings page. The click cancels the
 /// navigation and re-renders the internal page in place, so the settings tab
 /// never turns into a failed `alice:` load.
@@ -1166,6 +1315,7 @@ unsafe fn apply_settings_command(app: &mut App, index: usize, uri: &str) {
         return;
     };
     let (action, value) = query.split_once('=').unwrap_or((query, ""));
+    let ads_toggled = action == "toggle" && value == "block_ads";
     if action == "action" {
         match value {
             "default" => {
@@ -1202,6 +1352,9 @@ unsafe fn apply_settings_command(app: &mut App, index: usize, uri: &str) {
         if let Some(url) = Url::parse(&app.tabs[active].url) {
             app.session.set_top_level(&url.host.to_string());
         }
+    }
+    if ads_toggled {
+        sync_ad_scripts(app);
     }
     refresh_internal_page(app, index, "alice:settings");
 }
@@ -2495,6 +2648,9 @@ unsafe fn new_tab(app: &mut App, url: String, activate: bool) -> usize {
         rebuilding: false,
         audible: false,
         muted: false,
+        ad_script_id: String::new(),
+        ad_script_gen: 0,
+        ad_reload_pending: false,
     });
     if id == 1 {
         boot_mark("tab_opened");
@@ -2647,6 +2803,9 @@ unsafe fn release_tab_view(tab: &mut Tab) {
     tab.sleep_since = None;
     tab.rebuilding = false;
     tab.discarded = true;
+    tab.ad_script_id.clear();
+    tab.ad_script_gen = tab.ad_script_gen.wrapping_add(1);
+    tab.ad_reload_pending = false;
     tab.audible = false;
     // Keep tab.muted so a muted tab stays muted after its view is rebuilt.
     log(&format!("tab {} released", tab.id));
@@ -3841,6 +4000,23 @@ unsafe extern "system" fn controller_created(
             webview2::com_release(settings);
         }
 
+        // Register the YouTube response filter before the first navigation so
+        // it runs before any page script on the initial document too.
+        app.tabs[index].ad_script_gen = app.tabs[index].ad_script_gen.wrapping_add(1);
+        let script_gen = app.tabs[index].ad_script_gen;
+        app.tabs[index].ad_script_id.clear();
+        app.tabs[index].ad_reload_pending = false;
+        if app.settings.block_ads {
+            webview2::core_add_document_script(
+                core,
+                YOUTUBE_AD_SCRIPT,
+                app_ptr,
+                tag,
+                script_gen,
+                on_ad_script,
+            );
+        }
+
         for kind in [
             webview2::EVENT_NAVIGATION_STARTING,
             webview2::EVENT_SOURCE_CHANGED,
@@ -4296,6 +4472,42 @@ mod tests {
             rebuilding: false,
             audible: false,
             muted: false,
+            ad_script_id: String::new(),
+            ad_script_gen: 0,
+            ad_reload_pending: false,
+        }
+    }
+
+    #[test]
+    fn youtube_hosts_recognized_for_ad_script_toggle() {
+        for host in [
+            "youtube.com",
+            "www.youtube.com",
+            "m.youtube.com",
+            "music.youtube.com",
+            "www.youtube-nocookie.com",
+        ] {
+            assert!(is_youtube_host(host), "expected YouTube host: {host}");
+        }
+        for host in ["notyoutube.com", "youtu.be", "example.com", ""] {
+            assert!(!is_youtube_host(host), "expected non-YouTube host: {host}");
+        }
+    }
+
+    #[test]
+    fn youtube_ad_script_targets_youtube_and_removes_ad_keys() {
+        for needle in [
+            "youtube\\.com",
+            "youtube-nocookie",
+            "adPlacements",
+            "playerAds",
+            "adSlots",
+            "adBreakHeartbeatParams",
+            "ytInitialPlayerResponse",
+            "XMLHttpRequest",
+            "window.fetch",
+        ] {
+            assert!(YOUTUBE_AD_SCRIPT.contains(needle), "missing {needle}");
         }
     }
 

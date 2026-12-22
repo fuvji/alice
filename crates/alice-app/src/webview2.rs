@@ -71,6 +71,8 @@ pub type EventCallback = unsafe extern "system" fn(
 );
 pub type SuspendCallback =
     unsafe extern "system" fn(app: *mut c_void, tag: usize, suspended: bool);
+pub type ScriptCallback =
+    unsafe extern "system" fn(app: *mut c_void, tag: usize, generation: u64, hr: Hr, id: *const u16);
 
 pub const EVENT_NAVIGATION_STARTING: u32 = 1;
 pub const EVENT_SOURCE_CHANGED: u32 = 2;
@@ -260,8 +262,13 @@ pub struct CoreVtbl {
     pub _remove_permission_requested: *const c_void,
     pub _add_process_failed: *const c_void,
     pub _remove_process_failed: *const c_void,
-    pub _add_script_to_execute: *const c_void,
-    pub _remove_script_to_execute: *const c_void,
+    pub add_script_to_execute: unsafe extern "system" fn(
+        *mut c_void,
+        *const u16,
+        *mut ScriptHandler,
+    ) -> Hr,
+    pub remove_script_to_execute:
+        unsafe extern "system" fn(*mut c_void, *const u16) -> Hr,
     pub execute_script: unsafe extern "system" fn(*mut c_void, *const u16, *mut c_void) -> Hr,
     pub _capture_preview: *const c_void,
     pub reload: unsafe extern "system" fn(*mut c_void) -> Hr,
@@ -408,6 +415,25 @@ pub struct SuspendHandler {
 }
 
 #[repr(C)]
+pub struct ScriptHandlerVtbl {
+    pub query_interface:
+        unsafe extern "system" fn(*mut ScriptHandler, *const c_void, *mut *mut c_void) -> Hr,
+    pub add_ref: unsafe extern "system" fn(*mut ScriptHandler) -> u32,
+    pub release: unsafe extern "system" fn(*mut ScriptHandler) -> u32,
+    pub invoke: unsafe extern "system" fn(*mut ScriptHandler, Hr, *const u16) -> Hr,
+}
+
+#[repr(C)]
+pub struct ScriptHandler {
+    pub vtbl: *const ScriptHandlerVtbl,
+    pub refs: u32,
+    pub app: *mut c_void,
+    pub tag: usize,
+    pub generation: u64,
+    pub callback: ScriptCallback,
+}
+
+#[repr(C)]
 pub struct AccelArgsVtbl {
     pub query_interface: *const c_void,
     pub add_ref: *const c_void,
@@ -460,6 +486,13 @@ static SUSPEND_VTBL: SuspendHandlerVtbl = SuspendHandlerVtbl {
     add_ref: suspend_add_ref,
     release: suspend_release,
     invoke: suspend_invoke,
+};
+
+static SCRIPT_VTBL: ScriptHandlerVtbl = ScriptHandlerVtbl {
+    query_interface: script_qi,
+    add_ref: script_add_ref,
+    release: script_release,
+    invoke: script_invoke,
 };
 
 unsafe extern "system" fn env_options_qi(
@@ -615,6 +648,51 @@ unsafe extern "system" fn suspend_invoke(this: *mut SuspendHandler, hr: Hr, ok: 
     unsafe {
         let callback = (*this).callback;
         callback((*this).app, (*this).tag, hr >= 0 && ok != 0);
+    }
+    S_OK
+}
+
+unsafe extern "system" fn script_qi(
+    this: *mut ScriptHandler,
+    _iid: *const c_void,
+    out: *mut *mut c_void,
+) -> Hr {
+    if out.is_null() {
+        return E_POINTER;
+    }
+    unsafe {
+        *out = this as *mut c_void;
+        script_add_ref(this);
+    }
+    S_OK
+}
+
+unsafe extern "system" fn script_add_ref(this: *mut ScriptHandler) -> u32 {
+    unsafe {
+        (*this).refs += 1;
+        (*this).refs
+    }
+}
+
+unsafe extern "system" fn script_release(this: *mut ScriptHandler) -> u32 {
+    unsafe {
+        (*this).refs = (*this).refs.saturating_sub(1);
+        let refs = (*this).refs;
+        if refs == 0 {
+            drop(Box::from_raw(this));
+        }
+        refs
+    }
+}
+
+unsafe extern "system" fn script_invoke(
+    this: *mut ScriptHandler,
+    hr: Hr,
+    id: *const u16,
+) -> Hr {
+    unsafe {
+        let callback = (*this).callback;
+        callback((*this).app, (*this).tag, (*this).generation, hr, id);
     }
     S_OK
 }
@@ -975,6 +1053,39 @@ pub unsafe fn core_navigate_to_string(core: *mut c_void, html: &str) -> Hr {
 pub unsafe fn core_execute_script(core: *mut c_void, script: &str) -> Hr {
     let script = crate::win32::wide(script);
     unsafe { (vtbl::<CoreVtbl>(core).execute_script)(core, script.as_ptr(), std::ptr::null_mut()) }
+}
+
+/// Register a script that runs in every new document before page scripts.
+/// The completion handler receives an id that can later remove the script.
+pub unsafe fn core_add_document_script(
+    core: *mut c_void,
+    script: &str,
+    app: *mut c_void,
+    tag: usize,
+    generation: u64,
+    callback: ScriptCallback,
+) -> Hr {
+    let script = crate::win32::wide(script);
+    let handler = Box::into_raw(Box::new(ScriptHandler {
+        vtbl: &SCRIPT_VTBL,
+        refs: 1,
+        app,
+        tag,
+        generation,
+        callback,
+    }));
+    let hr = unsafe {
+        (vtbl::<CoreVtbl>(core).add_script_to_execute)(core, script.as_ptr(), handler)
+    };
+    unsafe {
+        script_release(handler);
+    }
+    hr
+}
+
+pub unsafe fn core_remove_document_script(core: *mut c_void, id: &str) -> Hr {
+    let id = crate::win32::wide(id);
+    unsafe { (vtbl::<CoreVtbl>(core).remove_script_to_execute)(core, id.as_ptr()) }
 }
 
 pub unsafe fn core_reload(core: *mut c_void) {

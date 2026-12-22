@@ -72,7 +72,7 @@ New Tab is inline HTML loaded with `NavigateToString`; no network request render
 
 - Host rules (`||host^`) — 102,725 total (hand-curated plus generated trackers/ads, refreshed 2026-12-22).
 - Strictness: only host-scope rules (`$all`, `$doc`, `$important`, `$third-party`, `$3p`) are kept; path/resource/domain/redirect/CSP/removeparam rules and `@@` exceptions are skipped, not widened.
-- Cosmetic: 12 generic selectors and 1,879 `domain##selector` site rules, plain CSS only (procedural selectors skipped, 512 selectors/host cap, 128 KiB CSS budget, injected after commit).
+- Cosmetic: 12 generic selectors and 1,899 `domain##selector` site rules, plain CSS only (procedural selectors skipped, 512 selectors/host cap, 128 KiB CSS budget, injected after commit).
 - Sections (`! [trackers]`, `! [ads]`, `! [cosmetic-site]`) carry the block reason.
 
 Lookup walks suffixes against a flat map with a two-label gate; no regex or per-request allocation. Document requests pass ad/tracker rules so deliberate navigation works; telemetry is refused at every type. Parsed once per process into a shared `Arc`; measured 110.8 ms for 102,725 hosts.
@@ -80,6 +80,8 @@ Lookup walks suffixes against a flat map with a two-label gate; no regex or per-
 ## WebView2 hardening and interception
 
 `WebResourceRequested(*)` sends every subresource through `Session::intercept`; refused requests receive a synthetic 403 without a connection. Top-level `NavigationStarting` cancels and re-navigates when HTTPS upgrade or tracking removal rewrites the URL; blocked documents get a local policy page. Allowed requests get `DNT: 1`, `Sec-GPC: 1`, all `Sec-CH-*` and `x-client-data` removed, and cross-site `Referer` blanked (Chromium omits it on the wire). `scripts/test-headers.ps1` asserts this on a raw socket.
+
+First-party YouTube ad requests cannot be stopped by host rules, so the engine refuses `youtube.com`, `youtube-nocookie.com` and `youtubei.googleapis.com` ad paths (`/youtubei/v1/player/ad_break`, `/api/stats/ads`, `/get_midroll_info`, `/pagead/...`) for non-document requests when **Block ads** is on. `ICoreWebView2::AddScriptToExecuteOnDocumentCreated` also registers `crates/alice-app/assets/youtube-ads.js` before page scripts run. The script returns on non-YouTube hosts; on YouTube pages it wraps `fetch`, `XMLHttpRequest`, `JSON.parse` and the `ytInitialPlayerResponse`, `ytInitialData` and `ytInitialReelWatchSequenceResponse` setters, and recursively removes `adPlacements`, `playerAds`, `adSlots`, `adBreakHeartbeatParams` and Shorts ad entries. Each registration carries a per-tab controller generation so a late callback cannot attach an old id to a rebuilt tab; duplicate ids are removed at once. The completion-handler id lets the settings toggle remove or re-register the script for each tab, and open YouTube tabs reload so the change applies immediately.
 
 Environment switches disable background networking/mode, component updates, background extensions, crash upload, pings, field trials, sync, domain reliability, phishing lookups, Privacy Sandbox, ad topics, attribution, Edge identity/shopping/on-ramp, and web notifications (`--disable-notifications`); force dark mode; `en-US`; refuse OS SSO. Settings disable web messages, script dialogs, host objects, password autofill, SmartScreen checks; permissions are denied.
 
@@ -121,7 +123,7 @@ Logs from a failed update stay on disk in `<data>/update` (`update.log`, `instal
 ## Limits
 
 - Rendering/cookies come from WebView2 on Windows (or the launcher's browser on macOS/Linux); storage partition is an engine API only.
-- No scriptlets, procedural cosmetic filters, CNAME uncloaking, path-scoped rules, fingerprint spoofing or third-party-cookie policy beyond the opt-in **Erase session data** switch.
+- No general scriptlet engine (only the built-in YouTube response filter), procedural cosmetic filters, CNAME uncloaking, path-scoped rules, fingerprint spoofing or third-party-cookie policy beyond the opt-in **Erase session data** switch.
 - No vertical tabs, split view, tab groups, sync, password manager, download manager, private window or extensions.
 - Windows builds are not code-signed yet ([CODE_SIGNING.md](CODE_SIGNING.md)); no TLS interception; no anonymity network.
 

@@ -20,6 +20,17 @@ echo "== release build =="
 cargo build --release --workspace
 
 echo
+echo
+ echo "== YouTube ad script =="
+ if [ -n "${FREEBUFF_BUN:-}" ] && [ -x "$FREEBUFF_BUN" ]; then
+   "$FREEBUFF_BUN" scripts/test-youtube-js.mjs
+ elif command -v node >/dev/null 2>&1; then
+   node scripts/test-youtube-js.mjs
+ else
+   echo "skipped: Bun or Node is required for the YouTube script harness"
+ fi
+
+echo
 echo "== in-app self-check =="
 ./target/release/alice --self-check
 
