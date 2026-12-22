@@ -2,7 +2,7 @@
 
 **The quiet browser.** A Rust policy engine plus a native Windows window that upgrades, strips and filters every request before it leaves the machine.
 
-`alice-core 1.1.8` · codename **Aurora** · Windows native app · macOS/Linux/SteamOS launcher + CLI · [live site](https://alice-nb1tvs.freebuff.site)
+`alice-core 1.1.9` · codename **Aurora** · Windows native app · macOS/Linux/SteamOS launcher + CLI · [live site](https://alice-nb1tvs.freebuff.site)
 
 ## Pieces
 
@@ -11,6 +11,13 @@
 | `alice-core` | Zero-dependency engine: URL parse, DuckDuckGo-only omnibox, tracking strip, 102,725-host filter, header plan, storage partition, bounded cache. |
 | `alice-app` | Native Windows app: Win32 frame, Helium Compact single-row chrome, tabs, address field, bookmarks, settings, raw WebView2 host, auto-updater. Windows-only. |
 | `alice-shell` | `alice` CLI/launcher: audit, self-check, stats; opens a Chromium-family app window with a disposable profile on macOS/Linux (system browser fallback). |
+
+## What changed in 1.1.9
+
+- **Solid, smooth chrome shapes** — the top search bar and every rounded chrome fill now draw through GDI+ anti-aliased paths (`icons::fill_round_aa`, `icons::pill`) with true circular end caps instead of GDI region fills, so the pill outline is continuous and clean on focused and unfocused fields. The field border is painted inside the field (1 px normal, 2 px accent on focus), so focus changes colour and weight, never geometry. Tabs, toolbar hover buttons, the overflow chip, new-tab button, zoom pill, zoom stepper and bookmark chips use the same anti-aliased fills. Verified live at 96 DPI: unfocused outline, focused accent ring, menu stepper and toolbar pill in normal and enlarged screenshots.
+- **One smart zoom control** — the separate Zoom in, Zoom out and Reset zoom rows are replaced by one **Zoom** row with an inline `− 100% +` stepper. Minus and plus step through 50, 67, 75, 80, 90, 100, 110, 125, 150, 175, 200, 250 and 300%; the menu stays open while stepping, clicking the percentage resets to 100%, and Left/Right zoom while the row is hovered (Enter resets). A compact `− 125% +` pill appears in the toolbar right before Menu only when zoom is not 100%, hides when the bar is too narrow, resets on its percentage, and re-lays out the chrome when zoom changes. Zoom is remembered per tab across tab switches and view rebuilds. Each controller listens to `ZoomFactorChanged`, so Ctrl+wheel inside the page updates the tab, the toolbar pill and the layout on its own (verified live: Ctrl+wheel raised the pill to 125% and zoomed the page); `Ctrl`+`+`/`-`/`0` use the same steps. At the range ends (25% or 500%) a step never reverses direction. Toolbar and menu share one stepper geometry and painter, and the row has its own magnifier-plus icon. Removed the `ZoomIn`/`ZoomOut` icons and two menu rows.
+- **Debloat and size** — `runtime/alice.ico` now stores the 64 px and 128 px frames as PNG as well as 256 px (16–48 px stay 32-bit DIB): the icon drops from 116,768 to 36,628 bytes (−80,140). `alice-app.exe` is **3,282,432 bytes**, down 70,144 bytes (−2.1%) from 1.1.8's 3,352,576 with the new chrome code included. Bookmark hit testing stores only the index and rect per chip instead of cloning the label and host on every paint. Tried `opt-level = "z"` for a further 33,792-byte exe cut, but it made engine benchmarks about twice as slow (URL parse 572 → 915 ns, filter decision 58 → 116 ns, intercept 557 → 1,132 ns), so `opt-level = "s"` stays. Engine bench on this build: bundled parse 100.94 ms, URL parse 556.1 ns, blocked host 58.6 ns, clean host 41.6 ns, intercept rewritten 557.8 ns, clean request 183.5 ns — same range as 1.1.8.
+- **Tests and release** — **117 automated tests** pass (36 app, 67 core, 10 engine, 3 shell, 1 doc), including new `zoom_steps_snap_to_standard_levels`, `zoom_pill_is_combined_and_hidden_at_default_zoom` and `menu_zoom_row_has_three_hit_parts`; `scripts/test-rest-wake.ps1` passes 10/10 and `scripts/verify.sh` passes. Local package: `Alice-Portable.exe` **3,282,432 bytes**, `Alice-Setup.exe` **3,219,001 bytes** (1.1.8 local: 3,292,434, −73,433), `Alice-Portable.zip` 2,348,995 bytes, `alice-cli.exe` 2,843,648 bytes. All 9 icon frames load with `LoadImageW` (16–256 px). Builds remain unsigned (see [docs/CODE_SIGNING.md](docs/CODE_SIGNING.md)).
 
 ## What changed in 1.1.8
 
@@ -90,8 +97,8 @@
 ## Browser
 
 - Win32 + WebView2 native window on Windows 10/11 x64. No Helium/Chrome/Edge window is launched.
-- Dark only. One 36 px Helium Compact bar: 28 px Back, Forward, Reload, Star and Menu buttons with thin 20 px GDI+ glyphs, a pill address field (14 px radius, accent focus ring, 300 px maximum width, EDIT text centered in the field, Star inside its right end), inline pill tabs right after the field, the `+` new-tab button directly after the last tab or overflow chip, a Helium-style rounded Main Menu popup with thin icons and toggle checks (Set as default browser, Check for updates), and a native bookmark context menu and editor. About Alice is removed.
-- Tabs: **+** directly after the last tab, `Ctrl+T` new; **×**, `Ctrl+W`, middle-click close; the **speaker button** on an audible or muted tab toggles mute for that tab; `Ctrl+Tab` / `Ctrl+Shift+Tab` or `Ctrl+PageUp` / `Ctrl+PageDown` cycle; `Ctrl+1`…`Ctrl+8` select a tab and `Ctrl+9` the last tab; `Ctrl+Shift+T` reopen. `Ctrl+L`/`Ctrl+K` address bar, `Ctrl+F` find, `Ctrl+D` bookmark, `Ctrl+H` history. Middle-click a bookmark to open it in a background tab. Startup, a new tab and tab activation focus the top address bar, not the centered New Tab field.
+- Dark only. One 36 px Helium Compact bar: 28 px Back, Forward, Reload, Star and Menu buttons with thin 20 px GDI+ glyphs, a pill address field (14 px radius, anti-aliased GDI+ outline drawn inside the field, accent focus ring, 300 px maximum width, EDIT text centered in the field, Star inside its right end), inline pill tabs right after the field, the `+` new-tab button directly after the last tab or overflow chip, a compact `− value% +` zoom pill before Menu when zoom is not 100%, a Helium-style rounded Main Menu popup with thin icons, toggle checks (Set as default browser, Check for updates) and one **Zoom** row with an inline `− value% +` stepper, and a native bookmark context menu and editor. About Alice is removed.
+- Tabs: **+** directly after the last tab, `Ctrl+T` new; **×**, `Ctrl+W`, middle-click close; the **speaker button** on an audible or muted tab toggles mute for that tab; `Ctrl+Tab` / `Ctrl+Shift+Tab` or `Ctrl+PageUp` / `Ctrl+PageDown` cycle; `Ctrl+1`…`Ctrl+8` select a tab and `Ctrl+9` the last tab; `Ctrl+Shift+T` reopen. `Ctrl+L`/`Ctrl+K` address bar, `Ctrl+F` find, `Ctrl+D` bookmark, `Ctrl+H` history, `Ctrl`+`+`/`-`/`0` or `Ctrl`+wheel zoom (per-tab, steps 50–300%, reset 100%). Middle-click a bookmark to open it in a background tab. Startup, a new tab and tab activation focus the top address bar, not the centered New Tab field.
 - Every tab is its own WebView2 controller. Hidden tabs get the low memory target and sleep after 8 s; 30 s after sleep is confirmed the tab releases its WebView2 view and renderer (title and address stay; selecting it rebuilds and reloads the page). Minimised or unfocused puts every controller into full rest on the next tick (≤0.25 s); full rest only suspends, never releases, and waking from rest restarts hidden tabs' asleep clock. While resting, the governor runs at 1 Hz, does no COM work for suspended tabs, and trims the process tree's working set once every tab confirms sleep; no page scripts or wake timer. Click, key or activation wakes the active tab in place.
 - Settings (`alice:settings`): protection switches (ads, HTTPS upgrade, tracking strip, referrer, cosmetic hiding, erase session — off by default), Browser section with **Set default** and **Check now** for updates, stats, zoom, history/cache clear. DuckDuckGo is the only engine; the separate Search and Where sections are gone.
 - WebView2 hardened with background networking, component updates, crash upload, pings, field trials, sync, Privacy Sandbox, ad topics, web notifications and SmartScreen reputation off; permissions denied. WebView2 159 provides the WebHID, WebUSB and WebSerial choosers natively; an owned chooser window counts as Alice foreground, so rest never dismisses it.
@@ -116,7 +123,7 @@ WebView2 Runtime is required on Windows (included with Windows 10/11). The profi
 ```bash
 git clone https://github.com/fuvji/alice
 cd alice
-./scripts/build.sh test        # 111 tests
+./scripts/build.sh test        # 117 tests
 ./scripts/build.sh release
 ./target/release/alice --self-check
 ./scripts/package.ps1          # Windows dist/ (Inno Setup 6 for setup exe)
@@ -132,19 +139,19 @@ Windows · x86_64 · Rust 1.100.1 · release profile · `alice-bench`, one opera
 
 | Operation | Time | Throughput |
 | --- | ---: | ---: |
-| Session create | 71.6 ns | 14.0 M/s |
-| Filter decision — blocked host | 58.0 ns | 17.3 M/s |
-| Filter decision — clean host | 42.8 ns | 23.4 M/s |
-| Filter decision — deep listed host | 70.1 ns | 14.3 M/s |
-| URL parse | 564.6 ns | 1.77 M/s |
-| Intercept — rewritten navigation | 617.1 ns | 1.62 M/s |
-| Intercept — clean subresource | 179.8 ns | 5.56 M/s |
-| Header plan — cross-site | 1.4 ns | 706 M/s |
-| Cache hit — 2 KiB entry | 89.5 ns | 11.2 M/s |
-| Omnibox resolve — search | 396.4 ns | 2.52 M/s |
-| Omnibox resolve — bang | 240.8 ns | 4.15 M/s |
-| Cosmetic stylesheet — site page | 386.2 ns | 2.59 M/s |
-| Bundled filter parse (102,725 hosts) | 110.8 ms | once per process; on a worker during startup |
+| Session create | 67.9 ns | 14.7 M/s |
+| Filter decision — blocked host | 58.6 ns | 17.1 M/s |
+| Filter decision — clean host | 41.6 ns | 24.0 M/s |
+| Filter decision — deep listed host | 68.1 ns | 14.7 M/s |
+| URL parse | 556.1 ns | 1.80 M/s |
+| Intercept — rewritten navigation | 557.8 ns | 1.79 M/s |
+| Intercept — clean subresource | 183.5 ns | 5.45 M/s |
+| Header plan — cross-site | 1.4 ns | 718 M/s |
+| Cache hit — 2 KiB entry | 89.4 ns | 11.2 M/s |
+| Omnibox resolve — search | 411.6 ns | 2.43 M/s |
+| Omnibox resolve — bang | 238.5 ns | 4.19 M/s |
+| Cosmetic stylesheet — site page | 407.3 ns | 2.46 M/s |
+| Bundled filter parse (102,725 hosts) | 100.94 ms | once per process; on a worker during startup |
 
 Numbers move a few percent between runs. Reproduce on your machine.
 
@@ -192,7 +199,7 @@ On 1.1.4 with 15 tabs, renderers were 15 processes at 287.8 MB commit (about 19 
 
 ## Tests
 
-`cargo test --workspace --release` — 114 automated tests: 67 core unit, 10 engine integration, 33 native app (Windows), 3 shell, 1 documentation; `scripts/test-youtube-js.mjs` adds 22 JavaScript cases for the injected YouTube filter. `alice --self-check` adds 16 in-binary checks against the shipped filter set. Six PowerShell proof scripts drive the live WebView2 app: headers, traffic blocking, find-in-page, tab suspend/resume, cosmetic hiding, and full rest → trim → restore → stay awake (`test-rest-wake.ps1`).
+`cargo test --workspace --release` — 117 automated tests: 67 core unit, 10 engine integration, 36 native app (Windows), 3 shell, 1 documentation; `scripts/test-youtube-js.mjs` adds 22 JavaScript cases for the injected YouTube filter. `alice --self-check` adds 16 in-binary checks against the shipped filter set. Six PowerShell proof scripts drive the live WebView2 app: headers, traffic blocking, find-in-page, tab suspend/resume, cosmetic hiding, and full rest → trim → restore → stay awake (`test-rest-wake.ps1`).
 
 ## Layout
 

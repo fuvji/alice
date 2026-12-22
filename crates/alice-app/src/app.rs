@@ -65,6 +65,15 @@ const GLYPH: i32 = 20;
 const FIELD_RADIUS: i32 = 14;
 const TAB_RADIUS: i32 = 14;
 const CLOSE: i32 = 20;
+/// Combined `− 100% +` zoom control in the toolbar.
+const ZOOM_MINUS: i32 = 26;
+const ZOOM_VALUE: i32 = 46;
+const ZOOM_PLUS: i32 = 26;
+const ZOOM_PAD: i32 = 3;
+/// Standard browser zoom levels; stepping always lands on one of these.
+const ZOOM_STEPS: [f64; 13] = [
+    0.5, 0.67, 0.75, 0.8, 0.9, 1.0, 1.1, 1.25, 1.5, 1.75, 2.0, 2.5, 3.0,
+];
 /// Native chrome and edit controls use thin type (weight 100).
 const UI_FONT_WEIGHT: i32 = FW_THIN;
 
@@ -129,6 +138,7 @@ const WM_APP_UPDATE: u32 = 0x8008;
 const WM_APP_MENU: u32 = 0x8009;
 const WM_APP_ICONS: u32 = 0x800A;
 const WM_APP_SELECT_TAB: u32 = 0x800B;
+const WM_APP_ZOOM: u32 = 0x800C;
 const UPDATE_RECHECK_MS: u64 = 6 * 60 * 60 * 1_000;
 const UPDATE_INSTALL_REST_MS: u64 = 4_000;
 const MB_ICONINFORMATION: u32 = 0x0000_0040;
@@ -137,9 +147,7 @@ const MENU_NEW_TAB: usize = 101;
 const MENU_BOOKMARK: usize = 102;
 const MENU_BOOKMARKS: usize = 103;
 const MENU_HISTORY: usize = 104;
-const MENU_ZOOM_IN: usize = 105;
-const MENU_ZOOM_OUT: usize = 106;
-const MENU_ZOOM_RESET: usize = 107;
+const MENU_ZOOM: usize = 105;
 const MENU_TOGGLE_ADS: usize = 108;
 const MENU_TOGGLE_HTTPS: usize = 109;
 const MENU_TOGGLE_TRACKERS: usize = 110;
@@ -182,6 +190,8 @@ struct Tab {
     audible: bool,
     /// The whole view is muted (ICoreWebView2_8 IsMuted).
     muted: bool,
+    /// Zoom factor remembered across tab switches and view rebuilds.
+    zoom: f64,
     /// WebView2 id of the registered YouTube ad script, empty when none.
     ad_script_id: String,
     /// Increments for every new controller so late callbacks cannot attach an
@@ -218,6 +228,8 @@ struct App {
     edit: HWND,
     hover: Option<Tool>,
     pressed: Option<Tool>,
+    hover_zoom: Option<ZoomPart>,
+    pressed_zoom: Option<ZoomPart>,
     hover_tab: Option<usize>,
     hover_new_tab: bool,
     font_ui: HFONT,
@@ -281,10 +293,8 @@ struct TabHit {
 }
 
 struct BookHit {
+    index: usize,
     rect: RECT,
-    url: String,
-    label: String,
-    host: String,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -294,6 +304,13 @@ enum Tool {
     Reload,
     Star,
     Menu,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum ZoomPart {
+    Minus,
+    Value,
+    Plus,
 }
 
 #[derive(Clone, Copy)]
@@ -324,10 +341,31 @@ struct Toolbar {
     reload: RECT,
     edit: RECT,
     star: RECT,
+    zoom: RECT,
+    zoom_minus: RECT,
+    zoom_value: RECT,
+    zoom_plus: RECT,
     menu: RECT,
 }
 
 impl Toolbar {
+    /// Part of the combined zoom control under a client point, if shown.
+    fn zoom_at(&self, x: i32, y: i32) -> Option<ZoomPart> {
+        if self.zoom.right <= self.zoom.left {
+            return None;
+        }
+        for (part, rect) in [
+            (ZoomPart::Minus, self.zoom_minus),
+            (ZoomPart::Value, self.zoom_value),
+            (ZoomPart::Plus, self.zoom_plus),
+        ] {
+            if inside(&rect, x, y) {
+                return Some(part);
+            }
+        }
+        None
+    }
+
     fn rect(&self, tool: Tool) -> RECT {
         match tool {
             Tool::Back => self.back,
@@ -556,6 +594,8 @@ pub fn run() {
             edit: ptr::null_mut(),
             hover: None,
             pressed: None,
+            hover_zoom: None,
+            pressed_zoom: None,
             hover_tab: None,
             hover_new_tab: false,
             // Compact browser type: 13 px Segoe UI at thin weight (100).
@@ -1443,9 +1483,7 @@ unsafe fn handle_menu_command(app: &mut App, command: usize) {
             }
             spawn_update_check(app, true);
         }
-        MENU_ZOOM_IN => zoom_active(app, 0.1),
-        MENU_ZOOM_OUT => zoom_active(app, -0.1),
-        MENU_ZOOM_RESET => zoom_active(app, 0.0),
+        MENU_ZOOM => zoom_active(app, 0),
         MENU_TOGGLE_ADS => {
             app.settings.block_ads = !app.settings.block_ads;
             save_settings_action(app);
@@ -1487,7 +1525,7 @@ fn book_hits(app: &App, width: i32) -> Vec<BookHit> {
     let bottom = top + scaled(app, BOOKS - 6);
     let mut hits = Vec::with_capacity(app.bookmarks.len());
     let mut x = pad;
-    for bookmark in app.bookmarks.iter().take(24) {
+    for (index, bookmark) in app.bookmarks.iter().take(24).enumerate() {
         let label = if bookmark.title.is_empty() {
             &bookmark.url
         } else {
@@ -1499,15 +1537,13 @@ fn book_hits(app: &App, width: i32) -> Vec<BookHit> {
             break;
         }
         hits.push(BookHit {
+            index,
             rect: RECT {
                 left: x,
                 top,
                 right: x + item_width,
                 bottom,
             },
-            url: bookmark.url.clone(),
-            label: label.to_string(),
-            host: bookmark_ui::url_host(&bookmark.url),
         });
         x += item_width + gap;
     }
@@ -1515,20 +1551,20 @@ fn book_hits(app: &App, width: i32) -> Vec<BookHit> {
 }
 
 unsafe fn bookmark_click(app: &mut App, x: i32, y: i32, width: i32) {
-    let hits = book_hits(app, width);
-    for hit in &hits {
-        if inside(&hit.rect, x, y) {
-            let Some(resolution) = resolve(&hit.url) else {
-                return;
-            };
-            let url = match resolution {
-                Resolution::Navigate(url) => url,
-                Resolution::Search { url, .. } => url,
-            };
-            navigate_url(app, &url);
-            return;
-        }
-    }
+    let Some(hit) = book_hits(app, width).into_iter().find(|hit| inside(&hit.rect, x, y)) else {
+        return;
+    };
+    let Some(bookmark) = app.bookmarks.get(hit.index) else {
+        return;
+    };
+    let Some(resolution) = resolve(&bookmark.url) else {
+        return;
+    };
+    let url = match resolution {
+        Resolution::Navigate(url) => url,
+        Resolution::Search { url, .. } => url,
+    };
+    navigate_url(app, &url);
 }
 
 unsafe fn find_in_page(app: &App) {
@@ -1546,20 +1582,58 @@ unsafe fn find_in_page(app: &App) {
     }
 }
 
-unsafe fn zoom_active(app: &App, delta: f64) {
-    let controller = active_index(app)
-        .map(|index| app.tabs[index].controller)
-        .unwrap_or(ptr::null_mut());
+/// Change the active tab zoom: +1 zooms in, -1 zooms out, 0 resets to 100%.
+/// The new factor is stored on the tab only when the controller accepts it,
+/// so a rebuilt view keeps it, and the toolbar is laid out again because the
+/// zoom pill can appear or disappear.
+unsafe fn zoom_active(app: &mut App, direction: i32) {
+    let Some(index) = active_index(app) else {
+        return;
+    };
+    let current = unsafe { active_zoom(app) };
+    let target = zoom_step(current, direction);
+    if (target - current).abs() < 0.0001 {
+        return;
+    }
+    let controller = app.tabs[index].controller;
+    if !controller.is_null() && unsafe { webview2::controller_put_zoom(controller, target) } < 0 {
+        log(&format!("tab {} zoom change failed", app.tabs[index].id));
+        return;
+    }
+    app.tabs[index].zoom = target;
+    log(&format!(
+        "tab {} zoom {}%",
+        app.tabs[index].id,
+        zoom_percent(target)
+    ));
+    unsafe { layout(app) };
+}
+
+/// Reconcile a tab's stored zoom after ZoomFactorChanged. This is how zoom
+/// done inside the page (Ctrl+wheel) reaches the toolbar pill and the EDIT
+/// geometry even though no toolbar button was pressed.
+unsafe fn sync_zoom(app: &mut App, tag: usize) {
+    let Some(index) = tab_index(app, tag) else {
+        return;
+    };
+    let controller = app.tabs[index].controller;
     if controller.is_null() {
         return;
     }
-    let current = unsafe { webview2::controller_zoom(controller) };
-    let target = if delta == 0.0 {
-        1.0
-    } else {
-        (current + delta).clamp(0.5, 3.0)
-    };
-    unsafe { webview2::controller_put_zoom(controller, target) };
+    let live = webview2::controller_zoom(controller);
+    let old = app.tabs[index].zoom;
+    if (live - old).abs() <= 0.0001 {
+        return;
+    }
+    app.tabs[index].zoom = live;
+    if active_index(app) == Some(index) {
+        log(&format!(
+            "tab {} zoom {}% (page)",
+            app.tabs[index].id,
+            zoom_percent(live)
+        ));
+        unsafe { layout(app) };
+    }
 }
 
 fn fatal(message: &str) {
@@ -1673,7 +1747,13 @@ fn tab_mute_rect(rect: &RECT, dpi: u32, field: i32, top: i32) -> RECT {
 /// inside its right end, tabs, overflow chip (when tabs do not fit at
 /// TAB_MIN), new-tab button directly after the last tab, and the menu. The
 /// space between the new-tab button and the menu stays free for dragging.
-fn chrome_geometry<I>(width: i32, dpi: u32, ids: I, active: Option<usize>) -> ChromeLayout
+fn chrome_geometry<I>(
+    width: i32,
+    dpi: u32,
+    ids: I,
+    active: Option<usize>,
+    zoom_pct: i32,
+) -> ChromeLayout
 where
     I: ExactSizeIterator<Item = usize>,
 {
@@ -1698,7 +1778,46 @@ where
         right: width - pad,
         bottom,
     };
-    let right_end = menu.left - gap;
+    let mut right_end = menu.left - gap;
+    // A non-default zoom shows one compact `− 100% +` pill before the menu.
+    // It is hidden at 100% and when the bar is too narrow to keep the field
+    // usable, so it never overlaps tabs or eats the whole toolbar.
+    let mut zoom = RECT {
+        left: 0,
+        top: 0,
+        right: 0,
+        bottom: 0,
+    };
+    let mut zoom_minus = zoom;
+    let mut zoom_value = zoom;
+    let mut zoom_plus = zoom;
+    if zoom_pct != 100 {
+        let zpad = sc(dpi, ZOOM_PAD);
+        let minus_w = sc(dpi, ZOOM_MINUS);
+        let value_w = sc(dpi, ZOOM_VALUE);
+        let plus_w = sc(dpi, ZOOM_PLUS);
+        let zoom_w = minus_w + value_w + plus_w + zpad * 2;
+        let left = right_end - zoom_w;
+        if right_end - gap - zoom_w - left_end >= sc(dpi, 180) {
+            zoom = RECT {
+                left,
+                top,
+                right: right_end,
+                bottom,
+            };
+            let inner_top = top + zpad;
+            let parts = zoom_segments(
+                left + zpad,
+                inner_top,
+                bottom - zpad - inner_top,
+                [minus_w, value_w, plus_w],
+            );
+            zoom_minus = parts[0];
+            zoom_value = parts[1];
+            zoom_plus = parts[2];
+            right_end = left - gap;
+        }
+    }
     let available = (right_end - left_end).max(0);
 
     let new_width = sc(dpi, NEW_TAB);
@@ -1826,6 +1945,10 @@ where
             reload,
             edit,
             star,
+            zoom,
+            zoom_minus,
+            zoom_value,
+            zoom_plus,
             menu,
         },
         tabs: hits,
@@ -1834,14 +1957,152 @@ where
     }
 }
 
+/// Zoom factor as a rounded percentage, for labels and the toolbar pill.
+fn zoom_percent(zoom: f64) -> i32 {
+    (zoom * 100.0).round() as i32
+}
+
+/// Split a `− value% +` stepper into its three side-by-side segment rects.
+fn zoom_segments(left: i32, top: i32, height: i32, widths: [i32; 3]) -> [RECT; 3] {
+    let mut x = left;
+    let mut rects = [RECT {
+        left: 0,
+        top: 0,
+        right: 0,
+        bottom: 0,
+    }; 3];
+    for (slot, width) in widths.into_iter().enumerate() {
+        rects[slot] = RECT {
+            left: x,
+            top,
+            right: x + width,
+            bottom: top + height,
+        };
+        x += width;
+    }
+    rects
+}
+
+/// Paint one combined `− value% +` stepper. The toolbar uses it with an
+/// outline and the Main Menu row without one, so both share the same
+/// anti-aliased pill, segment hover fills and labels.
+unsafe fn paint_zoom_stepper(
+    app: &App,
+    dc: HDC,
+    container: &RECT,
+    parts: &[RECT; 3],
+    percent: i32,
+    hot: Option<ZoomPart>,
+    pressed: Option<ZoomPart>,
+    outline: bool,
+) {
+    unsafe {
+        let height = (container.bottom - container.top).max(1);
+        let painted = if outline {
+            icons::pill(dc, container, FIELD_BG, FIELD_LINE, scaled(app, 1) as f32)
+        } else {
+            icons::fill_round_aa(dc, container, FIELD_BG, height as f32 / 2.0)
+        };
+        if !painted {
+            if outline {
+                fill_round(dc, container, app.brush_field_line, scaled(app, FIELD_RADIUS));
+                let inner = RECT {
+                    left: container.left + 1,
+                    top: container.top + 1,
+                    right: container.right - 1,
+                    bottom: container.bottom - 1,
+                };
+                fill_round(dc, &inner, app.brush_field, scaled(app, FIELD_RADIUS - 1));
+            } else {
+                fill_round(dc, container, app.brush_field, height / 2);
+            }
+        }
+        let labels = [wide("−"), wide(&format!("{}%", percent)), wide("+")];
+        let kinds = [ZoomPart::Minus, ZoomPart::Value, ZoomPart::Plus];
+        for slot in 0..3 {
+            let rect = parts[slot];
+            let part = kinds[slot];
+            let is_pressed = pressed == Some(part);
+            let is_hot = is_pressed || hot == Some(part);
+            if is_hot {
+                let fill = if is_pressed { BUTTON_HOT } else { BUTTON_BG };
+                let radius = (rect.bottom - rect.top) as f32 / 2.0;
+                if !icons::fill_round_aa(dc, &rect, fill, radius) {
+                    fill_round(
+                        dc,
+                        &rect,
+                        if is_pressed {
+                            app.brush_hot
+                        } else {
+                            app.brush_button
+                        },
+                        (rect.bottom - rect.top) / 2,
+                    );
+                }
+            }
+            let mut label_rect = rect;
+            SetTextColor(dc, if is_hot { TEXT } else { ICON_TEXT });
+            DrawTextW(
+                dc,
+                labels[slot].as_ptr(),
+                -1,
+                &mut label_rect,
+                DT_CENTER | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX,
+            );
+        }
+    }
+}
+
+/// Next zoom level in `direction`: +1 zooms in, -1 zooms out and 0 resets to
+/// 100%. Off-step values (for example from Ctrl+wheel) snap to the next
+/// standard level above or below, so repeated steps always feel the same. At
+/// the ends of the range (25% or 500% from the web view) a step that would
+/// reverse direction leaves the zoom unchanged.
+fn zoom_step(current: f64, direction: i32) -> f64 {
+    if direction == 0 {
+        return 1.0;
+    }
+    if direction > 0 {
+        ZOOM_STEPS
+            .iter()
+            .copied()
+            .find(|step| *step > current + 0.0001)
+            .unwrap_or(current)
+    } else {
+        ZOOM_STEPS
+            .iter()
+            .rev()
+            .copied()
+            .find(|step| *step < current - 0.0001)
+            .unwrap_or(current)
+    }
+}
+
+/// Live zoom of the active tab. WebView2 keeps the real factor, so zoom
+/// changes made inside the page (Ctrl+wheel) update the indicator too. A
+/// released tab has no controller and falls back to its stored factor.
+unsafe fn active_zoom(app: &App) -> f64 {
+    let Some(index) = active_index(app) else {
+        return 1.0;
+    };
+    let tab = &app.tabs[index];
+    if tab.controller.is_null() {
+        tab.zoom
+    } else {
+        webview2::controller_zoom(tab.controller)
+    }
+}
+
 /// One geometry source for the compact bar, shared by layout, paint and hit
 /// tests.
-fn chrome_layout(app: &App, width: i32) -> ChromeLayout {
+unsafe fn chrome_layout(app: &App, width: i32) -> ChromeLayout {
+    let zoom = zoom_percent(active_zoom(app));
     chrome_geometry(
         width,
         app.dpi,
         app.tabs.iter().map(|tab| tab.id),
         active_index(app),
+        zoom,
     )
 }
 
@@ -1968,26 +2229,29 @@ unsafe fn paint(hwnd: HWND) {
     let chrome = chrome_layout(app, client.right);
     let bar = chrome.bar;
     let icon_size = scaled(app, GLYPH);
-    // A rounded outline sits around the parent-painted pill field, and the
-    // edit band is centered inside it. The ring doubles in accent when the
-    // search bar has keyboard focus.
+    // The parent paints the full pill behind the centered edit band. GDI+
+    // draws the outline and fill anti-aliased with true circular ends; the
+    // border sits inside the field so focus thickens the ring without moving
+    // the field or its text.
     if !app.edit.is_null() {
-        let ring = if app.edit_focused { 2 } else { 1 };
-        let outline = RECT {
-            left: bar.edit.left - ring,
-            top: bar.edit.top - ring,
-            right: bar.edit.right + ring,
-            bottom: bar.edit.bottom + ring,
-        };
-        let brush = if app.edit_focused {
-            app.brush_accent
-        } else {
-            app.brush_field_line
-        };
-        fill_round(dc, &outline, brush, scaled(app, FIELD_RADIUS) + ring);
-        // The edit is a centered text band, so the parent paints the full
-        // rounded field behind it in the same field colour.
-        fill_round(dc, &bar.edit, app.brush_field, scaled(app, FIELD_RADIUS));
+        let ring = scaled(app, if app.edit_focused { 2 } else { 1 }) as f32;
+        let border = if app.edit_focused { ACCENT } else { FIELD_LINE };
+        if !icons::pill(dc, &bar.edit, FIELD_BG, border, ring) {
+            let ring = ring as i32;
+            let outline = RECT {
+                left: bar.edit.left - ring,
+                top: bar.edit.top - ring,
+                right: bar.edit.right + ring,
+                bottom: bar.edit.bottom + ring,
+            };
+            let brush = if app.edit_focused {
+                app.brush_accent
+            } else {
+                app.brush_field_line
+            };
+            fill_round(dc, &outline, brush, scaled(app, FIELD_RADIUS) + ring);
+            fill_round(dc, &bar.edit, app.brush_field, scaled(app, FIELD_RADIUS));
+        }
     }
     for (tool, icon) in [
         (Tool::Back, Icon::Back),
@@ -2008,12 +2272,15 @@ unsafe fn paint(hwnd: HWND) {
         let pressed = app.pressed == Some(tool);
         let hot = enabled && (app.hover == Some(tool) || pressed);
         if hot {
-            fill_round(
-                dc,
-                &rect,
-                if pressed { app.brush_hot } else { app.brush_button },
-                scaled(app, BUTTON) / 2,
-            );
+            let fill = if pressed { BUTTON_HOT } else { BUTTON_BG };
+            if !icons::fill_round_aa(dc, &rect, fill, scaled(app, BUTTON) as f32 / 2.0) {
+                fill_round(
+                    dc,
+                    &rect,
+                    if pressed { app.brush_hot } else { app.brush_button },
+                    scaled(app, BUTTON) / 2,
+                );
+            }
         }
         let bookmarked = tool == Tool::Star && page_is_bookmarked(app);
         let color = if !enabled {
@@ -2032,6 +2299,21 @@ unsafe fn paint(hwnd: HWND) {
     let old_font = SelectObject(dc, app.font_ui as *mut c_void);
     SetBkMode(dc, 1);
 
+    // Combined zoom control: one pill with `−`, the live percentage and `+`.
+    // Clicking the percentage resets to 100%.
+    if bar.zoom.right > bar.zoom.left {
+        paint_zoom_stepper(
+            app,
+            dc,
+            &bar.zoom,
+            &[bar.zoom_minus, bar.zoom_value, bar.zoom_plus],
+            zoom_percent(active_zoom(app)),
+            app.hover_zoom,
+            app.pressed_zoom,
+            true,
+        );
+    }
+
     for hit in &chrome.tabs {
         let is_active = active == Some(hit.id);
         let hovered = app.hover_tab == Some(hit.id);
@@ -2039,9 +2321,13 @@ unsafe fn paint(hwnd: HWND) {
         let tab = app.tabs.iter().find(|tab| tab.id == hit.id);
         let show_mute = tab_show_mute(app, hit);
         if is_active {
-            fill_round(dc, &hit.rect, app.brush_tab, scaled(app, TAB_RADIUS));
+            if !icons::fill_round_aa(dc, &hit.rect, ACTIVE_TAB, scaled(app, TAB_RADIUS) as f32) {
+                fill_round(dc, &hit.rect, app.brush_tab, scaled(app, TAB_RADIUS));
+            }
         } else if hovered {
-            fill_round(dc, &hit.rect, app.brush_button, scaled(app, TAB_RADIUS));
+            if !icons::fill_round_aa(dc, &hit.rect, BUTTON_BG, scaled(app, TAB_RADIUS) as f32) {
+                fill_round(dc, &hit.rect, app.brush_button, scaled(app, TAB_RADIUS));
+            }
         }
         let title = tab
             .map(|tab| {
@@ -2104,7 +2390,9 @@ unsafe fn paint(hwnd: HWND) {
     }
 
     if let Some(ov) = chrome.overflow {
-        fill_round(dc, &ov.rect, app.brush_button, scaled(app, TAB_RADIUS));
+        if !icons::fill_round_aa(dc, &ov.rect, BUTTON_BG, scaled(app, TAB_RADIUS) as f32) {
+            fill_round(dc, &ov.rect, app.brush_button, scaled(app, TAB_RADIUS));
+        }
         let label = wide(&format!("+{}", ov.hidden));
         let mut text_rect = ov.rect;
         SetTextColor(dc, TEXT_DIM);
@@ -2118,12 +2406,19 @@ unsafe fn paint(hwnd: HWND) {
     }
 
     if app.hover_new_tab {
-        fill_round(
+        if !icons::fill_round_aa(
             dc,
             &chrome.new_tab,
-            app.brush_button,
-            scaled(app, NEW_TAB) / 2,
-        );
+            BUTTON_BG,
+            scaled(app, NEW_TAB) as f32 / 2.0,
+        ) {
+            fill_round(
+                dc,
+                &chrome.new_tab,
+                app.brush_button,
+                scaled(app, NEW_TAB) / 2,
+            );
+        }
     }
     icons::draw(
         dc,
@@ -2153,11 +2448,22 @@ unsafe fn paint(hwnd: HWND) {
         let books = book_hits(app, client.right);
         let old_font = SelectObject(dc, app.font_ui as *mut c_void);
         for hit in &books {
-            fill_round(dc, &hit.rect, app.brush_button, scaled(app, BOOKS) / 2);
+            let Some(bookmark) = app.bookmarks.get(hit.index) else {
+                continue;
+            };
+            let label = if bookmark.title.is_empty() {
+                &bookmark.url
+            } else {
+                &bookmark.title
+            };
+            let host = bookmark_ui::url_host(&bookmark.url);
+            if !icons::fill_round_aa(dc, &hit.rect, BUTTON_BG, scaled(app, BOOKS) as f32 / 2.0) {
+                fill_round(dc, &hit.rect, app.brush_button, scaled(app, BOOKS) / 2);
+            }
             let middle = (hit.rect.top + hit.rect.bottom) / 2;
             let icon = app
                 .favicons
-                .get(&hit.host)
+                .get(&host)
                 .copied()
                 .filter(|icon| !icon.is_null());
             let text_left = if let Some(icon) = icon {
@@ -2187,7 +2493,7 @@ unsafe fn paint(hwnd: HWND) {
                 fill_round(dc, &dot_rect, app.brush_accent, dot / 2 + 1);
                 hit.rect.left + scaled(app, 21)
             };
-            let text = wide(&hit.label);
+            let text = wide(label);
             let mut text_rect = RECT {
                 left: text_left,
                 top: hit.rect.top,
@@ -2293,9 +2599,15 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, w: WPARAM, l: LPARAM) ->
                     let bar = chrome_layout(app, client.right).bar;
                     if let Some(tool) = bar.tool_at(x, y) {
                         app.pressed = Some(tool);
+                        app.pressed_zoom = None;
+                        InvalidateRect(app.hwnd, ptr::null(), 0);
+                    } else if let Some(part) = bar.zoom_at(x, y) {
+                        app.pressed = None;
+                        app.pressed_zoom = Some(part);
                         InvalidateRect(app.hwnd, ptr::null(), 0);
                     } else {
                         app.pressed = None;
+                        app.pressed_zoom = None;
                         tab_click(x, y);
                     }
                 }
@@ -2311,6 +2623,17 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, w: WPARAM, l: LPARAM) ->
                         GetClientRect(app.hwnd, &mut client);
                         if chrome_layout(app, client.right).bar.tool_at(x, y) == Some(tool) {
                             activate_tool(app, tool);
+                        }
+                        InvalidateRect(app.hwnd, ptr::null(), 0);
+                    } else if let Some(part) = app.pressed_zoom.take() {
+                        let mut client: RECT = std::mem::zeroed();
+                        GetClientRect(app.hwnd, &mut client);
+                        if chrome_layout(app, client.right).bar.zoom_at(x, y) == Some(part) {
+                            match part {
+                                ZoomPart::Minus => zoom_active(app, -1),
+                                ZoomPart::Value => zoom_active(app, 0),
+                                ZoomPart::Plus => zoom_active(app, 1),
+                            }
                         }
                         InvalidateRect(app.hwnd, ptr::null(), 0);
                     }
@@ -2331,6 +2654,11 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, w: WPARAM, l: LPARAM) ->
                     } else {
                         None
                     };
+                    let hover_zoom = if y < bar_h {
+                        chrome.bar.zoom_at(x, y)
+                    } else {
+                        None
+                    };
                     let hover_tab = if y < bar_h {
                         chrome
                             .tabs
@@ -2342,10 +2670,12 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, w: WPARAM, l: LPARAM) ->
                     };
                     let hover_new_tab = inside(&chrome.new_tab, x, y);
                     if app.hover != tool
+                        || app.hover_zoom != hover_zoom
                         || app.hover_tab != hover_tab
                         || app.hover_new_tab != hover_new_tab
                     {
                         app.hover = tool;
+                        app.hover_zoom = hover_zoom;
                         app.hover_tab = hover_tab;
                         app.hover_new_tab = hover_new_tab;
                         InvalidateRect(app.hwnd, ptr::null(), 0);
@@ -2363,8 +2693,13 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, w: WPARAM, l: LPARAM) ->
             WM_MOUSELEAVE => {
                 if !APP.is_null() {
                     let app = app();
-                    if app.hover.is_some() || app.hover_tab.is_some() || app.hover_new_tab {
+                    if app.hover.is_some()
+                        || app.hover_zoom.is_some()
+                        || app.hover_tab.is_some()
+                        || app.hover_new_tab
+                    {
                         app.hover = None;
+                        app.hover_zoom = None;
                         app.hover_tab = None;
                         app.hover_new_tab = false;
                         InvalidateRect(app.hwnd, ptr::null(), 0);
@@ -2459,6 +2794,12 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, w: WPARAM, l: LPARAM) ->
             WM_APP_SELECT_TAB => {
                 if !APP.is_null() {
                     select_tab_shortcut(app(), w);
+                }
+                0
+            }
+            WM_APP_ZOOM => {
+                if !APP.is_null() {
+                    sync_zoom(app(), w);
                 }
                 0
             }
@@ -2648,6 +2989,7 @@ unsafe fn new_tab(app: &mut App, url: String, activate: bool) -> usize {
         rebuilding: false,
         audible: false,
         muted: false,
+        zoom: 1.0,
         ad_script_id: String::new(),
         ad_script_gen: 0,
         ad_reload_pending: false,
@@ -2787,6 +3129,8 @@ unsafe fn release_tab_view(tab: &mut Tab) {
         return;
     }
     if !tab.controller.is_null() {
+        // Keep the live zoom (including Ctrl+wheel changes) for the rebuild.
+        tab.zoom = webview2::controller_zoom(tab.controller);
         webview2::controller_close(tab.controller);
     }
     if !tab.core.is_null() {
@@ -3393,15 +3737,15 @@ unsafe fn handle_shortcut(app: &mut App, key: i32, page_focus: bool) -> bool {
         return true;
     }
     if ctrl && (key == 0xBB || key == 0x6B) {
-        zoom_active(app, 0.1);
+        zoom_active(app, 1);
         return true;
     }
     if ctrl && (key == 0xBD || key == 0x6D) {
-        zoom_active(app, -0.1);
+        zoom_active(app, -1);
         return true;
     }
     if ctrl && (key == 0x30 || key == 0x60) {
-        zoom_active(app, 0.0);
+        zoom_active(app, 0);
         return true;
     }
     if key == VK_F5 || (ctrl && key == VK_R) {
@@ -4000,6 +4344,12 @@ unsafe extern "system" fn controller_created(
             webview2::com_release(settings);
         }
 
+        // Restore the tab's zoom on a new or rebuilt controller.
+        let zoom = app.tabs[index].zoom;
+        if (zoom - 1.0).abs() > 0.0001 {
+            webview2::controller_put_zoom(controller, zoom);
+        }
+
         // Register the YouTube response filter before the first navigation so
         // it runs before any page script on the initial document too.
         app.tabs[index].ad_script_gen = app.tabs[index].ad_script_gen.wrapping_add(1);
@@ -4029,6 +4379,9 @@ unsafe extern "system" fn controller_created(
         let accelerator =
             webview2::event_handler(app_ptr, tag, webview2::EVENT_ACCELERATOR_KEY, on_event);
         webview2::controller_add_accelerator(controller, accelerator);
+        // Zoom done inside the page (Ctrl+wheel) raises ZoomFactorChanged on
+        // the controller; the main window reconciles the pill and layout.
+        webview2::controller_add_zoom_changed(controller, app_ptr, tag, on_event);
 
         // Every request, not just the document, passes through the engine.
         // The filter must be installed before the first navigation so the
@@ -4244,6 +4597,11 @@ unsafe extern "system" fn on_event(
             }
             webview2::EVENT_PERMISSION_REQUESTED => {
                 webview2::permission_deny(args);
+            }
+            webview2::EVENT_ZOOM_CHANGED => {
+                if !app.hwnd.is_null() {
+                    PostMessageW(app.hwnd, WM_APP_ZOOM, tag, 0);
+                }
             }
             webview2::EVENT_AUDIO => {
                 let core = app.tabs[index].core;
@@ -4472,6 +4830,7 @@ mod tests {
             rebuilding: false,
             audible: false,
             muted: false,
+            zoom: 1.0,
             ad_script_id: String::new(),
             ad_script_gen: 0,
             ad_reload_pending: false,
@@ -4598,7 +4957,7 @@ mod tests {
 
     #[test]
     fn compact_bar_embeds_star_and_places_new_tab_after_the_last_tab() {
-        let layout = chrome_geometry(1184, 96, [1, 2].into_iter(), Some(0));
+        let layout = chrome_geometry(1184, 96, [1, 2].into_iter(), Some(0), 100);
         assert_eq!(layout.bar.edit.right - layout.bar.edit.left, FIELD_MAX);
         assert_eq!(FIELD_MAX, 300);
         assert!(layout.bar.star.left >= layout.bar.edit.left);
@@ -4608,9 +4967,94 @@ mod tests {
         assert_eq!(layout.tabs[1].rect.left, layout.tabs[0].rect.right + GAP);
         assert_eq!(layout.new_tab.left, layout.tabs[1].rect.right + GAP);
         assert!(layout.new_tab.right < layout.bar.menu.left);
-        let empty = chrome_geometry(1184, 96, std::iter::empty::<usize>(), None);
+        let empty = chrome_geometry(1184, 96, std::iter::empty::<usize>(), None, 100);
         assert_eq!(empty.bar.edit.right - empty.bar.edit.left, FIELD_MAX);
         assert_eq!(empty.new_tab.left, empty.bar.edit.right + GAP);
+    }
+
+    #[test]
+    fn zoom_steps_snap_to_standard_levels() {
+        assert_eq!(zoom_step(1.0, 1), 1.1);
+        assert_eq!(zoom_step(1.0, -1), 0.9);
+        assert_eq!(zoom_step(1.1, 1), 1.25);
+        assert_eq!(zoom_step(1.25, -1), 1.1);
+        assert_eq!(zoom_step(1.15, 1), 1.25);
+        assert_eq!(zoom_step(1.15, -1), 1.1);
+        assert_eq!(zoom_step(3.0, 1), 3.0);
+        assert_eq!(zoom_step(0.5, -1), 0.5);
+        // WebView2 allows 25% to 500%: stepping past the standard range must
+        // never reverse direction.
+        assert_eq!(zoom_step(0.25, 1), 0.5);
+        assert_eq!(zoom_step(0.25, -1), 0.25);
+        assert_eq!(zoom_step(5.0, 1), 5.0);
+        assert_eq!(zoom_step(5.0, -1), 3.0);
+        assert_eq!(zoom_step(0.67, 0), 1.0);
+        assert_eq!(zoom_percent(0.67), 67);
+        assert_eq!(zoom_percent(2.5), 250);
+        assert_eq!(ZOOM_STEPS.len(), 13);
+        for pair in ZOOM_STEPS.windows(2) {
+            assert!(pair[0] < pair[1]);
+        }
+    }
+
+    #[test]
+    fn zoom_pill_is_combined_and_hidden_at_default_zoom() {
+        assert_eq!(ZOOM_MINUS + ZOOM_VALUE + ZOOM_PLUS + ZOOM_PAD * 2, 104);
+        let base = chrome_geometry(1184, 96, [1, 2].into_iter(), Some(0), 100);
+        assert_eq!(base.bar.zoom.right, base.bar.zoom.left);
+        assert_eq!(
+            base.bar.zoom_at(base.bar.zoom.left, base.bar.zoom.top),
+            None
+        );
+        let zoomed = chrome_geometry(1184, 96, [1, 2].into_iter(), Some(0), 125);
+        assert!(zoomed.bar.zoom.right > zoomed.bar.zoom.left);
+        assert_eq!(zoomed.bar.zoom.right, zoomed.bar.menu.left - GAP);
+        assert!(zoomed.bar.zoom_minus.left >= zoomed.bar.zoom.left);
+        assert_eq!(zoomed.bar.zoom_minus.right, zoomed.bar.zoom_value.left);
+        assert_eq!(zoomed.bar.zoom_value.right, zoomed.bar.zoom_plus.left);
+        assert!(zoomed.bar.zoom_plus.right <= zoomed.bar.zoom.right);
+        let minus = zoomed.bar.zoom_minus;
+        let value = zoomed.bar.zoom_value;
+        let plus = zoomed.bar.zoom_plus;
+        assert_eq!(
+            zoomed
+                .bar
+                .zoom_at((minus.left + minus.right) / 2, (minus.top + minus.bottom) / 2),
+            Some(ZoomPart::Minus)
+        );
+        assert_eq!(
+            zoomed
+                .bar
+                .zoom_at((value.left + value.right) / 2, (value.top + value.bottom) / 2),
+            Some(ZoomPart::Value)
+        );
+        assert_eq!(
+            zoomed
+                .bar
+                .zoom_at((plus.left + plus.right) / 2, (plus.top + plus.bottom) / 2),
+            Some(ZoomPart::Plus)
+        );
+        assert!(zoomed.bar.zoom.left >= zoomed.bar.edit.right);
+        assert!(zoomed.new_tab.right <= zoomed.bar.zoom.left);
+        let mut rects: Vec<RECT> = vec![
+            zoomed.bar.zoom,
+            zoomed.bar.edit,
+            zoomed.bar.menu,
+            zoomed.new_tab,
+        ];
+        for hit in &zoomed.tabs {
+            rects.push(hit.rect);
+        }
+        for i in 0..rects.len() {
+            for j in (i + 1)..rects.len() {
+                assert!(
+                    !rects_overlap(&rects[i], &rects[j]),
+                    "zoom overlaps rect {i} and {j}"
+                );
+            }
+        }
+        let narrow = chrome_geometry(300, 96, [1, 2].into_iter(), Some(0), 125);
+        assert_eq!(narrow.bar.zoom.right, narrow.bar.zoom.left);
     }
 
     #[test]
@@ -4720,7 +5164,7 @@ mod tests {
                         if count == 0 && active.is_some() {
                             continue;
                         }
-                        let layout = chrome_geometry(width, dpi, ids.iter().copied(), active);
+                        let layout = chrome_geometry(width, dpi, ids.iter().copied(), active, 100);
                         let mut rects: Vec<(&str, RECT)> = vec![
                             ("back", layout.bar.back),
                             ("forward", layout.bar.forward),

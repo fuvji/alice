@@ -2,7 +2,7 @@
 
 ## Current status
 
-Alice 1.1.8 Windows builds are **not code-signed**. Windows SmartScreen shows
+Alice 1.1.9 Windows builds are **not code-signed**. Windows SmartScreen shows
 "Unknown publisher" and may show a first-run warning. Alice does not hide this:
 the site and the download notes say so, auto-update verifies the release
 SHA-256 and the checksum is published with every release.

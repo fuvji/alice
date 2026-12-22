@@ -70,8 +70,8 @@ foreach ($size in $sizes) {
     $g.FillEllipse($dotBrush, [single]($ox + 22.6 * $scale - $dot), [single]($oy + 9.2 * $scale - $dot), [single](2 * $dot), [single](2 * $dot))
     $g.Dispose()
 
-    # Store 32-bit DIB entries rather than PNG. Some Windows icon loaders
-    # (including the .NET decoder used by the shell) reject PNG-only ICO files.
+    # Small frames stay 32-bit DIB so every Windows icon loader accepts the
+    # file; frames 64 px and larger are PNG-compressed to keep the ICO small.
     $rect = New-Object System.Drawing.Rectangle(0, 0, $size, $size)
     $data = $bmp.LockBits($rect, [System.Drawing.Imaging.ImageLockMode]::ReadOnly, [System.Drawing.Imaging.PixelFormat]::Format32bppArgb)
     $stride = $data.Stride
@@ -79,10 +79,10 @@ foreach ($size in $sizes) {
     [System.Runtime.InteropServices.Marshal]::Copy($data.Scan0, $raw, 0, $raw.Length)
     $bmp.UnlockBits($data)
 
-    if ($size -eq 256) {
-        # The 256 px frame is stored as PNG (supported since Windows Vista),
-        # while the smaller frames stay 32-bit DIB for older icon decoders.
-        # This keeps the ICO near 140 KB instead of 381 KB.
+    if ($size -ge 64) {
+        # PNG frames are supported since Windows Vista. Only the 16-48 px
+        # frames stay DIB for older icon decoders, so the large 64 and 128 px
+        # frames no longer cost 85 KB of raw pixels.
         $png = New-Object System.IO.MemoryStream
         $bmp.Save($png, [System.Drawing.Imaging.ImageFormat]::Png)
         $entries += ,@($size, $png.ToArray())
@@ -157,7 +157,7 @@ $bw.Flush()
 $bw.Close()
 $fs.Close()
 
-# Decode the PNG frame for a 256 px preview and check the .NET icon loader
+# Decode the 256 px PNG frame for a preview and check the .NET icon loader
 # accepts the mixed DIB + PNG file at a small size.
 New-Item -ItemType Directory -Force (Split-Path -Parent $previewPath) | Out-Null
 $pngFrame = $entries | Where-Object { $_[0] -eq 256 } | Select-Object -First 1

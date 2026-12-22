@@ -83,6 +83,7 @@ pub const EVENT_ACCELERATOR_KEY: u32 = 6;
 pub const EVENT_WEB_RESOURCE: u32 = 7;
 pub const EVENT_PERMISSION_REQUESTED: u32 = 8;
 pub const EVENT_AUDIO: u32 = 9;
+pub const EVENT_ZOOM_CHANGED: u32 = 10;
 
 #[repr(C)]
 pub struct EnvHandlerVtbl {
@@ -171,7 +172,8 @@ pub struct ControllerVtbl {
     pub put_bounds: unsafe extern "system" fn(*mut c_void, RECT) -> Hr,
     pub get_zoom_factor: unsafe extern "system" fn(*mut c_void, *mut f64) -> Hr,
     pub put_zoom_factor: unsafe extern "system" fn(*mut c_void, f64) -> Hr,
-    pub _unused_3: *const c_void,
+    pub add_zoom_factor_changed:
+        unsafe extern "system" fn(*mut c_void, *mut EventHandler, *mut Token) -> Hr,
     pub _unused_4: *const c_void,
     pub _unused_5: *const c_void,
     pub move_focus: unsafe extern "system" fn(*mut c_void, i32) -> Hr,
@@ -950,6 +952,21 @@ pub unsafe fn controller_add_accelerator(controller: *mut c_void, handler: *mut 
         (vtbl::<ControllerVtbl>(controller).add_accelerator_key_pressed)(
             controller, handler, &mut token,
         );
+    }
+}
+
+/// Subscribe to ZoomFactorChanged (ICoreWebView2Controller slot 9). The event
+/// fires for controller zoom changes, including Ctrl+wheel inside the page.
+pub unsafe fn controller_add_zoom_changed(
+    controller: *mut c_void,
+    app: *mut c_void,
+    tag: usize,
+    callback: EventCallback,
+) {
+    let handler = unsafe { event_handler(app, tag, EVENT_ZOOM_CHANGED, callback) };
+    let mut token: Token = 0;
+    unsafe {
+        (vtbl::<ControllerVtbl>(controller).add_zoom_factor_changed)(controller, handler, &mut token);
     }
 }
 

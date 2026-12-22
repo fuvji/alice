@@ -23,9 +23,8 @@ pub enum Icon {
     Close,
     Plus,
     Search,
+    Zoom,
     History,
-    ZoomIn,
-    ZoomOut,
     Bookmark,
     Shield,
     Lock,
@@ -52,6 +51,7 @@ const fn point(x: f32, y: f32) -> PointF {
 type Graphics = c_void;
 type Pen = c_void;
 type Brush = c_void;
+type Path = c_void;
 type Status = i32;
 
 #[repr(C)]
@@ -97,6 +97,13 @@ struct Api {
         unsafe extern "system" fn(*mut Graphics, *mut Brush, f32, f32, f32, f32) -> Status,
     fill_polygon:
         unsafe extern "system" fn(*mut Graphics, *mut Brush, *const PointF, i32, i32) -> Status,
+    create_path: unsafe extern "system" fn(i32, *mut *mut Path) -> Status,
+    delete_path: unsafe extern "system" fn(*mut Path) -> Status,
+    add_path_arc:
+        unsafe extern "system" fn(*mut Path, f32, f32, f32, f32, f32, f32) -> Status,
+    add_path_line: unsafe extern "system" fn(*mut Path, f32, f32, f32, f32) -> Status,
+    close_path_figure: unsafe extern "system" fn(*mut Path) -> Status,
+    fill_path: unsafe extern "system" fn(*mut Graphics, *mut Brush, *mut Path) -> Status,
 }
 
 fn api() -> Option<&'static Api> {
@@ -148,6 +155,12 @@ unsafe fn load() -> Option<Api> {
         delete_brush: unsafe { symbol(module, b"GdipDeleteBrush\0")? },
         fill_ellipse: unsafe { symbol(module, b"GdipFillEllipse\0")? },
         fill_polygon: unsafe { symbol(module, b"GdipFillPolygon\0")? },
+        create_path: unsafe { symbol(module, b"GdipCreatePath\0")? },
+        delete_path: unsafe { symbol(module, b"GdipDeletePath\0")? },
+        add_path_arc: unsafe { symbol(module, b"GdipAddPathArc\0")? },
+        add_path_line: unsafe { symbol(module, b"GdipAddPathLine\0")? },
+        close_path_figure: unsafe { symbol(module, b"GdipClosePathFigure\0")? },
+        fill_path: unsafe { symbol(module, b"GdipFillPath\0")? },
     })
 }
 
@@ -157,6 +170,176 @@ const fn argb(color: u32) -> u32 {
     let g = (color >> 8) & 0xff;
     let b = (color >> 16) & 0xff;
     0xff00_0000 | (r << 16) | (g << 8) | b
+}
+
+/// Paint one anti-aliased rounded rectangle. `radius` is clamped to half of
+/// the shorter side, so a radius of half the height gives a true pill with
+/// perfect circular end caps. Returns false when GDI+ is unavailable so the
+/// caller can keep its GDI fallback.
+pub unsafe fn fill_round_aa(dc: HDC, rect: &RECT, color: u32, radius: f32) -> bool {
+    let Some(api) = api() else {
+        return false;
+    };
+    let width = (rect.right - rect.left).max(1) as f32;
+    let height = (rect.bottom - rect.top).max(1) as f32;
+    let mut graphics: *mut Graphics = ptr::null_mut();
+    if unsafe { (api.create_from_hdc)(dc, &mut graphics) } != 0 || graphics.is_null() {
+        return false;
+    }
+    unsafe {
+        (api.set_smoothing)(graphics, 4);
+        (api.set_pixel_offset)(graphics, 2);
+    }
+    let ok = unsafe {
+        fill_round_path(
+            api,
+            graphics,
+            rect.left as f32,
+            rect.top as f32,
+            width,
+            height,
+            radius,
+            color,
+        )
+    };
+    unsafe {
+        (api.delete_graphics)(graphics);
+    }
+    ok
+}
+
+/// Paint an anti-aliased pill with a border. The border is painted inside the
+/// rect, so focus can thicken the ring without moving the field.
+pub unsafe fn pill(dc: HDC, rect: &RECT, fill: u32, border: u32, border_width: f32) -> bool {
+    let Some(api) = api() else {
+        return false;
+    };
+    let width = (rect.right - rect.left) as f32;
+    let height = (rect.bottom - rect.top) as f32;
+    if width <= 0.0 || height <= 0.0 {
+        return true;
+    }
+    let mut graphics: *mut Graphics = ptr::null_mut();
+    if unsafe { (api.create_from_hdc)(dc, &mut graphics) } != 0 || graphics.is_null() {
+        return false;
+    }
+    unsafe {
+        (api.set_smoothing)(graphics, 4);
+        (api.set_pixel_offset)(graphics, 2);
+    }
+    let ring = border_width
+        .max(0.0)
+        .min(width / 2.0 - 0.5)
+        .min(height / 2.0 - 0.5);
+    let x = rect.left as f32;
+    let y = rect.top as f32;
+    let ok = unsafe {
+        if ring <= 0.0 {
+            fill_round_path(api, graphics, x, y, width, height, height / 2.0, fill)
+        } else {
+            fill_round_path(api, graphics, x, y, width, height, height / 2.0, border)
+                && fill_round_path(
+                    api,
+                    graphics,
+                    x + ring,
+                    y + ring,
+                    width - 2.0 * ring,
+                    height - 2.0 * ring,
+                    (height - 2.0 * ring) / 2.0,
+                    fill,
+                )
+        }
+    };
+    unsafe {
+        (api.delete_graphics)(graphics);
+    }
+    ok
+}
+
+unsafe fn fill_round_path(
+    api: &Api,
+    graphics: *mut Graphics,
+    x: f32,
+    y: f32,
+    width: f32,
+    height: f32,
+    radius: f32,
+    color: u32,
+) -> bool {
+    if width <= 0.0 || height <= 0.0 {
+        return true;
+    }
+    let radius = radius.max(0.0).min(width / 2.0).min(height / 2.0);
+    let mut brush: *mut Brush = ptr::null_mut();
+    unsafe {
+        if radius <= 0.0 {
+            let corners = [
+                PointF { x, y },
+                PointF {
+                    x: x + width,
+                    y,
+                },
+                PointF {
+                    x: x + width,
+                    y: y + height,
+                },
+                PointF { x, y: y + height },
+            ];
+            if (api.create_fill)(argb(color), &mut brush) == 0 && !brush.is_null() {
+                (api.fill_polygon)(graphics, brush, corners.as_ptr(), corners.len() as i32, 0);
+                (api.delete_brush)(brush);
+                return true;
+            }
+            return false;
+        }
+    }
+    let mut path: *mut Path = ptr::null_mut();
+    if unsafe { (api.create_path)(0, &mut path) } != 0 || path.is_null() {
+        return false;
+    }
+    let diameter = radius * 2.0;
+    let right = x + width;
+    let bottom = y + height;
+    let ok = unsafe {
+        let built = (api.add_path_arc)(path, x, y, diameter, diameter, 180.0, 90.0) == 0
+            && (api.add_path_line)(path, x + radius, y, right - radius, y) == 0
+            && (api.add_path_arc)(path, right - diameter, y, diameter, diameter, 270.0, 90.0)
+                == 0
+            && (api.add_path_line)(path, right, y + radius, right, bottom - radius) == 0
+            && (api.add_path_arc)(
+                path,
+                right - diameter,
+                bottom - diameter,
+                diameter,
+                diameter,
+                0.0,
+                90.0,
+            ) == 0
+            && (api.add_path_line)(path, right - radius, bottom, x + radius, bottom) == 0
+            && (api.add_path_arc)(
+                path,
+                x,
+                bottom - diameter,
+                diameter,
+                diameter,
+                90.0,
+                90.0,
+            ) == 0
+            && (api.add_path_line)(path, x, bottom - radius, x, y + radius) == 0
+            && (api.close_path_figure)(path) == 0;
+        let filled = built
+            && (api.create_fill)(argb(color), &mut brush) == 0
+            && !brush.is_null();
+        if filled {
+            (api.fill_path)(graphics, brush, path);
+            (api.delete_brush)(brush);
+        }
+        filled
+    };
+    unsafe {
+        (api.delete_path)(path);
+    }
+    ok
 }
 
 /// Draw one thin-line icon centered in `rect`.
@@ -358,6 +541,26 @@ unsafe fn paint_shape(
             }
             line(14.8, 14.8, 20.2, 20.2);
         }
+        Icon::Zoom => {
+            let radius = 5.8;
+            let cx = 10.4;
+            let cy = 10.4;
+            unsafe {
+                (api.draw_arc)(
+                    graphics,
+                    pen,
+                    x(cx - radius),
+                    y(cy - radius),
+                    radius * 2.0 * unit,
+                    radius * 2.0 * unit,
+                    0.0,
+                    360.0,
+                );
+            }
+            line(14.7, 14.7, 20.2, 20.2);
+            line(cx, cy - 2.8, cx, cy + 2.8);
+            line(cx - 2.8, cy, cx + 2.8, cy);
+        }
         Icon::History => {
             let radius = 8.0;
             unsafe {
@@ -374,27 +577,6 @@ unsafe fn paint_shape(
             }
             line(12.0, 7.4, 12.0, 12.2);
             line(12.0, 12.2, 15.4, 14.2);
-        }
-        Icon::ZoomIn | Icon::ZoomOut => {
-            let plus = matches!(icon, Icon::ZoomIn);
-            let radius = 6.3;
-            unsafe {
-                (api.draw_arc)(
-                    graphics,
-                    pen,
-                    x(10.2 - radius),
-                    y(10.2 - radius),
-                    radius * 2.0 * unit,
-                    radius * 2.0 * unit,
-                    0.0,
-                    360.0,
-                );
-            }
-            line(14.9, 14.9, 20.4, 20.4);
-            line(7.2, 10.2, 13.2, 10.2);
-            if plus {
-                line(10.2, 7.2, 10.2, 13.2);
-            }
         }
         Icon::Bookmark => {
             lines(&[

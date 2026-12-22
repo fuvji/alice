@@ -2,7 +2,8 @@
 
 `alice.ico` is the app/window/shortcut icon: Alice's arc-and-dot mark with a
 fully transparent background and no plate, disc or ring, stored as a multi-size
-32-bit DIB icon (16, 20, 24, 32, 40, 48, 64, 128 and 256 px). The mark runs
+icon: 32-bit DIB frames at 16, 20, 24, 32, 40 and 48 px, and PNG-compressed
+frames at 64, 128 and 256 px (36,628 bytes total). The mark runs
 from white to iris with a soft dark under-stroke so it reads on both light and
 dark taskbars. It is generated from the same mark as the website by
 `scripts/make-icon.ps1`.

@@ -20,6 +20,11 @@ const ROW_RADIUS: i32 = 8;
 const MENU_W: i32 = 280;
 const ICON_SIZE: i32 = 16;
 const TRAIL_W: i32 = 92;
+const STEPPER_SEG: i32 = 24;
+const STEPPER_VALUE: i32 = 48;
+const STEPPER_H: i32 = 22;
+const STEPPER_EDGE: i32 = 10;
+const STEPPER_W: i32 = STEPPER_SEG * 2 + STEPPER_VALUE;
 
 pub(super) struct Row {
     id: usize,
@@ -27,20 +32,27 @@ pub(super) struct Row {
     shortcut: &'static str,
     icon: Icon,
     check: Option<bool>,
+    /// Row draws the inline `− 100% +` zoom stepper instead of a shortcut.
+    stepper: bool,
 }
 
 pub(super) struct Menu {
     hwnd: HWND,
     rows: Vec<Option<Row>>,
     hover: Option<usize>,
+    /// Zoom segment under the pointer, for the inline zoom stepper.
+    zoom_hot: Option<ZoomPart>,
     /// Row pressed by the left button; release must land on the same row.
     pressed: Option<usize>,
+    /// Zoom segment pressed by the left button.
+    pressed_zoom: Option<ZoomPart>,
     width: i32,
     height: i32,
     row_h: i32,
     sep_h: i32,
     pad: i32,
     radius: i32,
+    dpi: u32,
 }
 
 impl Menu {
@@ -64,6 +76,50 @@ impl Menu {
             return None;
         }
         self.selectable(y)
+    }
+
+    fn stepper(&self, index: usize) -> bool {
+        self.rows
+            .get(index)
+            .and_then(|row| row.as_ref())
+            .is_some_and(|row| row.stepper)
+    }
+
+    /// Three side-by-side hit rects for the inline zoom stepper on `index`.
+    fn zoom_rects(&self, index: usize) -> Option<[RECT; 3]> {
+        if !self.stepper(index) {
+            return None;
+        }
+        let mut top = self.pad;
+        for (at, row) in self.rows.iter().enumerate() {
+            let height = if row.is_some() { self.row_h } else { self.sep_h };
+            if at == index {
+                let seg = sc(self.dpi, STEPPER_SEG);
+                let value = sc(self.dpi, STEPPER_VALUE);
+                let control_h = sc(self.dpi, STEPPER_H).min(self.row_h);
+                let left = self.width - self.pad - sc(self.dpi, STEPPER_EDGE) - (seg * 2 + value);
+                let control_top = top + (self.row_h - control_h) / 2;
+                return Some(zoom_segments(left, control_top, control_h, [seg, value, seg]));
+            }
+            top += height;
+        }
+        None
+    }
+
+    /// Zoom stepper segment under a client point, with its row index.
+    fn zoom_at(&self, x: i32, y: i32) -> Option<(usize, ZoomPart)> {
+        let index = self.row_at(x, y)?;
+        let rects = self.zoom_rects(index)?;
+        for (part, rect) in [
+            (ZoomPart::Minus, rects[0]),
+            (ZoomPart::Value, rects[1]),
+            (ZoomPart::Plus, rects[2]),
+        ] {
+            if inside(&rect, x, y) {
+                return Some((index, part));
+            }
+        }
+        None
     }
 }
 
@@ -106,6 +162,7 @@ fn build_rows(app: &App) -> Vec<Option<Row>> {
             shortcut,
             icon,
             check,
+            stepper: false,
         })
     };
     let bookmarked = page_is_bookmarked(app);
@@ -137,9 +194,14 @@ fn build_rows(app: &App) -> Vec<Option<Row>> {
         ),
         row(MENU_HISTORY, "History", "Ctrl+H", Icon::History, None),
         None,
-        row(MENU_ZOOM_IN, "Zoom in", "Ctrl++", Icon::ZoomIn, None),
-        row(MENU_ZOOM_OUT, "Zoom out", "Ctrl+-", Icon::ZoomOut, None),
-        row(MENU_ZOOM_RESET, "Reset zoom", "Ctrl+0", Icon::Reload, None),
+        Some(Row {
+            id: MENU_ZOOM,
+            label: "Zoom".to_string(),
+            shortcut: "",
+            icon: Icon::Zoom,
+            check: None,
+            stepper: true,
+        }),
         None,
         row(
             MENU_TOGGLE_ADS,
@@ -287,13 +349,16 @@ pub(super) unsafe fn show(app: &mut App) {
             hwnd,
             rows,
             hover: None,
+            zoom_hot: None,
             pressed: None,
+            pressed_zoom: None,
             width,
             height,
             row_h,
             sep_h,
             pad,
             radius,
+            dpi,
         });
         ShowWindow(hwnd, SW_SHOW);
         SetForegroundWindow(hwnd);
@@ -356,6 +421,7 @@ unsafe fn paint_menu(app: &App, hwnd: HWND) {
         let trail = sc(app.dpi, TRAIL_W);
         let edge = sc(app.dpi, 10);
         let check_size = sc(app.dpi, 15);
+        let zoom_pct = zoom_percent(active_zoom(app));
         let mut top = menu.pad;
         for (index, row) in menu.rows.iter().enumerate() {
             match row {
@@ -397,7 +463,9 @@ unsafe fn paint_menu(app: &App, hwnd: HWND) {
                     );
                     let text_left = icon_left + icon_size + scaled(app, 10);
                     let text_right = rect.right - edge;
-                    let label_right = if !row.shortcut.is_empty() {
+                    let label_right = if row.stepper {
+                        text_right - scaled(app, STEPPER_W) - scaled(app, 8)
+                    } else if !row.shortcut.is_empty() {
                         text_right - trail
                     } else if row.check.is_some() {
                         text_right - check_size - scaled(app, 8)
@@ -419,7 +487,26 @@ unsafe fn paint_menu(app: &App, hwnd: HWND) {
                         &mut label_rect,
                         DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX | DT_END_ELLIPSIS,
                     );
-                    if !row.shortcut.is_empty() {
+                    if row.stepper {
+                        if let Some(rects) = menu.zoom_rects(index) {
+                            let container = RECT {
+                                left: rects[0].left,
+                                top: rects[0].top,
+                                right: rects[2].right,
+                                bottom: rects[0].bottom,
+                            };
+                            paint_zoom_stepper(
+                                app,
+                                dc,
+                                &container,
+                                &rects,
+                                zoom_pct,
+                                menu.zoom_hot,
+                                menu.pressed_zoom,
+                                false,
+                            );
+                        }
+                    } else if !row.shortcut.is_empty() {
                         let mut shortcut_rect = RECT {
                             left: text_right - trail,
                             top: rect.top,
@@ -435,8 +522,7 @@ unsafe fn paint_menu(app: &App, hwnd: HWND) {
                             &mut shortcut_rect,
                             DT_RIGHT | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX,
                         );
-                    }
-                    if let Some(true) = row.check {
+                    } else if let Some(true) = row.check {
                         let check_left = text_right - check_size;
                         let check_top = rect.top + (menu.row_h - check_size) / 2;
                         let check_rect = RECT {
@@ -477,8 +563,10 @@ unsafe extern "system" fn popup_proc(hwnd: HWND, msg: u32, w: WPARAM, l: LPARAM)
                 let y = ((l as u32 >> 16) & 0xffff) as i16 as i32;
                 if let Some(menu) = app.menu.as_mut() {
                     let hover = menu.row_at(x, y);
-                    if menu.hover != hover {
+                    let zoom = menu.zoom_at(x, y).map(|(_, part)| part);
+                    if menu.hover != hover || menu.zoom_hot != zoom {
                         menu.hover = hover;
+                        menu.zoom_hot = zoom;
                         InvalidateRect(hwnd, ptr::null(), 0);
                     }
                 }
@@ -496,33 +584,58 @@ unsafe extern "system" fn popup_proc(hwnd: HWND, msg: u32, w: WPARAM, l: LPARAM)
                     // Do not take focus back from the window the user clicked.
                     close(app, false);
                 } else if let Some(menu) = app.menu.as_mut() {
-                    let pressed = menu.row_at(x, y);
-                    menu.pressed = pressed;
-                    if menu.hover != pressed {
-                        menu.hover = pressed;
-                        InvalidateRect(hwnd, ptr::null(), 0);
+                    let row = menu.row_at(x, y);
+                    let zoom = menu.zoom_at(x, y);
+                    if let Some((index, part)) = zoom {
+                        menu.hover = Some(index);
+                        menu.zoom_hot = Some(part);
+                        menu.pressed = None;
+                        menu.pressed_zoom = Some(part);
+                    } else {
+                        menu.hover = row;
+                        menu.zoom_hot = None;
+                        menu.pressed = row.filter(|index| !menu.stepper(*index));
+                        menu.pressed_zoom = None;
                     }
+                    InvalidateRect(hwnd, ptr::null(), 0);
                 }
                 0
             }
             WM_LBUTTONUP => {
                 let x = (l as u32 & 0xffff) as i16 as i32;
                 let y = ((l as u32 >> 16) & 0xffff) as i16 as i32;
-                let (hit, outside) = match app.menu.as_ref() {
+                let (hit, zoom_hit, outside) = match app.menu.as_ref() {
                     Some(menu) => {
                         let row = menu.row_at(x, y);
                         let outside = x < 0 || y < 0 || x >= menu.width || y >= menu.height;
+                        let zoom_now = menu.zoom_at(x, y).map(|(_, part)| part);
+                        let zoom_hit = match (menu.pressed_zoom, zoom_now) {
+                            (Some(pressed), Some(now)) if pressed == now => Some(pressed),
+                            _ => None,
+                        };
                         let hit = match (menu.pressed, row) {
                             (Some(pressed), Some(index)) if pressed == index => {
                                 menu.rows[index].as_ref().map(|row| row.id)
                             }
                             _ => None,
                         };
-                        (hit, outside)
+                        (hit, zoom_hit, outside)
                     }
-                    None => (None, false),
+                    None => (None, None, false),
                 };
-                if let Some(id) = hit {
+                if let Some(part) = zoom_hit {
+                    match part {
+                        ZoomPart::Minus => zoom_active(app, -1),
+                        ZoomPart::Value => zoom_active(app, 0),
+                        ZoomPart::Plus => zoom_active(app, 1),
+                    }
+                    if let Some(menu) = app.menu.as_mut() {
+                        menu.pressed = None;
+                        menu.pressed_zoom = None;
+                        menu.zoom_hot = Some(part);
+                        InvalidateRect(hwnd, ptr::null(), 0);
+                    }
+                } else if let Some(id) = hit {
                     activate(app, id);
                 } else if outside {
                     // Press inside, drag out and release cancels the menu and
@@ -530,7 +643,9 @@ unsafe extern "system" fn popup_proc(hwnd: HWND, msg: u32, w: WPARAM, l: LPARAM)
                     close(app, true);
                 } else if let Some(menu) = app.menu.as_mut() {
                     menu.pressed = None;
+                    menu.pressed_zoom = None;
                     menu.hover = menu.row_at(x, y);
+                    menu.zoom_hot = menu.zoom_at(x, y).map(|(_, part)| part);
                     InvalidateRect(hwnd, ptr::null(), 0);
                 }
                 0
@@ -547,6 +662,25 @@ unsafe extern "system" fn popup_proc(hwnd: HWND, msg: u32, w: WPARAM, l: LPARAM)
                             let hover = step(menu, w as i32 == VK_DOWN);
                             if hover.is_some() && menu.hover != hover {
                                 menu.hover = hover;
+                                InvalidateRect(hwnd, ptr::null(), 0);
+                            }
+                        }
+                    }
+                    VK_LEFT | VK_RIGHT => {
+                        let on_stepper = app
+                            .menu
+                            .as_ref()
+                            .and_then(|menu| menu.hover)
+                            .is_some_and(|index| {
+                                app.menu
+                                    .as_ref()
+                                    .is_some_and(|menu| menu.stepper(index))
+                            });
+                        if on_stepper {
+                            let direction = if w as i32 == VK_RIGHT { 1 } else { -1 };
+                            zoom_active(app, direction);
+                            if let Some(menu) = app.menu.as_mut() {
+                                menu.zoom_hot = None;
                                 InvalidateRect(hwnd, ptr::null(), 0);
                             }
                         }
@@ -596,19 +730,23 @@ mod tests {
                 shortcut: "",
                 icon: Icon::Plus,
                 check: None,
+                stepper: false,
             })
         };
         Menu {
             hwnd: ptr::null_mut(),
             rows: vec![row(10), None, row(20), row(30)],
             hover: None,
+            zoom_hot: None,
             pressed: None,
+            pressed_zoom: None,
             width: 200,
             height: 120,
             row_h: 28,
             sep_h: 9,
             pad: 6,
             radius: 12,
+            dpi: 96,
         }
     }
 
@@ -622,6 +760,35 @@ mod tests {
         assert_eq!(menu.row_at(198, 10), None); // right padding
         assert_eq!(menu.row_at(50, 80), Some(3));
         assert_eq!(menu.row_at(50, 200), None); // below the last row
+    }
+
+    #[test]
+    fn menu_zoom_row_has_three_hit_parts() {
+        assert_eq!(STEPPER_W, 96);
+        let mut menu = test_menu();
+        menu.rows[2] = Some(Row {
+            id: MENU_ZOOM,
+            label: "Zoom".to_string(),
+            shortcut: "",
+            icon: Icon::Zoom,
+            check: None,
+            stepper: true,
+        });
+        let rects = menu.zoom_rects(2).expect("zoom stepper");
+        assert!(menu.zoom_rects(0).is_none());
+        for (part, rect) in [
+            (ZoomPart::Minus, rects[0]),
+            (ZoomPart::Value, rects[1]),
+            (ZoomPart::Plus, rects[2]),
+        ] {
+            let x = (rect.left + rect.right) / 2;
+            let y = (rect.top + rect.bottom) / 2;
+            assert_eq!(menu.zoom_at(x, y), Some((2, part)));
+        }
+        let row_y = (rects[0].top + rects[0].bottom) / 2;
+        assert_eq!(menu.zoom_at(rects[0].left - 1, row_y), None);
+        assert!(rects[0].left >= menu.pad);
+        assert!(rects[2].right <= menu.width - menu.pad);
     }
 
     #[test]

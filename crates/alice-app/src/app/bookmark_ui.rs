@@ -237,7 +237,8 @@ pub(super) fn bookmark_index_at(app: &App, x: i32, y: i32, width: i32) -> Option
     }
     book_hits(app, width)
         .iter()
-        .position(|hit| x >= hit.rect.left && x < hit.rect.right && y >= hit.rect.top && y < hit.rect.bottom)
+        .find(|hit| x >= hit.rect.left && x < hit.rect.right && y >= hit.rect.top && y < hit.rect.bottom)
+        .map(|hit| hit.index)
 }
 
 /// Normalize a user-typed bookmark address. Bare hosts become HTTPS URLs;
