@@ -29,7 +29,7 @@ pub const ENGINE_ARGUMENTS: &str = "--disable-background-networking \
 --disable-domain-reliability --disable-client-side-phishing-detection \
 --disable-default-apps --disable-breakpad --disable-crash-reporter \
 --disable-component-extensions-with-background-pages --no-pings \
---no-first-run --no-default-browser-check --disable-field-trial-config \
+--no-first-run --no-default-browser-check --disable-field-trial-config --disable-notifications \
 --accept-lang=en-US,en --lang=en-US --force-dark-mode \
 --disable-features=msEdgeOnRamp,msEdgeIdentityFeature,msEdgeFRE,msEdgeSync,msEdgeCollections,msEdgeShopping,msSmartScreenProtection,Translate,OptimizationHints,MediaRouter,InterestFeedContentSuggestions,AutofillServerCommunication,PrivacySandboxSettings4,PrivacySandboxAdsAPIs,TopicsAPI,AttributionReporting,AttributionReportingCrossAppWeb,InterestGroupStorage,PrivateAggregationApi,SharedStorageAPI,TrustTokens,FirstPartySets,RelatedWebsiteSets,SegmentationPlatform,NetworkTimeServiceQuerying";
 
@@ -46,6 +46,7 @@ const IID_UNKNOWN: GUID = guid(0, 0, 0, [0xc0, 0x00, 0x00, 0x00, 0x00, 0x00, 0x0
 const IID_ENV_OPTIONS: GUID = guid(0x2fde08a8, 0x1e9a, 0x4766, [0x8c, 0x05, 0x95, 0xa9, 0xce, 0xb9, 0xd1, 0xc5]);
 const IID_SETTINGS4: GUID = guid(0xcb56846c, 0x4168, 0x4d53, [0xb0, 0x4f, 0x03, 0xb6, 0xd6, 0x79, 0x6f, 0xf2]);
 const IID_SETTINGS8: GUID = guid(0x9e6b0e8f, 0x86ad, 0x4e81, [0x81, 0x47, 0xa9, 0xb5, 0xed, 0xb6, 0x86, 0x50]);
+const IID_CORE_8: GUID = guid(0xe9632730, 0x6e1e, 0x43ab, [0xb7, 0xb8, 0x7b, 0x2c, 0x9e, 0x62, 0xe0, 0x94]);
 const IID_CORE_19: GUID = guid(0x6921f954, 0x79b0, 0x437f, [0xa9, 0x97, 0xc8, 0x58, 0x11, 0x89, 0x7c, 0x68]);
 const IID_CORE_3: GUID = guid(0xa0d6df20, 0x3b92, 0x416d, [0xaa, 0x0c, 0x43, 0x7a, 0x9c, 0x72, 0x78, 0x57]);
 
@@ -77,6 +78,7 @@ pub const EVENT_NEW_WINDOW: u32 = 5;
 pub const EVENT_ACCELERATOR_KEY: u32 = 6;
 pub const EVENT_WEB_RESOURCE: u32 = 7;
 pub const EVENT_PERMISSION_REQUESTED: u32 = 8;
+pub const EVENT_AUDIO: u32 = 9;
 
 #[repr(C)]
 pub struct EnvHandlerVtbl {
@@ -1199,6 +1201,72 @@ pub unsafe fn accelerator_handled(args: *mut c_void, handled: bool) {
     unsafe {
         (vtbl::<AccelArgsVtbl>(args).put_handled)(args, handled as i32);
     }
+}
+
+/// Read the muted flag through ICoreWebView2_8 (vtable slot 83).
+pub unsafe fn core_is_muted(core: *mut c_void) -> Option<bool> {
+    let (object, entry) = unsafe { interface_entry(core, &IID_CORE_8, 83) };
+    if object.is_null() {
+        return None;
+    }
+    let get: unsafe extern "system" fn(*mut c_void, *mut i32) -> Hr =
+        unsafe { std::mem::transmute(entry) };
+    let mut value = 0i32;
+    let ok = unsafe { get(object, &mut value) } >= 0;
+    unsafe { com_release(object) };
+    ok.then_some(value != 0)
+}
+
+/// Mute or unmute every audio stream in one view (ICoreWebView2_8 slot 84).
+pub unsafe fn core_set_muted(core: *mut c_void, muted: bool) -> bool {
+    let (object, entry) = unsafe { interface_entry(core, &IID_CORE_8, 84) };
+    if object.is_null() {
+        return false;
+    }
+    let set: unsafe extern "system" fn(*mut c_void, i32) -> Hr =
+        unsafe { std::mem::transmute(entry) };
+    let ok = unsafe { set(object, muted as i32) } >= 0;
+    unsafe { com_release(object) };
+    ok
+}
+
+/// True while this view is producing audio (ICoreWebView2_8 slot 87).
+pub unsafe fn core_is_playing_audio(core: *mut c_void) -> Option<bool> {
+    let (object, entry) = unsafe { interface_entry(core, &IID_CORE_8, 87) };
+    if object.is_null() {
+        return None;
+    }
+    let get: unsafe extern "system" fn(*mut c_void, *mut i32) -> Hr =
+        unsafe { std::mem::transmute(entry) };
+    let mut value = 0i32;
+    let ok = unsafe { get(object, &mut value) } >= 0;
+    unsafe { com_release(object) };
+    ok.then_some(value != 0)
+}
+
+/// Subscribe to IsMutedChanged (slot 81) and IsDocumentPlayingAudioChanged
+/// (slot 85) on ICoreWebView2_8. Both callbacks carry the view as sender.
+pub unsafe fn core_add_audio_events(
+    core: *mut c_void,
+    app: *mut c_void,
+    tag: usize,
+    callback: EventCallback,
+) {
+    let object = unsafe { query_interface(core, &IID_CORE_8) };
+    if object.is_null() {
+        return;
+    }
+    let table = unsafe { *(object as *mut *const *const c_void) };
+    for slot in [81usize, 85usize] {
+        let handler = unsafe { event_handler(app, tag, EVENT_AUDIO, callback) };
+        let add: unsafe extern "system" fn(*mut c_void, *mut EventHandler, *mut Token) -> Hr =
+            unsafe { std::mem::transmute(*table.add(slot)) };
+        let mut token: Token = 0;
+        unsafe {
+            let _ = add(object, handler, &mut token);
+        }
+    }
+    unsafe { com_release(object) };
 }
 
 /// ICoreWebView2_19::put_MemoryUsageTargetLevel. `low` asks the renderer to

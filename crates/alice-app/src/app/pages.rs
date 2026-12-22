@@ -261,17 +261,13 @@ input{flex:1;min-width:0;height:36px;background:transparent;border:0;outline:0;c
 button{display:inline-flex;align-items:center;justify-content:center;height:36px;background:#7c8cff;color:#0d0e13;border:0;border-radius:999px;padding:0 16px;font:100 13px/1 'Segoe UI',system-ui;cursor:pointer;box-shadow:inset 0 1px 0 rgba(255,255,255,.2);transition:filter .16s,transform .16s}button:hover{filter:brightness(1.08)}button:active{transform:scale(.98)}
 button:focus-visible{outline:2px solid #b8c0ff;outline-offset:2px}@media (prefers-reduced-motion:reduce){*{transition:none!important;animation:none!important}}
 </style></head><body><main><div class="brand"><span class="logo">{{MARK}}</span><span class="wordmark">alice</span></div>
-<form id="f" action="{{ACTION}}" method="get"><span class="qmark" aria-hidden="true"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round"><circle cx="10.5" cy="10.5" r="6.5"/><path d="M15.5 15.5L21 21"/></svg></span><input id="q" name="{{QUERY_KEY}}" autofocus autocomplete="off" spellcheck="false" placeholder="Search or enter address" aria-label="Search or enter address"><button type="submit">Search</button></form></main>
+<form id="f" action="{{ACTION}}" method="get"><span class="qmark" aria-hidden="true"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round"><circle cx="10.5" cy="10.5" r="6.5"/><path d="M15.5 15.5L21 21"/></svg></span><input id="q" name="{{QUERY_KEY}}" autocomplete="off" spellcheck="false" placeholder="Search or enter address" aria-label="Search or enter address"><button type="submit">Search</button></form></main>
 <script>
 (function(){
   var form=document.getElementById('f'),input=document.getElementById('q');
   var bangs={{BANGS}},action={{ACTION_JS}},key={{KEY_JS}};
   function enc(v){return encodeURIComponent(v).replace(/%20/g,'+');}
   function go(url){location.href=url;}
-  function focusSearch(){try{input.focus({preventScroll:true});input.setSelectionRange(input.value.length,input.value.length);}catch(_){}}
-  input.focus();focusSearch();setTimeout(focusSearch,0);
-  window.addEventListener('load',focusSearch);window.addEventListener('pageshow',focusSearch);
-  document.addEventListener('visibilitychange',function(){if(!document.hidden)focusSearch();});
   input.addEventListener('keydown',function(e){if(e.key==='Escape')input.value='';});
   form.addEventListener('submit',function(e){
     var text=input.value.trim();
@@ -395,7 +391,7 @@ fn page_shell(title: &str, body: &str) -> String {
          .switch.on{{background:rgba(124,140,255,.9)}}.switch.on i{{transform:translateX(16px);background:#fff}}\
          .stats{{display:grid;grid-template-columns:repeat(4,1fr);gap:8px}}.stat{{padding:13px 15px;border-radius:18px;background:rgba(255,255,255,.03);border:1px solid rgba(255,255,255,.07)}}\
          .stat span{{display:block;font-size:11.5px;letter-spacing:.02em;color:#9aa0b0}}.stat .v{{display:block;font-weight:100;font-size:22px;letter-spacing:-.02em;margin-top:3px;font-variant-numeric:tabular-nums}}.host{{color:#f4f5f8;font-weight:100}}\
-         .actions{{display:flex;gap:8px;flex-wrap:wrap;margin-top:14px}}.mini{{font-size:12.5px;color:#c9cdd8;padding:8px 16px;border-radius:999px;border:1px solid rgba(255,255,255,.1);background:rgba(255,255,255,.04);text-decoration:none;transition:background .18s,color .18s}}\
+         .actions{{display:flex;gap:8px;flex-wrap:wrap;margin-top:14px}}.mini{{font-size:12.5px;color:#c9cdd8;padding:8px 16px;border-radius:999px;border:1px solid rgba(255,255,255,.1);background:rgba(255,255,255,.04);text-decoration:none;transition:background .18s,color .18s}}.row .mini{{margin-left:auto;flex:none;padding:6px 14px}}\
          .mini:hover{{background:rgba(255,255,255,.085);color:#fff;text-decoration:none}}\
          @media (max-width:560px){{.stats{{grid-template-columns:1fr 1fr}}}}\n         @media (prefers-reduced-motion:reduce){{*{{transition:none!important;animation:none!important}}}}\
          </style></head><body>\
@@ -446,6 +442,7 @@ pub(super) fn internal_page_html(app: &App, page: &str) -> String {
             let counters = app.session.stats();
             let body = format!(
                 "<h2>Protection</h2><div class=\"rows\">{}{}{}{}{}{}</div>\
+                 <h2>Browser</h2><div class=\"rows\"><div class=\"row\"><span class=\"copy\"><span class=\"label\">Default browser</span><small>Register Alice, then confirm it in Windows Default apps.</small></span><a class=\"mini\" href=\"alice:settings?action=default\">Set default</a></div><div class=\"row\"><span class=\"copy\"><span class=\"label\">Updates</span><small>{}</small></span><a class=\"mini\" href=\"alice:settings?action=update\">Check now</a></div></div>\
                  <h2>Session</h2><div class=\"stats\"><div class=\"stat\"><span>Host rules</span><span class=\"v\">{}</span></div><div class=\"stat\"><span>Site rules</span><span class=\"v\">{}</span></div><div class=\"stat\"><span>Blocked</span><span class=\"v\">{}</span></div><div class=\"stat\"><span>Requests</span><span class=\"v\">{}</span></div></div>\
                  <div class=\"actions\"><a class=\"mini\" href=\"alice:settings?clear=history\">Clear history</a><a class=\"mini\" href=\"alice:settings?clear=cache\">Wipe session cache</a></div>",
                 toggle_row("Block ads & trackers", "uBlock Origin hosts stop before a socket opens.", "block_ads", app.settings.block_ads),
@@ -454,6 +451,7 @@ pub(super) fn internal_page_html(app: &App, page: &str) -> String {
                 toggle_row("Strip tracking parameters", "Removes utm_*, fbclid and gclid.", "strip_trackers", app.settings.strip_trackers),
                 toggle_row("Withhold cross-site referrers", "Other sites do not learn the page that sent you.", "strict_referrer", app.settings.strict_referrer),
                 toggle_row("Erase session data", "Deletes cookies, cache and storage on launch.", "ephemeral", app.settings.ephemeral),
+                escape_html(&app.update_status),
                 stats.rules,
                 stats.site_cosmetic,
                 counters.blocked,

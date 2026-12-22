@@ -4,6 +4,7 @@
 //! Every tab owns its own WebView2 controller, and only the active tab is
 //! visible. No Helium, Edge or Chrome window is launched.
 
+use std::collections::{HashMap, HashSet};
 use std::ffi::c_void;
 use std::fs;
 use std::io::Write as _;
@@ -30,6 +31,7 @@ mod menu;
 mod pages;
 use pages::{blocked_html, cosmetic_script, internal_page_html, new_tab_html, FIND_SCRIPT};
 
+const GW_OWNER: u32 = 4;
 const LOADER: &[u8] = include_bytes!("../../../runtime/WebView2Loader.dll");
 const ICON: &[u8] = include_bytes!("../../../runtime/alice.ico");
 
@@ -43,9 +45,15 @@ const BUTTON: i32 = 28;
 const GAP: i32 = 3;
 const PAD: i32 = 6;
 const FIELD: i32 = 28;
-/// Helium Compact caps the address field so the bar stays dense: tabs sit
-/// right after the field and the rest of the bar is free drag space.
-const FIELD_MAX: i32 = 440;
+/// A compact address field leaves the bar for tabs: the star lives inside the
+/// field on the right, so tabs start right after a short field.
+const FIELD_MAX: i32 = 300;
+/// Inline star button inside the right end of the address field.
+const STAR: i32 = 24;
+/// Speaker button on a tab that is playing or muted.
+const MUTE: i32 = 18;
+/// Favicon size on a bookmark chip.
+const FAVICON: i32 = 16;
 /// Single-line edit controls draw text from their top edge. The edit window is
 /// a centered band of this height inside the field so the text sits exactly in
 /// the vertical centre.
@@ -116,8 +124,9 @@ const WM_APP_REOPEN_TAB: u32 = 0x8006;
 const WM_APP_EDIT_BOOKMARK: u32 = 0x8007;
 const WM_APP_UPDATE: u32 = 0x8008;
 const WM_APP_MENU: u32 = 0x8009;
+const WM_APP_ICONS: u32 = 0x800A;
 const UPDATE_RECHECK_MS: u64 = 6 * 60 * 60 * 1_000;
-const UPDATE_INSTALL_REST_MS: u64 = 10_000;
+const UPDATE_INSTALL_REST_MS: u64 = 4_000;
 const MB_ICONINFORMATION: u32 = 0x0000_0040;
 
 const MENU_NEW_TAB: usize = 101;
@@ -133,6 +142,7 @@ const MENU_TOGGLE_TRACKERS: usize = 110;
 const MENU_SETTINGS: usize = 111;
 const MENU_FIND: usize = 114;
 const MENU_UPDATE: usize = 116;
+const MENU_DEFAULT: usize = 117;
 const EM_SETMARGINS: u32 = 0xD3;
 
 const fn rgb(r: u8, g: u8, b: u8) -> u32 {
@@ -161,6 +171,10 @@ struct Tab {
     discarded: bool,
     /// A rebuild request for a released view is in flight.
     rebuilding: bool,
+    /// The page is producing audio (ICoreWebView2_8 IsDocumentPlayingAudio).
+    audible: bool,
+    /// The whole view is muted (ICoreWebView2_8 IsMuted).
+    muted: bool,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -225,6 +239,8 @@ struct App {
     update_status: String,
     /// Open Helium-style main menu popup, if any.
     menu: Option<menu::Menu>,
+    /// Loaded bookmark favicons keyed by host.
+    favicons: HashMap<String, HICON>,
     check: check::Runtime,
 }
 
@@ -238,12 +254,14 @@ struct TabHit {
     id: usize,
     rect: RECT,
     close: RECT,
+    mute: RECT,
 }
 
 struct BookHit {
     rect: RECT,
     url: String,
     label: String,
+    host: String,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -415,6 +433,13 @@ pub fn run() {
         enable_dark_menus();
         reset_log();
         set_app_id();
+        if check == Check::None {
+            // Make Alice a registered browser candidate in HKCU so Windows
+            // Default apps lists it. Only the user can confirm the choice.
+            if register_default_browser() {
+                log("default browser capability registered");
+            }
+        }
 
         // One Alice per desktop. A second launch restores the window it finds
         // instead of paying for another WebView2 environment. The isolated
@@ -426,6 +451,11 @@ pub fn run() {
                 let class = wide("AliceNativeWindow");
                 let existing = FindWindowW(class.as_ptr(), ptr::null());
                 if !existing.is_null() {
+                    // A link clicked in another app starts Alice with the URL.
+                    // Hand it to the running window instead of dropping it.
+                    if !initial.is_empty() {
+                        forward_url(existing, &initial);
+                    }
                     ShowWindow(existing, SW_RESTORE);
                     SetForegroundWindow(existing);
                 }
@@ -554,6 +584,7 @@ pub fn run() {
             update_ready: None,
             update_status: "Update check has not run yet.".to_string(),
             menu: None,
+            favicons: HashMap::new(),
             check: runtime,
         });
 
@@ -561,6 +592,7 @@ pub fn run() {
         boot_mark("app_ready");
         build_chrome(&mut app);
         layout(&mut app);
+        bookmark_ui::refresh_favicons(&mut app);
         SetTimer(hwnd, TIMER_IDLE, IDLE_TICK_MS, ptr::null_mut());
         if check == Check::Idle {
             SetTimer(
@@ -619,6 +651,141 @@ fn set_app_id() {
     unsafe {
         let id = wide("Alice.Browser");
         let _ = SetCurrentProcessExplicitAppUserModelID(id.as_ptr());
+    }
+}
+
+/// Create a registry key under HKCU and set one string value.
+fn reg_string(key: &str, name: Option<&str>, value: &str) -> bool {
+    unsafe {
+        let sub = wide(key);
+        let mut handle: HKEY = ptr::null_mut();
+        let mut disposition = 0u32;
+        let created = RegCreateKeyExW(
+            hkey_current_user(),
+            sub.as_ptr(),
+            0,
+            ptr::null(),
+            0,
+            0x0002_0006, // KEY_WRITE
+            ptr::null_mut(),
+            &mut handle,
+            &mut disposition,
+        );
+        if created != 0 || handle.is_null() {
+            return false;
+        }
+        let name_w = name.map(wide);
+        let data = wide(value);
+        let bytes = (data.len() * 2) as u32;
+        let ok = RegSetValueExW(
+            handle,
+            name_w.as_ref().map_or(ptr::null(), |text| text.as_ptr()),
+            0,
+            1, // REG_SZ
+            data.as_ptr() as *const u8,
+            bytes,
+        ) == 0;
+        RegCloseKey(handle);
+        ok
+    }
+}
+
+/// Register Alice as a per-user browser candidate: StartMenuInternet client,
+/// HTTP/HTTPS and web document associations, and the RegisteredApplications
+/// entry that Windows Default apps reads. Windows still requires the user to
+/// confirm the default in Settings; this makes Alice appear there.
+fn register_default_browser() -> bool {
+    let Ok(exe) = std::env::current_exe() else {
+        return false;
+    };
+    let exe = exe.to_string_lossy();
+    let quoted = format!("\"{exe}\"");
+    let open = format!("\"{exe}\" \"%1\"");
+    let icon = format!("\"{exe}\",0");
+    let caps = r"Software\Clients\StartMenuInternet\Alice\Capabilities";
+    let mut ok = true;
+    ok &= reg_string(caps, Some("ApplicationName"), "Alice");
+    ok &= reg_string(caps, Some("ApplicationDescription"), "Alice - the quiet browser");
+    ok &= reg_string(caps, Some("ApplicationIcon"), &icon);
+    let urls = format!(r"{caps}\URLAssociations");
+    ok &= reg_string(&urls, Some("http"), "AliceHTML");
+    ok &= reg_string(&urls, Some("https"), "AliceHTML");
+    let files = format!(r"{caps}\FileAssociations");
+    for ext in [".htm", ".html", ".shtml", ".xht", ".xhtml"] {
+        ok &= reg_string(&files, Some(ext), "AliceHTML");
+    }
+    ok &= reg_string(
+        r"Software\RegisteredApplications",
+        Some("Alice"),
+        caps,
+    );
+    let client = r"Software\Clients\StartMenuInternet\Alice";
+    ok &= reg_string(&format!(r"{client}\DefaultIcon"), None, &icon);
+    ok &= reg_string(&format!(r"{client}\shell\open\command"), None, &quoted);
+    ok &= reg_string(
+        r"Software\Classes\AliceHTML",
+        None,
+        "Alice HTML Document",
+    );
+    ok &= reg_string(r"Software\Classes\AliceHTML\DefaultIcon", None, &icon);
+    ok &= reg_string(
+        r"Software\Classes\AliceHTML\Application",
+        Some("ApplicationName"),
+        "Alice",
+    );
+    ok &= reg_string(
+        r"Software\Classes\AliceHTML\Application",
+        Some("ApplicationIcon"),
+        &icon,
+    );
+    ok &= reg_string(r"Software\Classes\AliceHTML\shell\open\command", None, &open);
+    ok
+}
+
+/// Open the Windows Default apps page directly on Alice's entry. Windows 11
+/// 22H2 with the 2023-04 update or later honours registeredAppUser; older
+/// builds fall back to the main Default apps page.
+unsafe fn open_default_apps() {
+    unsafe {
+        let verb = wide("open");
+        let target = wide("ms-settings:defaultapps?registeredAppUser=Alice");
+        let opened = ShellExecuteW(
+            ptr::null_mut(),
+            verb.as_ptr(),
+            target.as_ptr(),
+            ptr::null(),
+            ptr::null(),
+            SW_SHOWNORMAL,
+        );
+        if opened as isize <= 32 {
+            let fallback = wide("ms-settings:defaultapps");
+            ShellExecuteW(
+                ptr::null_mut(),
+                verb.as_ptr(),
+                fallback.as_ptr(),
+                ptr::null(),
+                ptr::null(),
+                SW_SHOWNORMAL,
+            );
+        }
+    }
+}
+
+/// Hand a URL from a second launch to the running window.
+unsafe fn forward_url(hwnd: HWND, url: &str) {
+    let data = wide(url);
+    let copy = COPYDATASTRUCT {
+        dw_data: 1,
+        cb_data: (data.len() * 2) as u32,
+        lp_data: data.as_ptr() as *mut c_void,
+    };
+    unsafe {
+        SendMessageW(
+            hwnd,
+            WM_COPYDATA,
+            0,
+            &copy as *const COPYDATASTRUCT as isize,
+        );
     }
 }
 
@@ -912,6 +1079,7 @@ unsafe fn toggle_bookmark(app: &mut App) {
         log(&format!("bookmark added · {url}"));
     }
     save_bookmarks(&app.bookmarks);
+    bookmark_ui::refresh_favicons(app);
     update_star(app);
 }
 
@@ -968,6 +1136,20 @@ unsafe fn apply_settings_command(app: &mut App, index: usize, uri: &str) {
         return;
     };
     let (action, value) = query.split_once('=').unwrap_or((query, ""));
+    if action == "action" {
+        match value {
+            "default" => {
+                register_default_browser();
+                open_default_apps();
+            }
+            "update" => {
+                spawn_update_check(app, true);
+                refresh_internal_page(app, index, "alice:settings");
+            }
+            _ => {}
+        }
+        return;
+    }
     match (action, value) {
         ("toggle", "block_ads") => app.settings.block_ads = !app.settings.block_ads,
         ("toggle", "https_upgrade") => app.settings.https_upgrade = !app.settings.https_upgrade,
@@ -1095,6 +1277,10 @@ unsafe fn handle_menu_command(app: &mut App, command: usize) {
         }
         MENU_SETTINGS => open_internal(app, "alice:settings"),
         MENU_FIND => find_in_page(app),
+        MENU_DEFAULT => {
+            register_default_browser();
+            open_default_apps();
+        }
         _ => {}
     }
 }
@@ -1125,7 +1311,7 @@ fn book_hits(app: &App, width: i32) -> Vec<BookHit> {
             &bookmark.title
         };
         let text_width = label.chars().count() as i32 * scaled(app, 7);
-        let item_width = (text_width + scaled(app, 36)).clamp(scaled(app, 72), scaled(app, 200));
+        let item_width = (text_width + scaled(app, 46)).clamp(scaled(app, 80), scaled(app, 208));
         if x + item_width > width - pad {
             break;
         }
@@ -1138,6 +1324,7 @@ fn book_hits(app: &App, width: i32) -> Vec<BookHit> {
             },
             url: bookmark.url.clone(),
             label: label.to_string(),
+            host: bookmark_ui::url_host(&bookmark.url),
         });
         x += item_width + gap;
     }
@@ -1274,9 +1461,35 @@ fn tab_close_rect(rect: &RECT, dpi: u32, field: i32, top: i32) -> RECT {
     }
 }
 
+/// Speaker button on a tab. It sits left of the close cross and only exists
+/// when the tab is wide enough for both glyphs.
+fn tab_mute_rect(rect: &RECT, dpi: u32, field: i32, top: i32) -> RECT {
+    let mute = sc(dpi, MUTE);
+    let close = sc(dpi, CLOSE);
+    let margin = sc(dpi, 4);
+    let gap = sc(dpi, 2);
+    if rect.right - rect.left < margin + close + gap + mute + margin {
+        return RECT {
+            left: 0,
+            top: 0,
+            right: 0,
+            bottom: 0,
+        };
+    }
+    let right = rect.right - margin - close - gap;
+    RECT {
+        left: right - mute,
+        top: top + (field - mute) / 2,
+        right,
+        bottom: top + (field + mute) / 2,
+    }
+}
+
 /// Pure compact-bar geometry, unit-tested across widths, DPI scales and tab
-/// counts. Order: back, forward, reload, address field, tab window, overflow
-/// chip (when tabs do not fit at TAB_MIN), new-tab button, star, menu.
+/// counts. Order: back, forward, reload, compact address field with the star
+/// inside its right end, tabs, overflow chip (when tabs do not fit at
+/// TAB_MIN), new-tab button directly after the last tab, and the menu. The
+/// space between the new-tab button and the menu stays free for dragging.
 fn chrome_geometry<I>(width: i32, dpi: u32, ids: I, active: Option<usize>) -> ChromeLayout
 where
     I: ExactSizeIterator<Item = usize>,
@@ -1302,14 +1515,8 @@ where
         right: width - pad,
         bottom,
     };
-    let star = RECT {
-        left: menu.left - gap - button,
-        top,
-        right: menu.left - gap,
-        bottom,
-    };
-    let tabs_right = star.left - gap;
-    let available = (tabs_right - left_end).max(0);
+    let right_end = menu.left - gap;
+    let available = (right_end - left_end).max(0);
 
     let new_width = sc(dpi, NEW_TAB);
     let count = ids.len() as i32;
@@ -1319,7 +1526,7 @@ where
     } else {
         new_width
     };
-    let min_field = sc(dpi, 180).min((available / 2).max(1));
+    let min_field = sc(dpi, 150).min((available / 2).max(1));
     let field_width = if available >= natural_tabs + gap + min_field {
         (available - gap - natural_tabs).min(sc(dpi, FIELD_MAX))
     } else {
@@ -1328,71 +1535,101 @@ where
             .min((available - gap - new_width).max(1))
             .max(1)
     };
-    let tabs_area = (available - gap - field_width).max(0);
     let edit = RECT {
         left: left_end,
         top,
         right: left_end + field_width,
         bottom,
     };
+    let star_size = sc(dpi, STAR).min(field_width.max(1));
+    let star_inset = sc(dpi, 3);
+    let star_left = (edit.right - star_inset - star_size).max(edit.left);
+    let star = RECT {
+        left: star_left,
+        top: top + (field - star_size) / 2,
+        right: star_left + star_size,
+        bottom: top + (field + star_size) / 2,
+    };
     let tabs_left = edit.right + gap;
-    let tabs_span = (tabs_area - new_width - gap).max(0);
+    let tabs_span = (right_end - tabs_left).max(0);
 
     let mut hits = Vec::new();
     let mut overflow = None;
-    if count > 0 && tabs_span > 0 {
-        let tab_min = sc(dpi, TAB_MIN);
-        let full = tab_capacity(tabs_span, tab_min, gap);
-        if count <= full {
-            let visible = count as usize;
-            let tab_width = ((tabs_span - gap * (count - 1)) / count).clamp(1, max_tab);
-            hits.reserve(visible);
-            let mut tx = tabs_left;
-            for id in ids.take(visible) {
-                let rect = tab_rect(tx, tab_width, top, bottom);
-                let close = tab_close_rect(&rect, dpi, field, top);
-                hits.push(TabHit { id, rect, close });
-                tx += tab_width + gap;
-            }
+    let mut last_right: Option<i32> = None;
+    if count > 0 {
+        let reserve = if tabs_span > new_width + gap {
+            new_width + gap
         } else {
-            let chip = sc(dpi, OVERFLOW).min((tabs_span / 2).max(0));
-            let span = (tabs_span - chip - gap).max(0);
-            let capacity = tab_capacity(span, tab_min, gap);
-            if capacity > 0 && chip > 0 {
-                let visible = (count as usize).min(capacity as usize);
-                let tab_width = ((span - gap * (visible as i32 - 1)) / visible as i32)
-                    .clamp(1, max_tab);
-                let active = active.unwrap_or(0).min(count as usize - 1);
-                let start = active
-                    .saturating_sub(visible / 2)
-                    .min(count as usize - visible);
+            0
+        };
+        let usable = (tabs_span - reserve).max(0);
+        if usable > 0 {
+            let tab_min = sc(dpi, TAB_MIN);
+            let full = tab_capacity(usable, tab_min, gap);
+            if count <= full {
+                let visible = count as usize;
+                let tab_width = ((usable - gap * (count - 1)) / count).clamp(1, max_tab);
                 hits.reserve(visible);
                 let mut tx = tabs_left;
-                for id in ids.skip(start).take(visible) {
+                for id in ids.take(visible) {
                     let rect = tab_rect(tx, tab_width, top, bottom);
                     let close = tab_close_rect(&rect, dpi, field, top);
-                    hits.push(TabHit { id, rect, close });
+                    let mute = tab_mute_rect(&rect, dpi, field, top);
+                    hits.push(TabHit {
+                        id,
+                        rect,
+                        close,
+                        mute,
+                    });
+                    last_right = Some(rect.right);
                     tx += tab_width + gap;
                 }
-                let chip_left = tabs_left + tabs_span - chip;
-                overflow = Some(TabOverflow {
-                    rect: RECT {
-                        left: chip_left,
-                        top,
-                        right: chip_left + chip,
-                        bottom,
-                    },
-                    hidden: count as usize - visible,
-                });
+            } else {
+                let chip = sc(dpi, OVERFLOW).min((usable / 2).max(0));
+                let span = (usable - chip - gap).max(0);
+                let capacity = tab_capacity(span, tab_min, gap);
+                if capacity > 0 && chip > 0 {
+                    let visible = (count as usize).min(capacity as usize);
+                    let tab_width = ((span - gap * (visible as i32 - 1)) / visible as i32)
+                        .clamp(1, max_tab);
+                    let active = active.unwrap_or(0).min(count as usize - 1);
+                    let start = active
+                        .saturating_sub(visible / 2)
+                        .min(count as usize - visible);
+                    hits.reserve(visible);
+                    let mut tx = tabs_left;
+                    for id in ids.skip(start).take(visible) {
+                        let rect = tab_rect(tx, tab_width, top, bottom);
+                        let close = tab_close_rect(&rect, dpi, field, top);
+                        let mute = tab_mute_rect(&rect, dpi, field, top);
+                        hits.push(TabHit {
+                            id,
+                            rect,
+                            close,
+                            mute,
+                        });
+                        tx += tab_width + gap;
+                    }
+                    let chip_left = tabs_left + usable - chip;
+                    overflow = Some(TabOverflow {
+                        rect: RECT {
+                            left: chip_left,
+                            top,
+                            right: chip_left + chip,
+                            bottom,
+                        },
+                        hidden: count as usize - visible,
+                    });
+                    last_right = Some(chip_left + chip);
+                }
             }
         }
     }
-    let new_left = if tabs_span > 0 {
-        tabs_left + tabs_span + gap
-    } else {
-        tabs_left
+    let new_left = match last_right {
+        Some(right) => right + gap,
+        None => tabs_left,
     };
-    let new_right = (new_left + new_width).min(tabs_right.max(new_left));
+    let new_right = (new_left + new_width).min(right_end.max(new_left));
     let new_tab = RECT {
         left: new_left,
         top,
@@ -1447,17 +1684,19 @@ unsafe fn layout(app: &mut App) {
         let field = bar.edit.bottom - bar.edit.top;
         let band = scaled(app, EDIT_BAND).min(field);
         let top = bar.edit.top + (field - band) / 2;
-        MoveWindow(
-            app.edit,
-            bar.edit.left,
-            top,
-            bar.edit.right - bar.edit.left,
-            band,
-            1,
-        );
-        let margin = scaled(app, 10);
-        let margins = margin as isize | ((margin as isize) << 16);
-        // Set both margins so a long address stops before the right edge.
+        // The child EDIT stops before the inline star button; the parent owns
+        // the star area and paints the full pill behind both.
+        let edit_right = if bar.star.right > bar.star.left {
+            bar.star.left - scaled(app, 1)
+        } else {
+            bar.edit.right
+        };
+        let width = (edit_right - bar.edit.left).max(1);
+        MoveWindow(app.edit, bar.edit.left, top, width, band, 1);
+        let left_margin = scaled(app, 10);
+        let right_margin = scaled(app, 2);
+        let margins = left_margin as isize | ((right_margin as isize) << 16);
+        // Set both margins so a long address stops before the star.
         SendMessageW(app.edit, EM_SETMARGINS, 3, margins);
     }
 
@@ -1614,15 +1853,14 @@ unsafe fn paint(hwnd: HWND) {
         let is_active = active == Some(hit.id);
         let hovered = app.hover_tab == Some(hit.id);
         let show_close = close_visible(app, hit, active, hovered);
+        let tab = app.tabs.iter().find(|tab| tab.id == hit.id);
+        let show_mute = tab_show_mute(app, hit);
         if is_active {
             fill_round(dc, &hit.rect, app.brush_tab, scaled(app, TAB_RADIUS));
         } else if hovered {
             fill_round(dc, &hit.rect, app.brush_button, scaled(app, TAB_RADIUS));
         }
-        let title = app
-            .tabs
-            .iter()
-            .find(|tab| tab.id == hit.id)
+        let title = tab
             .map(|tab| {
                 if tab.title.is_empty() {
                     "New Tab"
@@ -1632,7 +1870,9 @@ unsafe fn paint(hwnd: HWND) {
             })
             .unwrap_or("New Tab");
         let text_left = hit.rect.left + scaled(app, 8);
-        let text_right = if show_close {
+        let text_right = if show_mute {
+            hit.mute.left - scaled(app, 2)
+        } else if show_close {
             hit.close.left - scaled(app, 2)
         } else {
             hit.rect.right - scaled(app, 6)
@@ -1653,6 +1893,22 @@ unsafe fn paint(hwnd: HWND) {
                 &mut text_rect,
                 DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS | DT_NOPREFIX,
             );
+        }
+        if show_mute {
+            if let Some(tab) = tab {
+                icons::draw(
+                    dc,
+                    if tab.muted { Icon::Mute } else { Icon::Volume },
+                    &hit.mute,
+                    if tab.muted {
+                        ACCENT
+                    } else if is_active {
+                        ICON_TEXT
+                    } else {
+                        TEXT_DIM
+                    },
+                );
+            }
         }
         if show_close {
             icons::draw(
@@ -1715,18 +1971,42 @@ unsafe fn paint(hwnd: HWND) {
         let old_font = SelectObject(dc, app.font_ui as *mut c_void);
         for hit in &books {
             fill_round(dc, &hit.rect, app.brush_button, scaled(app, BOOKS) / 2);
-            let dot = scaled(app, 4);
             let middle = (hit.rect.top + hit.rect.bottom) / 2;
-            let dot_rect = RECT {
-                left: hit.rect.left + scaled(app, 10),
-                top: middle - dot / 2,
-                right: hit.rect.left + scaled(app, 10) + dot,
-                bottom: middle - dot / 2 + dot,
+            let icon = app
+                .favicons
+                .get(&hit.host)
+                .copied()
+                .filter(|icon| !icon.is_null());
+            let text_left = if let Some(icon) = icon {
+                let size = scaled(app, FAVICON);
+                unsafe {
+                    DrawIconEx(
+                        dc,
+                        hit.rect.left + scaled(app, 8),
+                        middle - size / 2,
+                        icon,
+                        size,
+                        size,
+                        0,
+                        ptr::null_mut(),
+                        DI_NORMAL,
+                    );
+                }
+                hit.rect.left + scaled(app, 30)
+            } else {
+                let dot = scaled(app, 4);
+                let dot_rect = RECT {
+                    left: hit.rect.left + scaled(app, 10),
+                    top: middle - dot / 2,
+                    right: hit.rect.left + scaled(app, 10) + dot,
+                    bottom: middle - dot / 2 + dot,
+                };
+                fill_round(dc, &dot_rect, app.brush_accent, dot / 2 + 1);
+                hit.rect.left + scaled(app, 21)
             };
-            fill_round(dc, &dot_rect, app.brush_accent, dot / 2 + 1);
             let text = wide(&hit.label);
             let mut text_rect = RECT {
-                left: hit.rect.left + scaled(app, 21),
+                left: text_left,
                 top: hit.rect.top,
                 right: hit.rect.right - scaled(app, 9),
                 bottom: hit.rect.bottom,
@@ -1987,6 +2267,12 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, w: WPARAM, l: LPARAM) ->
                 }
                 0
             }
+            WM_APP_ICONS => {
+                if !APP.is_null() {
+                    bookmark_ui::refresh_favicons(app());
+                }
+                0
+            }
             WM_APP_EDIT_BOOKMARK => {
                 if !APP.is_null() {
                     let app = app();
@@ -2004,6 +2290,45 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, w: WPARAM, l: LPARAM) ->
             WM_APP_HISTORY => {
                 if !APP.is_null() {
                     open_internal(app(), "alice:history");
+                }
+                0
+            }
+            WM_COPYDATA => {
+                let data = l as *const COPYDATASTRUCT;
+                if !data.is_null() && !APP.is_null() {
+                    let copy = &*data;
+                    // Only the documented URL message (dwData == 1), bounded
+                    // to 8 KiB of NUL-terminated UTF-16.
+                    if copy.dw_data == 1
+                        && !copy.lp_data.is_null()
+                        && copy.cb_data >= 2
+                        && copy.cb_data <= 8192
+                        && copy.cb_data % 2 == 0
+                    {
+                        let units = copy.cb_data as usize / 2;
+                        let slice = std::slice::from_raw_parts(copy.lp_data as *const u16, units);
+                        let len = slice.iter().position(|&ch| ch == 0).unwrap_or(units);
+                        let url = String::from_utf16_lossy(&slice[..len]);
+                        if !url.is_empty() {
+                            let app = app();
+                            if app.resting {
+                                wake_rest(app);
+                            }
+                            ShowWindow(app.hwnd, SW_RESTORE);
+                            new_tab(app, url, true);
+                            SetForegroundWindow(app.hwnd);
+                        }
+                    }
+                }
+                1
+            }
+            WM_CLOSE => {
+                // The close button ends the process at once. A verified update
+                // helper is started first when one is waiting to install.
+                if !APP.is_null() {
+                    fast_exit();
+                } else {
+                    DestroyWindow(hwnd);
                 }
                 0
             }
@@ -2034,6 +2359,12 @@ unsafe fn tab_click(x: i32, y: i32) {
         let hovered = app.hover_tab == Some(hit.id);
         if close_visible(app, hit, active, hovered) && inside(&hit.close, x, y) {
             close_tab(app, hit.id);
+            return;
+        }
+    }
+    for hit in &chrome.tabs {
+        if tab_show_mute(app, hit) && inside(&hit.mute, x, y) {
+            toggle_mute_tab(app, hit.id);
             return;
         }
     }
@@ -2091,6 +2422,8 @@ unsafe fn new_tab(app: &mut App, url: String, activate: bool) -> usize {
         sleep_since: None,
         discarded: false,
         rebuilding: false,
+        audible: false,
+        muted: false,
     });
     if id == 1 {
         boot_mark("tab_opened");
@@ -2185,7 +2518,9 @@ unsafe fn activate_tab(app: &mut App, id: usize) {
     update_window_title(app);
     layout(app);
     if app.tabs[index].url.is_empty() {
-        focus_new_tab_page(app, index);
+        // New tabs focus the compact top search bar, not the centre of the
+        // page, so typing starts a search at once.
+        focus_address(app);
     }
     InvalidateRect(app.hwnd, ptr::null(), 1);
 }
@@ -2238,23 +2573,39 @@ unsafe fn release_tab_view(tab: &mut Tab) {
     tab.sleep_since = None;
     tab.rebuilding = false;
     tab.discarded = true;
+    tab.audible = false;
+    // Keep tab.muted so a muted tab stays muted after its view is rebuilt.
     log(&format!("tab {} released", tab.id));
 }
 
-/// Give keyboard focus to the New Tab search field. The page script also
-/// focuses the input on load; moving WebView2 focus makes typing work at once.
-unsafe fn focus_new_tab_page(app: &App, index: usize) {
-    let Some(tab) = app.tabs.get(index) else {
+/// True when a tab shows its speaker button (playing audio or muted).
+fn tab_show_mute(app: &App, hit: &TabHit) -> bool {
+    if hit.mute.right <= hit.mute.left {
+        return false;
+    }
+    app.tabs
+        .iter()
+        .find(|tab| tab.id == hit.id)
+        .is_some_and(|tab| tab.audible || tab.muted)
+}
+
+/// Toggle the whole view's audio output through ICoreWebView2_8::put_IsMuted.
+unsafe fn toggle_mute_tab(app: &mut App, id: usize) {
+    let Some(index) = tab_index(app, id) else {
         return;
     };
-    if !tab.controller.is_null() {
-        webview2::controller_move_focus(tab.controller, 0);
+    let target = !app.tabs[index].muted;
+    let core = app.tabs[index].core;
+    if core.is_null() {
+        return;
     }
-    if !tab.core.is_null() {
-        webview2::core_execute_script(
-            tab.core,
-            "(()=>{const q=document.getElementById('q');if(q){q.focus();q.setSelectionRange(q.value.length,q.value.length);}})()",
-        );
+    if webview2::core_set_muted(core, target) {
+        app.tabs[index].muted = target;
+        log(&format!(
+            "tab {id} {}",
+            if target { "muted" } else { "unmuted" }
+        ));
+        unsafe { InvalidateRect(app.hwnd, ptr::null(), 0) };
     }
 }
 
@@ -2278,8 +2629,8 @@ unsafe fn close_tab(app: &mut App, id: usize) {
 
     if app.tabs.is_empty() {
         app.active = usize::MAX;
-        DestroyWindow(app.hwnd);
-        return;
+        // Closing the last tab closes Alice at once.
+        unsafe { fast_exit() }
     }
 
     // Ctrl+Shift+T reopens the tab that was closed last.
@@ -2423,9 +2774,14 @@ unsafe fn wake_rest(app: &mut App) {
 unsafe fn idle_tick(app: &mut App) {
     let now = GetTickCount64();
     let minimized = IsIconic(app.hwnd) != 0;
-    // The main menu popup is part of Alice: while it is open the app is still
-    // in the foreground, so opening the menu never starts full rest.
-    let foreground = GetForegroundWindow() == app.hwnd || app.menu.is_some();
+    // The main menu popup and WebView2 dialogs are part of Alice. WebView2's
+    // WebHID, WebUSB and WebSerial device choosers are separate windows owned
+    // by Alice's window: if they counted as background, full rest would hide
+    // the controller, dismiss the chooser and resolve requestDevice with no
+    // devices. Owned foreground windows therefore keep Alice awake.
+    let fg = GetForegroundWindow();
+    let owned_dialog = !fg.is_null() && GetWindow(fg, GW_OWNER) == app.hwnd;
+    let foreground = fg == app.hwnd || owned_dialog || app.menu.is_some();
     // Isolated check runs and unattended proof scripts hold a foreground-like
     // state so an unfocused test window does not enter full rest before the
     // check can observe its fixtures.
@@ -2514,7 +2870,7 @@ unsafe fn idle_tick(app: &mut App) {
 }
 
 /// Auto-update footer for the idle tick: recheck every six hours, and install
-/// a verified download once Alice has rested for ten seconds.
+/// a verified download once Alice has rested for four seconds.
 unsafe fn idle_update(app: &mut App, now: u64) {
     if !app.auto_update {
         return;
@@ -2607,7 +2963,7 @@ unsafe fn spawn_update_check(app: &mut App, manual: bool) {
     let prepare = app.auto_update;
     std::thread::spawn(move || {
         if !manual {
-            std::thread::sleep(std::time::Duration::from_secs(8));
+            std::thread::sleep(std::time::Duration::from_secs(3));
         }
         if prepare {
             update::write_log(&dir, "checking latest release");
@@ -2690,6 +3046,13 @@ unsafe fn handle_update_message(app: &mut App, raw: usize) {
             if manual {
                 show_update_notice(app, &app.update_status);
             }
+        }
+    }
+    // A background check can finish while Settings is open; re-render it so
+    // the Updates row shows the new status without reopening the page.
+    if let Some(index) = active_index(app) {
+        if app.tabs[index].url.starts_with("alice:settings") {
+            refresh_internal_page(app, index, "alice:settings");
         }
     }
 }
@@ -3413,6 +3776,16 @@ unsafe extern "system" fn controller_created(
             webview2::event_handler(app_ptr, tag, webview2::EVENT_PERMISSION_REQUESTED, on_event);
         webview2::core_add_permission_requested(core, permission);
 
+        // Tab audio state drives the speaker button that toggles mute.
+        webview2::core_add_audio_events(core, app_ptr, tag, on_event);
+        let keep_muted = app.tabs[index].muted;
+        let core_muted = webview2::core_is_muted(core).unwrap_or(false);
+        if keep_muted && !core_muted {
+            webview2::core_set_muted(core, true);
+        }
+        app.tabs[index].audible = webview2::core_is_playing_audio(core).unwrap_or(false);
+        app.tabs[index].muted = keep_muted || core_muted;
+
         let is_active = active_id(app) == Some(tag);
         webview2::controller_put_visible(controller, is_active);
         if is_active {
@@ -3442,9 +3815,9 @@ unsafe extern "system" fn controller_created(
                 show_address(app, "");
                 update_star(app);
                 update_window_title(app);
-                // Opening Alice or a new tab lands the caret in the search
-                // bar, so typing searches without a click.
-                webview2::controller_move_focus(controller, 0);
+                // Opening Alice or a new tab lands the caret in the compact
+                // top search bar, so typing searches without a click.
+                focus_address(app);
             }
         } else {
             app.tabs[index].pending_document = url.clone();
@@ -3605,6 +3978,25 @@ unsafe extern "system" fn on_event(
             webview2::EVENT_PERMISSION_REQUESTED => {
                 webview2::permission_deny(args);
             }
+            webview2::EVENT_AUDIO => {
+                let core = app.tabs[index].core;
+                if !core.is_null() {
+                    let audible = webview2::core_is_playing_audio(core);
+                    let muted = webview2::core_is_muted(core);
+                    let tab = &mut app.tabs[index];
+                    if let Some(value) = audible {
+                        tab.audible = value;
+                    }
+                    if let Some(value) = muted {
+                        tab.muted = value;
+                    }
+                    log(&format!(
+                        "tab {} audio audible={} muted={}",
+                        app.tabs[index].id, app.tabs[index].audible, app.tabs[index].muted
+                    ));
+                    InvalidateRect(app.hwnd, ptr::null(), 0);
+                }
+            }
             webview2::EVENT_ACCELERATOR_KEY => {
                 let kind = webview2::accelerator_key_kind(args);
                 if kind == 0 || kind == 2 {
@@ -3720,14 +4112,15 @@ mod tests {
     }
 
     #[test]
-    fn new_tab_form_uses_only_duckduckgo_and_autofocuses_search() {
+    fn new_tab_form_uses_only_duckduckgo_and_leaves_focus_to_the_top_bar() {
         let html = new_tab_html(engine("ddg"));
         assert!(html.contains("action=\"https://duckduckgo.com/\""));
         assert!(html.contains("name=\"q\""));
         assert!(!html.contains("private search"));
         assert!(!html.contains("Nothing between you and the page"));
-        assert!(html.contains("autofocus"));
-        assert!(html.contains("input.focus()"));
+        assert!(!html.contains("autofocus"));
+        assert!(!html.contains("input.focus()"));
+        assert!(!html.contains("focusSearch"));
         assert!(!html.contains("search.brave.com"));
         assert!(!html.contains("startpage.com"));
         assert!(!html.contains("google.com"));
@@ -3807,6 +4200,8 @@ mod tests {
             sleep_since,
             discarded: false,
             rebuilding: false,
+            audible: false,
+            muted: false,
         }
     }
 
@@ -3896,15 +4291,55 @@ mod tests {
     }
 
     #[test]
-    fn compact_bar_caps_address_width_and_places_tabs_after_it() {
-        let layout = chrome_geometry(1184, 96, [1].into_iter(), Some(0));
+    fn compact_bar_embeds_star_and_places_new_tab_after_the_last_tab() {
+        let layout = chrome_geometry(1184, 96, [1, 2].into_iter(), Some(0));
         assert_eq!(layout.bar.edit.right - layout.bar.edit.left, FIELD_MAX);
-        let tab = layout.tabs[0].rect;
-        assert_eq!(tab.left, layout.bar.edit.right + GAP);
-        assert!(layout.new_tab.right <= layout.bar.star.left - GAP);
+        assert_eq!(FIELD_MAX, 300);
+        assert!(layout.bar.star.left >= layout.bar.edit.left);
+        assert!(layout.bar.star.right <= layout.bar.edit.right);
+        assert_eq!(layout.tabs.len(), 2);
+        assert_eq!(layout.tabs[0].rect.left, layout.bar.edit.right + GAP);
+        assert_eq!(layout.tabs[1].rect.left, layout.tabs[0].rect.right + GAP);
+        assert_eq!(layout.new_tab.left, layout.tabs[1].rect.right + GAP);
+        assert!(layout.new_tab.right < layout.bar.menu.left);
         let empty = chrome_geometry(1184, 96, std::iter::empty::<usize>(), None);
         assert_eq!(empty.bar.edit.right - empty.bar.edit.left, FIELD_MAX);
-        assert_eq!(empty.new_tab.right, empty.bar.star.left - GAP);
+        assert_eq!(empty.new_tab.left, empty.bar.edit.right + GAP);
+    }
+
+    #[test]
+    fn tab_mute_button_hides_when_the_tab_is_too_narrow() {
+        let narrow = RECT {
+            left: 0,
+            top: 4,
+            right: 40,
+            bottom: 32,
+        };
+        let hide = tab_mute_rect(&narrow, 96, FIELD, 4);
+        assert_eq!(hide.right, hide.left);
+        let wide = RECT {
+            left: 0,
+            top: 4,
+            right: 120,
+            bottom: 32,
+        };
+        let mute = tab_mute_rect(&wide, 96, FIELD, 4);
+        let close = tab_close_rect(&wide, 96, FIELD, 4);
+        assert!(mute.right > mute.left);
+        assert!(mute.right <= close.left);
+        assert!(mute.left >= wide.left);
+    }
+
+    #[test]
+    fn bookmark_hosts_are_lowercase_and_ignore_bad_input() {
+        assert_eq!(
+            bookmark_ui::url_host("https://WWW.YouTube.com/watch?v=1"),
+            "www.youtube.com"
+        );
+        assert_eq!(bookmark_ui::url_host("alice:settings"), "");
+        assert_eq!(bookmark_ui::url_host("file:///C:/x"), "");
+        assert_eq!(bookmark_ui::url_host("not a url"), "");
+        assert_eq!(bookmark_ui::url_host("https://exa mple.com/"), "");
     }
 
     #[test]
@@ -3937,7 +4372,6 @@ mod tests {
                             ("forward", layout.bar.forward),
                             ("reload", layout.bar.reload),
                             ("edit", layout.bar.edit),
-                            ("star", layout.bar.star),
                             ("menu", layout.bar.menu),
                             ("new_tab", layout.new_tab),
                         ];
@@ -3947,6 +4381,14 @@ mod tests {
                         if let Some(ov) = layout.overflow {
                             rects.push(("overflow", ov.rect));
                         }
+                        // The star sits inside the address field on its right.
+                        assert!(
+                            layout.bar.star.left >= layout.bar.edit.left
+                                && layout.bar.star.right <= layout.bar.edit.right
+                                && layout.bar.star.top >= layout.bar.edit.top
+                                && layout.bar.star.bottom <= layout.bar.edit.bottom,
+                            "star escapes field at width {width} dpi {dpi}"
+                        );
                         for (name, rect) in &rects {
                             assert!(
                                 rect.left >= 0 && rect.right <= width && rect.right >= rect.left,
@@ -3977,6 +4419,14 @@ mod tests {
                                     hit.close.left >= hit.rect.left && hit.close.right <= hit.rect.right,
                                     "close escapes its tab at width {width} dpi {dpi} tabs {count}"
                                 );
+                                if hit.mute.right > hit.mute.left {
+                                    assert!(
+                                        hit.mute.left >= hit.rect.left
+                                            && hit.mute.right <= hit.close.left
+                                            && !rects_overlap(&hit.mute, &hit.close),
+                                        "mute overlaps close at width {width} dpi {dpi} tabs {count}"
+                                    );
+                                }
                             }
                         }
                         if count > 0 {
@@ -4001,6 +4451,40 @@ mod tests {
     }
 }
 
+/// Start the hidden install helper for a verified update that is waiting on
+/// an installed auto-update build. Returns true when the helper started.
+fn start_pending_update(app: &mut App) -> bool {
+    let Some(path) = app.update_ready.take() else {
+        return false;
+    };
+    if !app.auto_update {
+        return false;
+    }
+    log("installing downloaded update on exit");
+    update::write_log(&app_dir().join("update"), "installing update on exit");
+    if update::install_and_restart(&path) {
+        true
+    } else {
+        update::write_log(
+            &app_dir().join("update"),
+            "update install helper did not start on exit",
+        );
+        false
+    }
+}
+
+/// End the process at once when the user closes Alice. Open files are already
+/// flushed on every change. A verified update helper starts first when an
+/// update is waiting; otherwise nothing waits for WebView2 teardown.
+unsafe fn fast_exit() -> ! {
+    if !APP.is_null() {
+        let app = app();
+        log("fast exit");
+        start_pending_update(app);
+    }
+    unsafe { ExitProcess(0) }
+}
+
 unsafe fn shutdown() {
     if APP.is_null() {
         unsafe { PostQuitMessage(0) };
@@ -4020,18 +4504,7 @@ unsafe fn shutdown() {
                 webview2::com_release(tab.controller);
             }
         }
-        if let Some(path) = app.update_ready.take() {
-            if app.auto_update {
-                log("installing downloaded update on exit");
-                update::write_log(&app_dir().join("update"), "installing update on exit");
-                if !update::install_and_restart(&path) {
-                    update::write_log(
-                        &app_dir().join("update"),
-                        "update install helper did not start on exit",
-                    );
-                }
-            }
-        }
+        start_pending_update(app);
         if !app.env.is_null() {
             webview2::com_release(app.env);
             app.env = ptr::null_mut();

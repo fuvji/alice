@@ -32,6 +32,11 @@ foreach ($file in @($appExe, $cliExe, $icon)) {
     }
 }
 
+# Sign the app and CLI before they are copied, zipped or packed by Inno Setup.
+# With no signing secrets configured the script prints a notice and does nothing.
+& (Join-Path $root "scripts\sign.ps1") -Files @($appExe, $cliExe)
+if ($LASTEXITCODE -ne 0) { throw "code signing failed for app or CLI" }
+
 $dist = Join-Path $root "dist"
 New-Item -ItemType Directory -Force -Path $dist | Out-Null
 
@@ -79,6 +84,9 @@ if ($NoInstaller) {
     & $iscc "/DMyAppVersion=$version" (Join-Path $root "installer\alice.iss")
     if ($LASTEXITCODE -ne 0) { throw "Inno Setup failed with exit code $LASTEXITCODE" }
     if (-not (Test-Path $setup)) { throw "installer was not produced: $setup" }
+    # Sign the setup after ISCC builds it and before checksums are written.
+    & (Join-Path $root "scripts\sign.ps1") -Files @($setup)
+    if ($LASTEXITCODE -ne 0) { throw "code signing failed for the setup" }
 }
 
 $releaseFiles = @("Alice-Portable.exe", "Alice-Portable.zip", "alice-cli.exe")

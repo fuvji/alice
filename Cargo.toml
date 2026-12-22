@@ -3,7 +3,7 @@ resolver = "2"
 members = ["crates/alice-core", "crates/alice-shell", "crates/alice-app"]
 
 [workspace.package]
-version = "1.1.5"
+version = "1.1.6"
 edition = "2021"
 license = "LicenseRef-Proprietary"
 authors = ["alice contributors"]
@@ -15,7 +15,7 @@ alice-core = { path = "crates/alice-core" }
 # The whole point: no runtime, no JIT, no background daemons.
 # Fat LTO + one codegen unit + symbol stripping keeps the shipped binary small.
 [profile.release]
-opt-level = 3
+opt-level = "s"
 lto = "fat"
 codegen-units = 1
 panic = "abort"

@@ -12,7 +12,7 @@ Alice collects nothing. This page lists what leaves the machine.
 | Ad/tracker/telemetry requests | refused by the engine for documents and every WebView2 subresource |
 | Client hints | `Sec-CH-*` and `x-client-data` stripped from every request |
 | Cross-site referrer | withheld; same-site kept; `DNT: 1` and `Sec-GPC: 1` added |
-| Permissions (location, camera, microphone, notifications, clipboard read, sensors) | denied at the WebView2 boundary |
+| Permissions (location, camera, microphone, notifications, clipboard read, sensors) | denied at the WebView2 boundary; web notifications are also disabled in the engine switches |
 | Fingerprint spoofing | not attempted (consistent spoofing is hard and breaks sites) |
 
 ## Request policy
@@ -21,12 +21,15 @@ Every request is: (1) upgraded to HTTPS, (2) stripped of tracking parameters, (3
 
 ## Network calls Alice itself makes
 
-- **Auto-update (installed Windows build):** HTTPS GET to `api.github.com/repos/fuvji/alice/releases/latest` 8 s after startup and every 6 h; if newer, downloads `Alice-Setup.exe` and `SHA256SUMS.txt` from GitHub. No account, cookie or identifier is added. Disable with `ALICE_NO_UPDATE=1`; portable and test runs skip it.
+- **Auto-update (installed Windows build):** HTTPS GET to `api.github.com/repos/fuvji/alice/releases/latest` 3 s after startup and every 6 h; if newer, downloads `Alice-Setup.exe` and `SHA256SUMS.txt` from GitHub (HTTPS redirects only; HTTPS→HTTP downgrades are refused). A verified update installs after 4 s of rest or on exit. No account, cookie or identifier is added. Disable with `ALICE_NO_UPDATE=1`; portable and test runs skip it.
+- **Bookmark favicons:** HTTPS GET to `https://<bookmark host>/favicon.ico` once per bookmark host when no valid cached icon exists, in a worker thread. No cookies, referrer or identifier are sent; only a file with the ICO header is kept. Remove the bookmark and delete `%LOCALAPPDATA%\Alice\icons` to clear the cache.
 - **Search:** only when you submit a query, via DuckDuckGo.
 - **Web pages:** whatever the page requests, after the policy above.
 - **Filter updates:** manual `scripts/update-filters.sh` only; plain GETs of public lists.
 
 ## Data at rest
+
+- Bookmark favicons: `%LOCALAPPDATA%\Alice\icons\<hash>.ico` (or `ALICE_DATA_DIR\icons`). Alice downloads `https://<bookmark host>/favicon.ico` directly with WinHTTP only for a host that has a bookmark, keeps valid ICO files only, and sends no cookies or identifiers. Local files stay on disk until Alice's data folder is removed.
 
 - WebView2 profile: `%LOCALAPPDATA%\Alice\WebView2`; stays between launches so sign-ins persist. **Erase session data** (off by default) deletes the profile before each normal launch; a check run never erases its profile. On macOS/Linux the launcher creates a fresh temp profile per launch.
 - Bookmarks, history, settings: `bookmarks.tsv`, `history.tsv`, `settings.conf` in `%LOCALAPPDATA%\Alice` (or `ALICE_DATA_DIR`); local only. Clear history from Settings. `settings.conf` stores `settings_version=2`; a legacy file without that version (1.1.1 or older) resets **Erase session data** to off once. Turning the switch on in 1.1.2 saves version 2 and is honored on later launches.
@@ -35,4 +38,4 @@ Every request is: (1) upgraded to HTTPS, (2) stripped of tracking parameters, (3
 
 ## Limits
 
-Alice is not Tor. It does not hide your IP from sites, does not spoof canvas/WebGL/fonts/timezone, and relies on WebView2's process isolation. Windows builds are unsigned.
+Alice is not Tor. It does not hide your IP from sites, does not spoof canvas/WebGL/fonts/timezone, and relies on WebView2's process isolation. Windows builds are not code-signed yet; the signing options and the repository hook are in [CODE_SIGNING.md](CODE_SIGNING.md).

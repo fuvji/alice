@@ -37,7 +37,20 @@ jobs:
 
       - name: Package downloads and checksums
         shell: pwsh
+        env:
+          # Optional Authenticode signing. Empty secrets leave the build unsigned.
+          ALICE_SIGN_PFX_BASE64: ${{ secrets.ALICE_SIGN_PFX_BASE64 }}
+          ALICE_SIGN_PFX_PASSWORD: ${{ secrets.ALICE_SIGN_PFX_PASSWORD }}
+          ALICE_SIGN_SHA1: ${{ secrets.ALICE_SIGN_SHA1 }}
         run: ./scripts/package.ps1 -SkipBuild
+
+      - name: Signature status
+        shell: pwsh
+        run: |
+          foreach ($file in @("dist/Alice-Setup.exe", "dist/Alice-Portable.exe", "dist/alice-cli.exe")) {
+            $sig = Get-AuthenticodeSignature -LiteralPath $file
+            Write-Output ("{0}: {1} {2}" -f $file, $sig.Status, $sig.SignerCertificate.Subject)
+          }
 
       - name: Verify downloads
         shell: pwsh

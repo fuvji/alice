@@ -29,6 +29,127 @@ struct BookmarkDialog {
 
 static mut DIALOG: *mut BookmarkDialog = ptr::null_mut();
 
+/// Host name for a bookmark URL (lowercase, no port), or empty when the URL
+/// has no usable HTTP(S) host.
+pub(super) fn url_host(url: &str) -> String {
+    Url::parse(url)
+        .map(|parsed| parsed.host.to_ascii_lowercase())
+        .filter(|host| {
+            !host.is_empty()
+                && host.len() <= 253
+                && host
+                    .bytes()
+                    .all(|b| b.is_ascii_alphanumeric() || b == b'.' || b == b'-')
+        })
+        .unwrap_or_default()
+}
+
+fn favicon_file_name(host: &str) -> String {
+    let mut hash: u64 = 0xcbf2_9ce4_8422_2325;
+    for byte in host.as_bytes() {
+        hash ^= *byte as u64;
+        hash = hash.wrapping_mul(0x0000_0100_0000_01b3);
+    }
+    format!("{hash:016x}.ico")
+}
+
+fn favicon_dir() -> PathBuf {
+    app_dir().join("icons")
+}
+
+fn favicon_cache_path(host: &str) -> PathBuf {
+    favicon_dir().join(favicon_file_name(host))
+}
+
+/// Download one site's favicon.ico in the background, validate the ICO header
+/// and cache it under the app data folder. The window thread loads it later.
+fn fetch_favicon_async(hwnd: HWND, host: String) {
+    static PENDING: OnceLock<Mutex<HashSet<String>>> = OnceLock::new();
+    {
+        let Ok(mut set) = PENDING.get_or_init(|| Mutex::new(HashSet::new())).lock() else {
+            return;
+        };
+        if !set.insert(host.clone()) {
+            return;
+        }
+    }
+    let hwnd = hwnd as usize;
+    let _ = std::thread::Builder::new()
+        .name("alice-favicon".to_string())
+        .spawn(move || {
+            let url = format!("https://{host}/favicon.ico");
+            let saved = update::http_get(&url, 512 * 1024)
+                .ok()
+                .filter(|data| {
+                    data.len() >= 6
+                        && data[0] == 0
+                        && data[1] == 0
+                        && data[2] == 1
+                        && data[3] == 0
+                })
+                .and_then(|data| {
+                    let dir = favicon_dir();
+                    fs::create_dir_all(&dir).ok()?;
+                    let tmp = dir.join(format!("{}.part", favicon_file_name(&host)));
+                    fs::write(&tmp, &data).ok()?;
+                    fs::rename(&tmp, favicon_cache_path(&host)).ok()?;
+                    Some(())
+                });
+            if saved.is_some() {
+                unsafe {
+                    PostMessageW(hwnd as HWND, WM_APP_ICONS, 0, 0);
+                }
+            }
+            if let Ok(mut set) = PENDING.get_or_init(|| Mutex::new(HashSet::new())).lock() {
+                set.remove(&host);
+            }
+        });
+}
+
+/// Load cached favicons for the bookmarks bar and fetch any missing hosts.
+/// Called at startup, after a bookmark changes and when a download finishes.
+pub(super) fn refresh_favicons(app: &mut App) {
+    let size = scaled(app, FAVICON);
+    let mut missing: Vec<String> = Vec::new();
+    for bookmark in app.bookmarks.iter().take(24) {
+        let host = url_host(&bookmark.url);
+        if host.is_empty() || app.favicons.contains_key(&host) {
+            continue;
+        }
+        let path = favicon_cache_path(&host);
+        if path.is_file() {
+            let wide_path = wide(&path.to_string_lossy());
+            let icon = unsafe {
+                LoadImageW(
+                    ptr::null_mut(),
+                    wide_path.as_ptr(),
+                    IMAGE_ICON,
+                    size,
+                    size,
+                    LR_LOADFROMFILE,
+                ) as HICON
+            };
+            if !icon.is_null() {
+                app.favicons.insert(host, icon);
+                continue;
+            }
+            // A corrupt cached file is dropped and fetched again.
+            let _ = fs::remove_file(&path);
+            if !missing.contains(&host) {
+                missing.push(host);
+            }
+        } else if !missing.contains(&host) {
+            missing.push(host);
+        }
+    }
+    for host in missing {
+        fetch_favicon_async(app.hwnd, host);
+    }
+    unsafe {
+        InvalidateRect(app.hwnd, ptr::null(), 0);
+    }
+}
+
 /// Return the bookmark index under a client point on the bookmarks bar, or
 /// `None` when the point is outside a chip.
 pub(super) fn bookmark_index_at(app: &App, x: i32, y: i32, width: i32) -> Option<usize> {

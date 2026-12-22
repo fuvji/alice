@@ -33,6 +33,9 @@ pub enum Icon {
     Settings,
     Download,
     Check,
+    Volume,
+    Mute,
+    Globe,
 }
 
 #[repr(C)]
@@ -480,6 +483,62 @@ unsafe fn paint_shape(
                 point(x(10.0), y(17.2)),
                 point(x(18.8), y(7.2)),
             ]);
+        }
+        Icon::Volume | Icon::Mute => {
+            lines(&[
+                point(x(4.4), y(9.4)),
+                point(x(8.2), y(9.4)),
+                point(x(12.2), y(5.8)),
+                point(x(12.2), y(18.2)),
+                point(x(8.2), y(14.6)),
+                point(x(4.4), y(14.6)),
+                point(x(4.4), y(9.4)),
+            ]);
+            if matches!(icon, Icon::Mute) {
+                line(15.2, 9.4, 19.8, 14.8);
+                line(19.8, 9.4, 15.2, 14.8);
+            } else {
+                unsafe {
+                    (api.draw_bezier)(
+                        graphics,
+                        pen,
+                        x(14.8),
+                        y(8.8),
+                        x(18.2),
+                        y(10.2),
+                        x(18.2),
+                        y(13.8),
+                        x(14.8),
+                        y(15.2),
+                    );
+                }
+            }
+        }
+        Icon::Globe => {
+            let radius = 8.2;
+            unsafe {
+                (api.draw_arc)(
+                    graphics,
+                    pen,
+                    x(12.0 - radius),
+                    y(12.0 - radius),
+                    radius * 2.0 * unit,
+                    radius * 2.0 * unit,
+                    0.0,
+                    360.0,
+                );
+                (api.draw_arc)(
+                    graphics,
+                    pen,
+                    x(8.0),
+                    y(3.8),
+                    8.0 * unit,
+                    16.4 * unit,
+                    0.0,
+                    360.0,
+                );
+            }
+            line(3.9, 12.0, 20.1, 12.0);
         }
     }
 }

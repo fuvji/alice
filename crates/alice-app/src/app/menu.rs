@@ -164,7 +164,24 @@ fn build_rows(app: &App) -> Vec<Option<Row>> {
         ),
         None,
         row(MENU_SETTINGS, "Settings", "", Icon::Settings, None),
-        row(MENU_UPDATE, "Check for updates", "", Icon::Download, None),
+        row(
+            MENU_DEFAULT,
+            "Set as default browser",
+            "",
+            Icon::Globe,
+            None,
+        ),
+        row(
+            MENU_UPDATE,
+            if app.update_ready.is_some() {
+                "Install update & restart"
+            } else {
+                "Check for updates"
+            },
+            "",
+            Icon::Download,
+            None,
+        ),
     ]
 }
 

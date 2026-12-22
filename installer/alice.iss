@@ -4,7 +4,7 @@
 
 #define MyAppName "Alice"
 #ifndef MyAppVersion
-#define MyAppVersion "1.1.5"
+#define MyAppVersion "1.1.6"
 #endif
 #define MyAppPublisher "fuvji"
 #define MyAppExeName "Alice.exe"
@@ -54,6 +54,26 @@ Name: "{userdesktop}\Alice"; Filename: "{app}\Alice.exe"; IconFilename: "{app}\a
 [Registry]
 Root: HKCU; Subkey: "Software\Microsoft\Windows\CurrentVersion\App Paths\Alice.exe"; ValueType: string; ValueName: ""; ValueData: "{app}\Alice.exe"; Flags: uninsdeletekey
 Root: HKCU; Subkey: "Software\Microsoft\Windows\CurrentVersion\App Paths\Alice.exe"; ValueType: string; ValueName: "Path"; ValueData: "{app}"
+; Default browser candidate: StartMenuInternet client, URL/file associations and RegisteredApplications.
+Root: HKCU; Subkey: "Software\Clients\StartMenuInternet\Alice"; ValueType: string; ValueName: ""; ValueData: "Alice"; Flags: uninsdeletekey
+Root: HKCU; Subkey: "Software\Clients\StartMenuInternet\Alice\DefaultIcon"; ValueType: string; ValueName: ""; ValueData: "{app}\Alice.exe,0"
+Root: HKCU; Subkey: "Software\Clients\StartMenuInternet\Alice\shell\open\command"; ValueType: string; ValueName: ""; ValueData: """{app}\Alice.exe"""
+Root: HKCU; Subkey: "Software\Clients\StartMenuInternet\Alice\Capabilities"; ValueType: string; ValueName: "ApplicationName"; ValueData: "Alice"
+Root: HKCU; Subkey: "Software\Clients\StartMenuInternet\Alice\Capabilities"; ValueType: string; ValueName: "ApplicationDescription"; ValueData: "Alice - the quiet browser"
+Root: HKCU; Subkey: "Software\Clients\StartMenuInternet\Alice\Capabilities"; ValueType: string; ValueName: "ApplicationIcon"; ValueData: "{app}\Alice.exe,0"
+Root: HKCU; Subkey: "Software\Clients\StartMenuInternet\Alice\Capabilities\URLAssociations"; ValueType: string; ValueName: "http"; ValueData: "AliceHTML"
+Root: HKCU; Subkey: "Software\Clients\StartMenuInternet\Alice\Capabilities\URLAssociations"; ValueType: string; ValueName: "https"; ValueData: "AliceHTML"
+Root: HKCU; Subkey: "Software\Clients\StartMenuInternet\Alice\Capabilities\FileAssociations"; ValueType: string; ValueName: ".htm"; ValueData: "AliceHTML"
+Root: HKCU; Subkey: "Software\Clients\StartMenuInternet\Alice\Capabilities\FileAssociations"; ValueType: string; ValueName: ".html"; ValueData: "AliceHTML"
+Root: HKCU; Subkey: "Software\Clients\StartMenuInternet\Alice\Capabilities\FileAssociations"; ValueType: string; ValueName: ".shtml"; ValueData: "AliceHTML"
+Root: HKCU; Subkey: "Software\Clients\StartMenuInternet\Alice\Capabilities\FileAssociations"; ValueType: string; ValueName: ".xht"; ValueData: "AliceHTML"
+Root: HKCU; Subkey: "Software\Clients\StartMenuInternet\Alice\Capabilities\FileAssociations"; ValueType: string; ValueName: ".xhtml"; ValueData: "AliceHTML"
+Root: HKCU; Subkey: "Software\RegisteredApplications"; ValueType: string; ValueName: "Alice"; ValueData: "Software\Clients\StartMenuInternet\Alice\Capabilities"; Flags: uninsdeletevalue
+Root: HKCU; Subkey: "Software\Classes\AliceHTML"; ValueType: string; ValueName: ""; ValueData: "Alice HTML Document"; Flags: uninsdeletekey
+Root: HKCU; Subkey: "Software\Classes\AliceHTML\DefaultIcon"; ValueType: string; ValueName: ""; ValueData: "{app}\Alice.exe,0"
+Root: HKCU; Subkey: "Software\Classes\AliceHTML\Application"; ValueType: string; ValueName: "ApplicationName"; ValueData: "Alice"
+Root: HKCU; Subkey: "Software\Classes\AliceHTML\Application"; ValueType: string; ValueName: "ApplicationIcon"; ValueData: "{app}\Alice.exe,0"
+Root: HKCU; Subkey: "Software\Classes\AliceHTML\shell\open\command"; ValueType: string; ValueName: ""; ValueData: """{app}\Alice.exe"" ""%1"""
 
 [Run]
 Filename: "{app}\Alice.exe"; Description: "Launch Alice"; Flags: nowait postinstall skipifsilent

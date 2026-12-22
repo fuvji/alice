@@ -156,7 +156,9 @@ pub fn http_get(url: &str, limit: usize) -> Result<Vec<u8>, String> {
     let session = Handle(session);
     unsafe {
         WinHttpSetTimeouts(session.0, 5000, 8000, 15000, 20000);
-        // WINHTTP_OPTION_REDIRECT_POLICY / WINHTTP_OPTION_REDIRECT_POLICY_DISALLOW_HTTPS_TO_HTTP
+        // WINHTTP_OPTION_REDIRECT_POLICY / WINHTTP_OPTION_REDIRECT_POLICY_DISALLOW_HTTPS_TO_HTTP = 1.
+        // GitHub release downloads redirect to objects.githubusercontent.com over HTTPS;
+        // an HTTPS-to-HTTP downgrade is refused.
         let mut policy: u32 = 1;
         WinHttpSetOption(
             session.0,
@@ -543,7 +545,10 @@ pub fn is_installed_build() -> bool {
         return false;
     };
     let app_dir = PathBuf::from(local).join("Alice").join("App");
-    exe.parent().map(|dir| dir == app_dir).unwrap_or(false)
+    match (exe.parent(), app_dir.to_str()) {
+        (Some(parent), Some(dir)) => parent.to_string_lossy().eq_ignore_ascii_case(dir),
+        _ => false,
+    }
 }
 
 /// Pure Rust SHA-256, used to verify the downloaded installer.

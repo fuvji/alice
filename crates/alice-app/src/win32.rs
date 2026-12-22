@@ -19,6 +19,7 @@ pub type HANDLE = *mut c_void;
 pub type HMENU = *mut c_void;
 pub type HRGN = *mut c_void;
 pub type HMONITOR = *mut c_void;
+pub type HKEY = *mut c_void;
 pub type WPARAM = usize;
 pub type LPARAM = isize;
 pub type LRESULT = isize;
@@ -72,6 +73,13 @@ pub struct PROCESSENTRY32W {
     pub pc_pri_class_base: i32,
     pub dw_flags: u32,
     pub sz_exe_file: [u16; 260],
+}
+
+#[repr(C)]
+pub struct COPYDATASTRUCT {
+    pub dw_data: usize,
+    pub cb_data: u32,
+    pub lp_data: *mut c_void,
 }
 
 #[repr(C)]
@@ -168,6 +176,7 @@ pub const WM_LBUTTONUP: u32 = 0x0202;
 pub const WM_RBUTTONDOWN: u32 = 0x0204;
 pub const WM_RBUTTONUP: u32 = 0x0205;
 pub const WM_MOUSEMOVE: u32 = 0x0200;
+pub const WM_COPYDATA: u32 = 0x004A;
 pub const WM_MOUSELEAVE: u32 = 0x02A3;
 pub const WM_MBUTTONDOWN: u32 = 0x0207;
 pub const WM_CONTEXTMENU: u32 = 0x007B;
@@ -233,6 +242,8 @@ pub const FW_SEMIBOLD: i32 = 600;
 pub const IDC_ARROW: *const u16 = 32512 as *const u16;
 pub const IMAGE_ICON: u32 = 1;
 pub const LR_LOADFROMFILE: u32 = 0x0010;
+pub const DI_NORMAL: u32 = 0x0003;
+pub const SW_SHOWNORMAL: i32 = 1;
 pub const ICON_SMALL: usize = 0;
 pub const ICON_BIG: usize = 1;
 pub const S_OK: HRESULT = 0;
@@ -308,6 +319,7 @@ unsafe extern "system" {
     pub fn SetProcessDpiAwarenessContext(context: isize) -> i32;
     pub fn GetCursorPos(point: *mut POINT) -> i32;
     pub fn GetWindowRect(hwnd: HWND, rect: *mut RECT) -> i32;
+    pub fn GetWindow(hwnd: HWND, command: u32) -> HWND;
     pub fn ClientToScreen(hwnd: HWND, point: *mut POINT) -> i32;
     pub fn TrackMouseEvent(track: *mut TRACKMOUSEEVENT) -> i32;
     pub fn AdjustWindowRectEx(rect: *mut RECT, style: u32, menu: i32, ex_style: u32) -> i32;
@@ -332,6 +344,17 @@ unsafe extern "system" {
         reserved: i32,
         hwnd: HWND,
         rect: *const RECT,
+    ) -> i32;
+    pub fn DrawIconEx(
+        dc: HDC,
+        x: i32,
+        y: i32,
+        icon: HICON,
+        width: i32,
+        height: i32,
+        step: i32,
+        flicker: HBRUSH,
+        flags: u32,
     ) -> i32;
     pub fn SetTimer(hwnd: HWND, id: usize, elapse: u32, func: *mut c_void) -> usize;
     pub fn KillTimer(hwnd: HWND, id: usize) -> i32;
@@ -382,6 +405,7 @@ unsafe extern "system" {
     pub fn CreateMutexW(attributes: *mut c_void, owner: i32, name: *const u16) -> HANDLE;
     pub fn GetLastError() -> u32;
     pub fn CloseHandle(handle: HANDLE) -> i32;
+    pub fn ExitProcess(code: u32) -> !;
     pub fn GetTickCount64() -> u64;
     pub fn CreateToolhelp32Snapshot(flags: u32, pid: u32) -> HANDLE;
     pub fn Process32FirstW(snapshot: HANDLE, entry: *mut PROCESSENTRY32W) -> i32;
@@ -401,6 +425,43 @@ unsafe extern "system" {
 #[link(name = "shell32")]
 unsafe extern "system" {
     pub fn SetCurrentProcessExplicitAppUserModelID(app_id: *const u16) -> HRESULT;
+    pub fn ShellExecuteW(
+        hwnd: HWND,
+        operation: *const u16,
+        file: *const u16,
+        parameters: *const u16,
+        directory: *const u16,
+        show: i32,
+    ) -> HINSTANCE;
+}
+
+#[link(name = "advapi32")]
+unsafe extern "system" {
+    pub fn RegCreateKeyExW(
+        key: HKEY,
+        subkey: *const u16,
+        reserved: u32,
+        class: *const u16,
+        options: u32,
+        sam: u32,
+        security: *mut c_void,
+        result: *mut HKEY,
+        disposition: *mut u32,
+    ) -> i32;
+    pub fn RegSetValueExW(
+        key: HKEY,
+        value_name: *const u16,
+        reserved: u32,
+        kind: u32,
+        data: *const u8,
+        bytes: u32,
+    ) -> i32;
+    pub fn RegCloseKey(key: HKEY) -> i32;
+}
+
+/// Predefined `HKEY_CURRENT_USER` (a sign-extended pseudo handle).
+pub fn hkey_current_user() -> HKEY {
+    (-0x7fff_ffffisize) as HKEY
 }
 
 #[link(name = "ole32")]

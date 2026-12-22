@@ -22,6 +22,8 @@ Windows packaging and install:
 ./scripts/install.ps1          # per-user App, Start Menu + Desktop shortcuts, App Paths
 ```
 
+Optional Authenticode signing: `scripts/package.ps1` calls `scripts/sign.ps1` for `Alice.exe`, `alice-cli.exe` and `Alice-Setup.exe` before it writes `SHA256SUMS.txt`. Set `ALICE_SIGN_PFX_BASE64` + `ALICE_SIGN_PFX_PASSWORD` (CA-issued PFX), `ALICE_SIGN_PFX` + `ALICE_SIGN_PFX_PASSWORD`, or `ALICE_SIGN_SHA1` to enable it; without any of them the step prints `signing skipped` and the build stays unsigned. The release workflow already passes `ALICE_SIGN_PFX_BASE64`, `ALICE_SIGN_PFX_PASSWORD` and `ALICE_SIGN_SHA1` from repository secrets. See [CODE_SIGNING.md](CODE_SIGNING.md).
+
 Unix archives (used by CI, works locally on macOS/Linux):
 
 ```bash
