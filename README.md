@@ -2,15 +2,25 @@
 
 **The quiet browser.** A Rust policy engine plus a native Windows window that upgrades, strips and filters every request before it leaves the machine.
 
-`alice-core 1.1.6` · codename **Aurora** · Windows native app · macOS/Linux/SteamOS launcher + CLI · [live site](https://alice-nb1tvs.freebuff.site)
+`alice-core 1.1.7` · codename **Aurora** · Windows native app · macOS/Linux/SteamOS launcher + CLI · [live site](https://alice-nb1tvs.freebuff.site)
 
 ## Pieces
 
 | Crate | Role |
 | --- | --- |
-| `alice-core` | Zero-dependency engine: URL parse, DuckDuckGo-only omnibox, tracking strip, 102,316-host filter, header plan, storage partition, bounded cache. |
+| `alice-core` | Zero-dependency engine: URL parse, DuckDuckGo-only omnibox, tracking strip, 102,725-host filter, header plan, storage partition, bounded cache. |
 | `alice-app` | Native Windows app: Win32 frame, Helium Compact single-row chrome, tabs, address field, bookmarks, settings, raw WebView2 host, auto-updater. Windows-only. |
 | `alice-shell` | `alice` CLI/launcher: audit, self-check, stats; opens a Chromium-family app window with a disposable profile on macOS/Linux (system browser fallback). |
+
+## What changed in 1.1.7
+
+- **Fresh filter lists (2026-12-22)** — `scripts/update-filters.sh` regenerated uBlock Origin, EasyList and EasyPrivacy rules: **102,725 host rules** (was 102,316, +409), 12 generic cosmetic selectors and 1,879 site cosmetic rules, 0 skipped, 104,430 lines. The bundled list is 9,184 bytes larger in git (LF line endings).
+- **Crash fix for non-ASCII query parameters** — `privacy::is_tracking_param` sliced `name[..4]` to test the `utm_` prefix. A query parameter name with a multi-byte UTF-8 character across byte 4 (for example `aéé=1` or `中文=1`) panicked the engine. The check now compares bytes (`as_bytes()[..4].eq_ignore_ascii_case(b"utm_")`). Added `non_ascii_query_names_do_not_panic` with three such URLs.
+- **Request hot path** — each tab now caches its lowercased host (`Tab.host`), updated together with the URL through `Tab::set_url` on navigation, rewrite, source change and internal pages, so `EVENT_WEB_RESOURCE` and `EVENT_NAVIGATION_COMPLETED` no longer parse the tab URL for every subresource. `subresource_policy` no longer calls `session.set_top_level` on each request (the top-level navigation already sets it). Header shaping now uses thread-local static wide names and values instead of allocating strings on every request, and `canonical_header` is a static table; a unit test checks every `HEADER_REMOVE_ALL`/`HEADER_SET` name matches its title-case form. Live `test-headers.ps1`, `test-traffic.ps1` and 111 tests pass; engine bench stayed in its usual range (URL parse 564.6 ns, blocked host 58.0 ns, clean host 42.8 ns, intercept rewritten 617.1 ns, clean request 179.8 ns, bundled parse 110.83 ms).
+- **Favicon robustness** — bookmark favicons try `https://<host>/favicon.ico`, then `https://www.<host>/favicon.ico` for a bare two-label domain (subdomains keep one request); `valid_ico` validates the full ICO directory and payload bounds, the background worker checks that Windows can load the file at both 16 and 32 px and destroys each test icon, a rejected candidate falls through to the next URL, and an unusable `.part` is removed instead of retrying in a loop. The window thread falls back to a 32 px icon if its exact DPI size is refused, so a worker-approved file is not deleted and refetched. Live: YouTube (2,734 B), GitHub (6,518 B) and Wikipedia (1,150 B) icons cached and drawn; example.com has no icon and keeps its accent dot.
+- **UI painting and startup registry work** — the main window now has `WS_CLIPCHILDREN`, so painting the 36 px chrome and bookmarks bar does not draw over the WebView2 surface or the address EDIT (checked in a live screenshot of the toolbar, star, bookmarks bar and page). `reg_string` reads an existing value with `RegQueryValueExW` and skips `RegSetValueExW` when it already matches; default-browser registration now runs after the single-instance mutex guard, so a forwarded second launch does no registry work. Live: second launch forwarded `https://example.org/` and exited in 28 ms with code 0; first instance logged `tab 2 ready · https://example.org/`; registry command keeps the running exe path.
+- **Standard tab shortcuts and bookmark middle-click** — `Ctrl+1`…`Ctrl+8` select that tab (clamped to the last tab when fewer exist), `Ctrl+9` selects the last tab, and `Ctrl+PageUp`/`Ctrl+PageDown` cycle tabs like `Ctrl+Tab`; page focus posts a window message and address-bar focus switches directly. Middle-clicking a bookmark opens it in a background tab; `new_tab` calls `layout(app)` in the background branch, so the address EDIT moves with the field when the tab count crosses the width threshold. Added `selected_tab_index` unit test; live: middle-click on the YouTube bookmark opened a background tab (title became YouTube, tab 1 stayed in front); `Ctrl+2` via real input switched to and resumed it.
+- **Size, startup, memory and tests** — local package: `Alice-Portable.exe` / `alice-app.exe` **3,342,336 bytes**, `Alice-Setup.exe` 3,288,613 bytes, `Alice-Portable.zip` 2,336,044 bytes, `alice-cli.exe` 2,842,112 bytes. The 1.1.6 release exe was 3,320,320 bytes, so this is +22,016 bytes (+0.6%) for 9 KB more filter data and the code changes. `compare-start.ps1` (8 alternating pairs vs the local 1.1.6 build, 3,431,424 bytes with CRLF list endings): window median 29 ms (baseline 30 ms), New Tab ready 442.5 ms (baseline 435 ms) — within run-to-run noise. `profile-tabs.ps1 -Counts "1,5"`: 1 tab settled 287.0 MB working set / 74.9 MB private / 132.0 MB commit; 5 tabs settled 398.2 / 146.4 / 274.6 MB (11 processes); 5 tabs released 348.8 / 124.2 / 199.8 MB (7 processes, 0 ms/s CPU), the same band as 1.1.6. **111 automated tests** pass (31 app, 66 core, 10 engine, 3 shell, 1 doc); `scripts/test-rest-wake.ps1` passes 10/10; `test-headers`, `test-traffic`, `test-cosmetic`, `test-find`, `test-idle` and `scripts/verify.sh` pass. Builds remain unsigned (see [docs/CODE_SIGNING.md](docs/CODE_SIGNING.md)).
 
 ## What changed in 1.1.6
 
@@ -75,11 +85,11 @@
 
 - Win32 + WebView2 native window on Windows 10/11 x64. No Helium/Chrome/Edge window is launched.
 - Dark only. One 36 px Helium Compact bar: 28 px Back, Forward, Reload, Star and Menu buttons with thin 20 px GDI+ glyphs, a pill address field (14 px radius, accent focus ring, 300 px maximum width, EDIT text centered in the field, Star inside its right end), inline pill tabs right after the field, the `+` new-tab button directly after the last tab or overflow chip, a Helium-style rounded Main Menu popup with thin icons and toggle checks (Set as default browser, Check for updates), and a native bookmark context menu and editor. About Alice is removed.
-- Tabs: **+** directly after the last tab, `Ctrl+T` new; **×**, `Ctrl+W`, middle-click close; the **speaker button** on an audible or muted tab toggles mute for that tab; `Ctrl+Tab` / `Ctrl+Shift+Tab` cycle; `Ctrl+Shift+T` reopen. `Ctrl+L`/`Ctrl+K` address bar, `Ctrl+F` find, `Ctrl+D` bookmark, `Ctrl+H` history. Startup, a new tab and tab activation focus the top address bar, not the centered New Tab field.
+- Tabs: **+** directly after the last tab, `Ctrl+T` new; **×**, `Ctrl+W`, middle-click close; the **speaker button** on an audible or muted tab toggles mute for that tab; `Ctrl+Tab` / `Ctrl+Shift+Tab` or `Ctrl+PageUp` / `Ctrl+PageDown` cycle; `Ctrl+1`…`Ctrl+8` select a tab and `Ctrl+9` the last tab; `Ctrl+Shift+T` reopen. `Ctrl+L`/`Ctrl+K` address bar, `Ctrl+F` find, `Ctrl+D` bookmark, `Ctrl+H` history. Middle-click a bookmark to open it in a background tab. Startup, a new tab and tab activation focus the top address bar, not the centered New Tab field.
 - Every tab is its own WebView2 controller. Hidden tabs get the low memory target and sleep after 8 s; 30 s after sleep is confirmed the tab releases its WebView2 view and renderer (title and address stay; selecting it rebuilds and reloads the page). Minimised or unfocused puts every controller into full rest on the next tick (≤0.25 s); full rest only suspends, never releases, and waking from rest restarts hidden tabs' asleep clock. While resting, the governor runs at 1 Hz, does no COM work for suspended tabs, and trims the process tree's working set once every tab confirms sleep; no page scripts or wake timer. Click, key or activation wakes the active tab in place.
 - Settings (`alice:settings`): protection switches (ads, HTTPS upgrade, tracking strip, referrer, cosmetic hiding, erase session — off by default), Browser section with **Set default** and **Check now** for updates, stats, zoom, history/cache clear. DuckDuckGo is the only engine; the separate Search and Where sections are gone.
 - WebView2 hardened with background networking, component updates, crash upload, pings, field trials, sync, Privacy Sandbox, ad topics, web notifications and SmartScreen reputation off; permissions denied. WebView2 159 provides the WebHID, WebUSB and WebSerial choosers natively; an owned chooser window counts as Alice foreground, so rest never dismisses it.
-- Bookmarks bar appears only when there is at least one bookmark; each chip shows the site's favicon from the local ICO cache. `alice:bookmarks` lists all with Edit/Delete; right-click a chip for Open, Copy, Edit, Delete.
+- Bookmarks bar appears only when there is at least one bookmark; each chip shows the site's favicon from the local ICO cache (`https://<host>/favicon.ico`, then `https://www.<host>/favicon.ico` for a bare two-label domain, validated at 16 and 32 px before caching). `alice:bookmarks` lists all with Edit/Delete; right-click a chip for Open, Copy, Edit, Delete; middle-click opens it in a background tab.
 - Closing the X or the last tab exits at once (`fast_exit`). Alice registers itself as a default-browser candidate in HKCU and opens Windows Default apps from Settings or the menu; Windows 11 needs the user's confirmation there.
 
 ## Downloads
@@ -100,7 +110,7 @@ WebView2 Runtime is required on Windows (included with Windows 10/11). The profi
 ```bash
 git clone https://github.com/fuvji/alice
 cd alice
-./scripts/build.sh test        # 107 tests
+./scripts/build.sh test        # 111 tests
 ./scripts/build.sh release
 ./target/release/alice --self-check
 ./scripts/package.ps1          # Windows dist/ (Inno Setup 6 for setup exe)
@@ -116,19 +126,19 @@ Windows · x86_64 · Rust 1.100.1 · release profile · `alice-bench`, one opera
 
 | Operation | Time | Throughput |
 | --- | ---: | ---: |
-| Session create | 65.1 ns | 15.4 M/s |
-| Filter decision — blocked host | 56.8 ns | 17.6 M/s |
-| Filter decision — clean host | 42.9 ns | 23.3 M/s |
-| Filter decision — deep listed host | 67.4 ns | 14.8 M/s |
-| URL parse | 567.9 ns | 1.76 M/s |
-| Intercept — rewritten navigation | 584.8 ns | 1.71 M/s |
-| Intercept — clean subresource | 178.9 ns | 5.59 M/s |
-| Header plan — cross-site | 1.6 ns | 626 M/s |
-| Cache hit — 2 KiB entry | 89.8 ns | 11.1 M/s |
-| Omnibox resolve — search | 398.4 ns | 2.51 M/s |
-| Omnibox resolve — bang | 239.2 ns | 4.18 M/s |
-| Cosmetic stylesheet — site page | 399.5 ns | 2.50 M/s |
-| Bundled filter parse (102,316 hosts) | 154.7 ms | once per process; on a worker during startup |
+| Session create | 71.6 ns | 14.0 M/s |
+| Filter decision — blocked host | 58.0 ns | 17.3 M/s |
+| Filter decision — clean host | 42.8 ns | 23.4 M/s |
+| Filter decision — deep listed host | 70.1 ns | 14.3 M/s |
+| URL parse | 564.6 ns | 1.77 M/s |
+| Intercept — rewritten navigation | 617.1 ns | 1.62 M/s |
+| Intercept — clean subresource | 179.8 ns | 5.56 M/s |
+| Header plan — cross-site | 1.4 ns | 706 M/s |
+| Cache hit — 2 KiB entry | 89.5 ns | 11.2 M/s |
+| Omnibox resolve — search | 396.4 ns | 2.52 M/s |
+| Omnibox resolve — bang | 240.8 ns | 4.15 M/s |
+| Cosmetic stylesheet — site page | 386.2 ns | 2.59 M/s |
+| Bundled filter parse (102,725 hosts) | 110.8 ms | once per process; on a worker during startup |
 
 Numbers move a few percent between runs. Reproduce on your machine.
 
@@ -153,7 +163,7 @@ The awake sample uses `ALICE_NO_REST=1`, the app's built-in foreground-like hold
 
 ### App: 1, 5 and 15 open tabs
 
-Windows · x86_64 · WebView2 159.0.4402.72 · `scripts/profile-tabs.ps1 -Counts "1,5,15"`, mixed site per tab (`127.0.0.1`), fresh profile per run, `ALICE_NO_REST=1`, awake idle after hidden tabs settle. Baseline is the installed 1.1.4 build; 1.1.5 and 1.1.6 are release builds. Memory sums Alice and its WebView2 process tree; CPU is process CPU over a 3 s sample.
+Windows · x86_64 · WebView2 159.0.4402.72 · `scripts/profile-tabs.ps1 -Counts "1,5,15"`, mixed site per tab (`127.0.0.1`), fresh profile per run, `ALICE_NO_REST=1`, awake idle after hidden tabs settle. Baseline is the installed 1.1.4 build; 1.1.5, 1.1.6 and 1.1.7 are release builds. Memory sums Alice and its WebView2 process tree; CPU is process CPU over a 3 s sample.
 
 | Open tabs | Build / phase | Processes | Working set | Private working set | Commit | CPU |
 | --- | --- | ---: | ---: | ---: | ---: | ---: |
@@ -165,6 +175,9 @@ Windows · x86_64 · WebView2 159.0.4402.72 · `scripts/profile-tabs.ps1 -Counts
 | 5 | 1.1.5 released (4 tabs) | 7 | 334.7 MB | 105.2 MB | 183.2 MB | 0 ms/s |
 | 5 | 1.1.6 settled (4 asleep) | 11 | 392.0 MB | 139.3 MB | 270.6 MB | 5.2 ms/s |
 | 5 | 1.1.6 released (4 tabs) | 7 | 341.1 MB | 116.0 MB | 190.9 MB | 0 ms/s |
+| 1 | 1.1.7 settled | 7 | 287.0 MB | 74.9 MB | 132.0 MB | 0 ms/s |
+| 5 | 1.1.7 settled (4 asleep) | 11 | 398.2 MB | 146.4 MB | 274.6 MB | 0 ms/s |
+| 5 | 1.1.7 released (4 tabs) | 7 | 348.8 MB | 124.2 MB | 199.8 MB | 0 ms/s |
 | 15 | 1.1.4 settled | 21 | 555.5 MB | 215.8 MB | 505.3 MB | 0 ms/s |
 | 15 | 1.1.5 live | 21 | 532.1 MB | 205.1 MB | 502.9 MB | 5.2 ms/s |
 | 15 | 1.1.5 released (14 tabs) | 7 | 374.9 MB | 137.4 MB | 225.1 MB | 0 ms/s |
@@ -173,7 +186,7 @@ On 1.1.4 with 15 tabs, renderers were 15 processes at 287.8 MB commit (about 19 
 
 ## Tests
 
-`cargo test --workspace --release` — 107 automated tests: 65 core unit, 10 engine integration, 28 native app (Windows), 3 shell, 1 documentation. `alice --self-check` adds 16 in-binary checks against the shipped filter set. Six PowerShell proof scripts drive the live WebView2 app: headers, traffic blocking, find-in-page, tab suspend/resume, cosmetic hiding, and full rest → trim → restore → stay awake (`test-rest-wake.ps1`).
+`cargo test --workspace --release` — 111 automated tests: 66 core unit, 10 engine integration, 31 native app (Windows), 3 shell, 1 documentation. `alice --self-check` adds 16 in-binary checks against the shipped filter set. Six PowerShell proof scripts drive the live WebView2 app: headers, traffic blocking, find-in-page, tab suspend/resume, cosmetic hiding, and full rest → trim → restore → stay awake (`test-rest-wake.ps1`).
 
 ## Layout
 
@@ -190,7 +203,7 @@ docs/                ARCHITECTURE.md · PRIVACY.md · BUILDING.md
 ## Honest limits
 
 - WebView2 does the rendering and owns the cookie jar; Alice is the policy layer and chrome around it.
-- Ad blocking matches 102,316 host rules plus plain CSS cosmetic rules (no scriptlets, path rules, procedural selectors or CNAME uncloaking). EasyList/Privacy lists are refreshed by `scripts/update-filters.sh`.
+- Ad blocking matches 102,725 host rules plus plain CSS cosmetic rules (no scriptlets, path rules, procedural selectors or CNAME uncloaking). EasyList/Privacy lists are refreshed by `scripts/update-filters.sh`.
 - macOS/Linux/SteamOS have no native window host yet: the launcher reuses an installed Chromium-family browser in app mode.
 - Auto-update applies to the installed Windows build only. macOS/Linux users update the archive manually.
 - No account, sync, password manager, download manager, vertical tabs, split view, tab groups or extension support. Not a Tor replacement; no anonymity network or TLS interception.

@@ -4,7 +4,7 @@
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <title>alice — the quiet browser</title>
-<meta name="description" content="Alice: a fast, private browser. 102k ad and tracker hosts refused, DuckDuckGo only, zero telemetry, full rest within 0.25 s when unfocused. Windows, macOS and Linux.">
+<meta name="description" content="Alice: a fast, private browser. 103k ad and tracker hosts refused, DuckDuckGo only, zero telemetry, full rest within 0.25 s when unfocused. Windows, macOS and Linux.">
 <meta name="theme-color" content="#07080c">
 <meta name="color-scheme" content="dark">
 <link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 32 32'%3E%3Cpath d='M6 25c1.4-9.4 6.4-15 11.4-15 3.4 0 5.4 2.3 5.4 5.6 0 4.8-3.9 9-8.8 9' fill='none' stroke='%23aab3ff' stroke-width='1.7' stroke-linecap='round'/%3E%3Ccircle cx='22.6' cy='9.2' r='1.8' fill='%23aab3ff'/%3E%3C/svg%3E">
@@ -306,7 +306,7 @@
     <a class="brand" href="#top" aria-label="Alice home">
       <svg class="mark" viewBox="4 6 22 22" aria-hidden="true"><path d="M6 25c1.4-9.4 6.4-15 11.4-15 3.4 0 5.4 2.3 5.4 5.6 0 4.8-3.9 9-8.8 9" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round"/><circle cx="22.6" cy="9.2" r="1.75" fill="currentColor"/></svg>
       <span class="wordmark">alice</span>
-      <span class="ver">1.1.6 · Aurora</span>
+      <span class="ver">1.1.7 · Aurora</span>
     </a>
     <nav aria-label="Sections">
       <a href="#showcase">Tour</a>
@@ -326,13 +326,13 @@
       <div class="hero-copy reveal">
         <span class="eyebrow"><span class="dot"></span>Rust engine · zero telemetry</span>
         <h1>Nothing between<br>you and the page.</h1>
-        <p class="lede">A fast native browser. 102k ad and tracker hosts refused, DuckDuckGo only, zero accounts — and it rests within 0.25 s of switching away.</p>
+        <p class="lede">A fast native browser. 103k ad and tracker hosts refused, DuckDuckGo only, zero accounts — and it rests within 0.25 s of switching away.</p>
         <div class="row">
           <a class="btn btn-primary" href="#download" id="hero-download">Get Alice</a>
           <button class="btn btn-quiet" type="button" id="hero-tour">See it in motion</button>
         </div>
         <dl class="facts">
-          <div><dt>Hosts refused</dt><dd>102,316<span>rules</span></dd></div>
+          <div><dt>Hosts refused</dt><dd>102,725<span>rules</span></dd></div>
           <div><dt>Core dependencies</dt><dd>0<span>crates</span></dd></div>
           <div><dt>Full rest</dt><dd>≤0.25 s<span>unfocused</span></dd></div>
           <div><dt>Telemetry</dt><dd>0<span>ever</span></dd></div>
@@ -521,7 +521,7 @@
         <div class="stack">
           <div class="item glass-soft reveal">
             <div class="icon"><svg viewBox="0 0 20 20" fill="none" stroke="currentColor" stroke-width="1.3" aria-hidden="true"><circle cx="10" cy="10" r="7"/><path d="M6 6l8 8" stroke-linecap="round"/></svg></div>
-            <div><h4>Ads, trackers, pixels</h4><p>102,316 uBlock Origin, EasyList and EasyPrivacy host rules cover every subdomain. 1,879 site cosmetic rules hide cookie banners. Refused in the engine.</p></div>
+            <div><h4>Ads, trackers, pixels</h4><p>102,725 uBlock Origin, EasyList and EasyPrivacy host rules cover every subdomain. 1,879 site cosmetic rules hide cookie banners. Refused in the engine.</p></div>
             <span class="tag">refused</span>
           </div>
           <div class="item glass-soft reveal">
@@ -554,20 +554,20 @@
         <table>
           <thead><tr><th>Operation</th><th>Engine path</th><th>Time</th><th>Throughput</th></tr></thead>
           <tbody>
-            <tr><td>Filter decision — blocked host</td><td>one gate probe answers shallow rules</td><td class="num">58.9 ns</td><td class="num">17.0 M/s</td></tr>
-            <tr><td>Filter decision — clean host</td><td>one gate probe, no allocation</td><td class="num">43.6 ns</td><td class="num">22.9 M/s</td></tr>
-            <tr><td>Filter decision — deep listed host</td><td>suffix walk under a populated subtree</td><td class="num">62.6 ns</td><td class="num">16.0 M/s</td></tr>
-            <tr><td>URL parse</td><td>path and query in one owned target buffer</td><td class="num">468 ns</td><td class="num">2.14 M/s</td></tr>
-            <tr><td>Intercept — rewritten navigation</td><td>owned target copy, strip in place, upgrade, decide</td><td class="num">436 ns</td><td class="num">2.29 M/s</td></tr>
-            <tr><td>Intercept — clean subresource</td><td>borrowed URL, decide, headers, partition</td><td class="num">117 ns</td><td class="num">8.53 M/s</td></tr>
-            <tr><td>Header plan — cross-site</td><td>referrer withheld, client hints trimmed</td><td class="num">1.6 ns</td><td class="num">630 M/s</td></tr>
-            <tr><td>Session create</td><td>shared filter set, no copies</td><td class="num">30.4 ns</td><td class="num">32.9 M/s</td></tr>
-            <tr><td>Omnibox resolve — search</td><td>DuckDuckGo query encode, no regex</td><td class="num">411 ns</td><td class="num">2.43 M/s</td></tr>
-            <tr><td>Cosmetic stylesheet — site page</td><td>generic plus site rules, one pass</td><td class="num">419 ns</td><td class="num">2.39 M/s</td></tr>
+            <tr><td>Filter decision — blocked host</td><td>one gate probe answers shallow rules</td><td class="num">58.0 ns</td><td class="num">17.25 M/s</td></tr>
+            <tr><td>Filter decision — clean host</td><td>one gate probe, no allocation</td><td class="num">42.8 ns</td><td class="num">23.36 M/s</td></tr>
+            <tr><td>Filter decision — deep listed host</td><td>suffix walk under a populated subtree</td><td class="num">70.1 ns</td><td class="num">14.27 M/s</td></tr>
+            <tr><td>URL parse</td><td>path and query in one owned target buffer</td><td class="num">564.6 ns</td><td class="num">1.77 M/s</td></tr>
+            <tr><td>Intercept — rewritten navigation</td><td>owned target copy, strip in place, upgrade, decide</td><td class="num">617.1 ns</td><td class="num">1.62 M/s</td></tr>
+            <tr><td>Intercept — clean subresource</td><td>borrowed URL, decide, headers, partition</td><td class="num">179.8 ns</td><td class="num">5.56 M/s</td></tr>
+            <tr><td>Header plan — cross-site</td><td>referrer withheld, client hints trimmed</td><td class="num">1.4 ns</td><td class="num">706 M/s</td></tr>
+            <tr><td>Session create</td><td>shared filter set, no copies</td><td class="num">71.6 ns</td><td class="num">14.0 M/s</td></tr>
+            <tr><td>Omnibox resolve — search</td><td>DuckDuckGo query encode, no regex</td><td class="num">396.4 ns</td><td class="num">2.52 M/s</td></tr>
+            <tr><td>Cosmetic stylesheet — site page</td><td>generic plus site rules, one pass</td><td class="num">386.2 ns</td><td class="num">2.59 M/s</td></tr>
           </tbody>
         </table>
       </div>
-      <p class="method reveal">Host <span class="dotg"><i></i>Windows · x86_64</span>, Rust 1.100.1, release profile. Reproduce with <code>cargo run --release -p alice-core --bin alice-bench</code>. Bundled filter parse takes about 0.1 s once per process for 102,316 hosts; Alice 1.1.5 parses the list on a worker during startup. Tab memory: <code>scripts/profile-tabs.ps1 -Counts "1,5,15"</code>, 15 tabs with mixed sites, fresh profile, awake idle: 1.1.4 505.3 MB commit / 215.8 MB private / 21 processes; 1.1.5 after the release phase (30 s asleep) 225.1 MB / 137.4 MB / 7 processes. Alice 1.1.6 is 3,431,424 bytes (1.1.5: 3,496,960 bytes); the published 1.1.6 exe is 3,320,320 bytes (1.1.5 release: 3,390,464 bytes).</p>
+      <p class="method reveal">Host <span class="dotg"><i></i>Windows · x86_64</span>, Rust 1.100.1, release profile. Reproduce with <code>cargo run --release -p alice-core --bin alice-bench</code>. Bundled filter parse takes about 0.11 s once per process for 102,725 hosts; Alice parses the list on a worker during startup. Tab memory: <code>scripts/profile-tabs.ps1 -Counts "1,5,15"</code>, mixed sites, fresh profile, awake idle: 15 tabs on 1.1.5 after the release phase (30 s asleep) 225.1 MB commit / 137.4 MB private / 7 processes; 1.1.7 measured 1 tab settled 287.0 MB working set / 74.9 MB private / 132.0 MB commit, and 5 tabs after release 348.8 / 124.2 / 199.8 MB with 7 processes and 0 ms/s CPU. Local 1.1.7 package: Alice-Portable.exe 3,342,336 bytes, Alice-Setup.exe 3,288,613 bytes, Alice-Portable.zip 2,336,044 bytes (1.1.6 release exe: 3,320,320 bytes, +22,016 bytes for 9 KB more filters and code).</p>
     </div>
   </section>
 
@@ -582,7 +582,7 @@
           <thead><tr><th>Property</th><th class="alice">Alice</th><th>Helium</th><th>Tor Browser</th><th>Chromium</th></tr></thead>
           <tbody>
             <tr><td>Window host</td><td class="alice">Win32 + WebView2; Chromium app-mode launcher on macOS/Linux</td><td>Chromium</td><td>Firefox ESR</td><td>Chromium</td></tr>
-            <tr><td>Ad blocking by default</td><td class="alice yes">yes, 102k host rules</td><td class="yes">yes, uBlock Origin</td><td class="dim">partial</td><td class="no">no</td></tr>
+            <tr><td>Ad blocking by default</td><td class="alice yes">yes, 103k host rules</td><td class="yes">yes, uBlock Origin</td><td class="dim">partial</td><td class="no">no</td></tr>
             <tr><td>Telemetry in the binary</td><td class="alice yes">none</td><td class="yes">none by default</td><td class="yes">none</td><td class="no">present</td></tr>
             <tr><td>Search engines</td><td class="alice">DuckDuckGo only</td><td>DuckDuckGo default</td><td>Tor / DuckDuckGo</td><td>many</td></tr>
             <tr><td>Accounts or sync</td><td class="alice no">none</td><td class="dim">optional</td><td class="no">none</td><td class="dim">optional</td></tr>
@@ -610,7 +610,7 @@
           </div>
           <p>Native Win32 app with system WebView2. Per-user setup, portable exe, zip and CLI.</p>
           <span class="pick">Alice-Setup.exe</span>
-          <span class="state">v1.1.6 · available</span>
+          <span class="state">v1.1.7 · available</span>
         </button>
         <button class="plat glass reveal" type="button" data-os="macos">
           <span class="badge">This device</span>
@@ -620,7 +620,7 @@
           </div>
           <p>CLI + launcher. Opens Helium, Chrome, Chromium, Brave or Edge in app mode with a fresh profile.</p>
           <span class="pick">Alice-macOS-arm64.zip</span>
-          <span class="state">v1.1.6 · available</span>
+          <span class="state">v1.1.7 · available</span>
         </button>
         <button class="plat glass reveal" type="button" data-os="linux">
           <span class="badge">This device</span>
@@ -630,7 +630,7 @@
           </div>
           <p>CLI + launcher. Opens Helium, Chromium, Chrome, Brave or Edge in app mode with a fresh profile.</p>
           <span class="pick">Alice-Linux-x86_64.tar.gz</span>
-          <span class="state">v1.1.6 · available</span>
+          <span class="state">v1.1.7 · available</span>
         </button>
         <button class="plat glass reveal" type="button" data-os="steamos">
           <span class="badge">This device</span>
@@ -640,7 +640,7 @@
           </div>
           <p>Same Linux archive. Desktop Mode gets an app window; Game Mode falls back to the system browser.</p>
           <span class="pick">Alice-Linux-x86_64.tar.gz</span>
-          <span class="state">v1.1.6 · available</span>
+          <span class="state">v1.1.7 · available</span>
         </button>
       </div>
     </div>
@@ -677,7 +677,7 @@
             <a href="https://github.com/fuvji/alice/releases/latest/download/alice-cli.exe" rel="noopener">alice-cli.exe<span>audit CLI</span></a>
             <a href="https://github.com/fuvji/alice/releases/latest/download/SHA256SUMS.txt" rel="noopener">SHA256SUMS.txt<span>checksums</span></a>
           </div>
-          <p class="panel-copy"><b>New in 1.1.6.</b> Bookmark favicons, a tab mute button, instant close, default-browser registration, a 300 px address field with the star inside, + directly after the last tab, and working WebHID/WebUSB/WebSerial choosers that are no longer dismissed by background rest.</p>
+          <p class="panel-copy"><b>New in 1.1.7.</b> Refreshed filter lists (102,725 host rules), a crash fix for non-ASCII query parameters, fewer allocations on the request hot path, stronger favicon validation with a www fallback, Ctrl+1…9 and Ctrl+PageUp/PageDown tab switching, middle-click bookmarks in a background tab, and cleaner chrome painting.</p>
           <p class="fineprint">Windows downloads are not code-signed yet; signing is documented in docs/CODE_SIGNING.md and runs when certificate secrets are set. Auto-update checks GitHub releases at startup and every 6 hours, verifies SHA-256, then installs after 4 seconds of rest or on exit.</p>
         </div>
 
@@ -727,7 +727,7 @@ cd alice
         <p>Short answers, no small print.</p>
       </div>
       <div class="faq reveal">
-        <details open><summary>Does ad blocking really block requests?</summary><p>Yes. 102,316 host rules from uBlock Origin, EasyList and EasyPrivacy refuse connections at the engine boundary before a socket opens. Site cosmetic rules also hide banners and overlays.</p></details>
+        <details open><summary>Does ad blocking really block requests?</summary><p>Yes. 102,725 host rules from uBlock Origin, EasyList and EasyPrivacy refuse connections at the engine boundary before a socket opens. Site cosmetic rules also hide banners and overlays.</p></details>
         <details><summary>What rests automatically?</summary><p>Minimized or unfocused: every controller hides and suspends on the next governor tick (≤0.25 s), with no grace period. Once all tabs confirm sleep, Alice trims its process tree's working set and slows the governor to 1 Hz. In a foreground window, hidden tabs get low memory and sleep after 8 seconds; 30 seconds after sleep is confirmed their view and renderer are released and rebuild when selected. The visible page stays on screen.</p></details>
         <details><summary>Which search engine does Alice use?</summary><p>DuckDuckGo only. Search the bar, use a <code>!bang</code>, or type a URL — there is no other engine to switch to.</p></details>
         <details><summary>What is the macOS / Linux build?</summary><p>A CLI and launcher: it opens an installed Chromium-family browser in app mode with a fresh disposable profile. The native Win32 + WebView2 app is Windows-only today; this is stated in the app, docs and downloads.</p></details>

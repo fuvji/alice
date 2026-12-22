@@ -7,6 +7,8 @@
 
 #![allow(non_snake_case, non_camel_case_types, dead_code)]
 
+use std::cell::RefCell;
+use std::collections::HashMap;
 use std::ffi::c_void;
 
 use alice_core::HeaderPlan;
@@ -1072,6 +1074,32 @@ pub unsafe fn web_resource_uri(args: *mut c_void) -> String {
     }
 }
 
+thread_local! {
+    /// Wide header names and values are static for the life of the process.
+    /// Every request shapes about twenty headers, so caching the UTF-16
+    /// buffers removes that many allocations from the per-request path.
+    static WIDE_HEADER_NAMES: RefCell<HashMap<&'static str, Vec<u16>>> =
+        RefCell::new(HashMap::new());
+    static WIDE_HEADER_VALUES: RefCell<HashMap<&'static str, Vec<u16>>> =
+        RefCell::new(HashMap::new());
+}
+
+fn with_wide_name<R>(text: &'static str, f: impl FnOnce(*const u16) -> R) -> R {
+    WIDE_HEADER_NAMES.with(|cache| {
+        let mut map = cache.borrow_mut();
+        let wide = map.entry(text).or_insert_with(|| crate::win32::wide(text));
+        f(wide.as_ptr())
+    })
+}
+
+fn with_wide_value<R>(text: &'static str, f: impl FnOnce(*const u16) -> R) -> R {
+    WIDE_HEADER_VALUES.with(|cache| {
+        let mut map = cache.borrow_mut();
+        let wide = map.entry(text).or_insert_with(|| crate::win32::wide(text));
+        f(wide.as_ptr())
+    })
+}
+
 /// Apply the engine's header plan to a request before the network sees it:
 /// assert DNT and Sec-GPC, strip client hints and (cross-site) the referrer.
 /// Returns true when the request carried a mutable header collection.
@@ -1090,22 +1118,28 @@ pub unsafe fn web_resource_shape(args: *mut c_void, plan: &HeaderPlan) -> bool {
         }
         let vt = vtbl::<HttpHeadersVtbl>(headers);
         for &(name, value) in plan.set {
-            let name = crate::win32::wide(name);
-            let value = crate::win32::wide(value);
-            (vt.set_header)(headers, name.as_ptr(), value.as_ptr());
+            with_wide_name(name, |name_ptr| {
+                with_wide_value(value, |value_ptr| {
+                    (vt.set_header)(headers, name_ptr, value_ptr);
+                });
+            });
         }
-        for name in plan.remove {
+        for &name in plan.remove {
             let canonical = canonical_header(name);
-            let name = crate::win32::wide(&canonical);
             if canonical == "Referer" {
                 // The network stack recomputes Referer after this event, so
                 // RemoveHeader is a no-op for it. Setting it to an empty value
                 // wins and Chromium then omits the header on the wire
                 // (scripts/test-headers.ps1 proves this against a live socket).
-                let empty = crate::win32::wide("");
-                (vt.set_header)(headers, name.as_ptr(), empty.as_ptr());
+                with_wide_name(canonical, |name_ptr| {
+                    with_wide_value("", |value_ptr| {
+                        (vt.set_header)(headers, name_ptr, value_ptr);
+                    });
+                });
             } else {
-                (vt.remove_header)(headers, name.as_ptr());
+                with_wide_name(canonical, |name_ptr| {
+                    (vt.remove_header)(headers, name_ptr);
+                });
             }
         }
         com_release(headers);
@@ -1114,21 +1148,67 @@ pub unsafe fn web_resource_shape(args: *mut c_void, plan: &HeaderPlan) -> bool {
     }
 }
 
-fn canonical_header(name: &str) -> String {
-    let mut out = String::with_capacity(name.len());
-    let mut upper = true;
-    for ch in name.chars() {
-        if ch == '-' {
-            upper = true;
-            out.push('-');
-        } else if upper {
-            out.extend(ch.to_uppercase());
-            upper = false;
-        } else {
-            out.push(ch);
+/// Canonical header casing for the static plan lists. Unknown names pass
+/// through unchanged; every plan header is in this table.
+fn canonical_header(name: &'static str) -> &'static str {
+    match name {
+        "referer" => "Referer",
+        "x-client-data" => "X-Client-Data",
+        "sec-ch-ua" => "Sec-Ch-Ua",
+        "sec-ch-ua-mobile" => "Sec-Ch-Ua-Mobile",
+        "sec-ch-ua-platform" => "Sec-Ch-Ua-Platform",
+        "sec-ch-ua-arch" => "Sec-Ch-Ua-Arch",
+        "sec-ch-ua-model" => "Sec-Ch-Ua-Model",
+        "sec-ch-ua-bitness" => "Sec-Ch-Ua-Bitness",
+        "sec-ch-ua-full-version" => "Sec-Ch-Ua-Full-Version",
+        "sec-ch-ua-full-version-list" => "Sec-Ch-Ua-Full-Version-List",
+        "sec-ch-ua-platform-version" => "Sec-Ch-Ua-Platform-Version",
+        "sec-ch-ua-wow64" => "Sec-Ch-Ua-Wow64",
+        "sec-ch-ua-form-factors" => "Sec-Ch-Ua-Form-Factors",
+        "sec-ch-prefers-color-scheme" => "Sec-Ch-Prefers-Color-Scheme",
+        "sec-ch-prefers-reduced-motion" => "Sec-Ch-Prefers-Reduced-Motion",
+        "sec-ch-prefers-contrast" => "Sec-Ch-Prefers-Contrast",
+        "sec-ch-viewport-width" => "Sec-Ch-Viewport-Width",
+        "sec-ch-viewport-height" => "Sec-Ch-Viewport-Height",
+        "sec-ch-device-memory" => "Sec-Ch-Device-Memory",
+        "sec-ch-dpr" => "Sec-Ch-Dpr",
+        "dnt" => "Dnt",
+        "sec-gpc" => "Sec-Gpc",
+        other => other,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::canonical_header;
+    use alice_core::privacy::{HEADER_REMOVE_ALL, HEADER_SET};
+
+    fn title_case(name: &str) -> String {
+        let mut out = String::with_capacity(name.len());
+        let mut upper = true;
+        for ch in name.chars() {
+            if ch == '-' {
+                upper = true;
+                out.push('-');
+            } else if upper {
+                out.extend(ch.to_uppercase());
+                upper = false;
+            } else {
+                out.push(ch);
+            }
+        }
+        out
+    }
+
+    #[test]
+    fn every_plan_header_has_a_cached_canonical_name() {
+        for &name in HEADER_REMOVE_ALL {
+            assert_eq!(canonical_header(name), title_case(name), "{name}");
+        }
+        for &(name, _) in HEADER_SET {
+            assert_eq!(canonical_header(name), title_case(name), "{name}");
         }
     }
-    out
 }
 
 pub unsafe fn web_resource_block(args: *mut c_void, env: *mut c_void) -> Hr {

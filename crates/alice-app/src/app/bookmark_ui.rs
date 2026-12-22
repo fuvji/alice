@@ -61,8 +61,72 @@ fn favicon_cache_path(host: &str) -> PathBuf {
     favicon_dir().join(favicon_file_name(host))
 }
 
-/// Download one site's favicon.ico in the background, validate the ICO header
-/// and cache it under the app data folder. The window thread loads it later.
+/// Candidate favicon URLs for a bookmark host: the root icon first, then the
+/// `www.` host for a bare two-label domain (many sites serve the icon only
+/// there). Subdomains and multi-label suffixes keep one request.
+pub(super) fn favicon_urls(host: &str) -> Vec<String> {
+    let mut urls = vec![format!("https://{host}/favicon.ico")];
+    let bare_domain = !host.starts_with("www.") && host.split('.').count() == 2;
+    if bare_domain {
+        urls.push(format!("https://www.{host}/favicon.ico"));
+    }
+    urls
+}
+
+/// Load a cached icon file at `size` pixels; null when Windows rejects it.
+fn load_icon_file(path: &std::path::Path, size: i32) -> HICON {
+    let wide_path = wide(&path.to_string_lossy());
+    unsafe {
+        LoadImageW(
+            ptr::null_mut(),
+            wide_path.as_ptr(),
+            IMAGE_ICON,
+            size,
+            size,
+            LR_LOADFROMFILE,
+        ) as HICON
+    }
+}
+
+/// A complete ICO container: one reserved-zero header, 1–64 directory entries
+/// and every image inside the file. Rejects HTML error pages and truncated
+/// downloads before they reach the cache.
+pub(super) fn valid_ico(data: &[u8]) -> bool {
+    if data.len() < 6 || data[0] != 0 || data[1] != 0 || data[2] != 1 || data[3] != 0 {
+        return false;
+    }
+    let count = u16::from_le_bytes([data[4], data[5]]) as usize;
+    if count == 0 || count > 64 {
+        return false;
+    }
+    let directory_end = 6 + count * 16;
+    if data.len() < directory_end {
+        return false;
+    }
+    for index in 0..count {
+        let entry = 6 + index * 16;
+        let size = u32::from_le_bytes([
+            data[entry + 8],
+            data[entry + 9],
+            data[entry + 10],
+            data[entry + 11],
+        ]) as usize;
+        let offset = u32::from_le_bytes([
+            data[entry + 12],
+            data[entry + 13],
+            data[entry + 14],
+            data[entry + 15],
+        ]) as usize;
+        if size == 0 || offset < directory_end || offset.saturating_add(size) > data.len() {
+            return false;
+        }
+    }
+    true
+}
+
+/// Download one site's favicon.ico in the background, validate the ICO layout
+/// and make sure Windows can load the icon before caching it under the app
+/// data folder. The window thread loads the cached file later.
 fn fetch_favicon_async(hwnd: HWND, host: String) {
     static PENDING: OnceLock<Mutex<HashSet<String>>> = OnceLock::new();
     {
@@ -77,25 +141,43 @@ fn fetch_favicon_async(hwnd: HWND, host: String) {
     let _ = std::thread::Builder::new()
         .name("alice-favicon".to_string())
         .spawn(move || {
-            let url = format!("https://{host}/favicon.ico");
-            let saved = update::http_get(&url, 512 * 1024)
-                .ok()
-                .filter(|data| {
-                    data.len() >= 6
-                        && data[0] == 0
-                        && data[1] == 0
-                        && data[2] == 1
-                        && data[3] == 0
-                })
-                .and_then(|data| {
-                    let dir = favicon_dir();
-                    fs::create_dir_all(&dir).ok()?;
+            let dir = favicon_dir();
+            let mut saved = false;
+            if fs::create_dir_all(&dir).is_ok() {
+                for url in favicon_urls(&host) {
+                    let Some(data) = update::http_get(&url, 512 * 1024)
+                        .ok()
+                        .filter(|data| valid_ico(data))
+                    else {
+                        continue;
+                    };
                     let tmp = dir.join(format!("{}.part", favicon_file_name(&host)));
-                    fs::write(&tmp, &data).ok()?;
-                    fs::rename(&tmp, favicon_cache_path(&host)).ok()?;
-                    Some(())
-                });
-            if saved.is_some() {
+                    if fs::write(&tmp, &data).is_err() {
+                        let _ = fs::remove_file(&tmp);
+                        continue;
+                    }
+                    // A valid ICO container can still hold an image LoadImage
+                    // rejects. Check the sizes the window may ask for here,
+                    // so the window thread never deletes and refetches the
+                    // same unusable icon in a loop. A rejected candidate falls
+                    // through to the next URL.
+                    let usable = [16, 32].iter().all(|&size| {
+                        let icon = load_icon_file(&tmp, size);
+                        if icon.is_null() {
+                            false
+                        } else {
+                            unsafe { DestroyIcon(icon) };
+                            true
+                        }
+                    });
+                    if usable && fs::rename(&tmp, favicon_cache_path(&host)).is_ok() {
+                        saved = true;
+                        break;
+                    }
+                    let _ = fs::remove_file(&tmp);
+                }
+            }
+            if saved {
                 unsafe {
                     PostMessageW(hwnd as HWND, WM_APP_ICONS, 0, 0);
                 }
@@ -118,17 +200,13 @@ pub(super) fn refresh_favicons(app: &mut App) {
         }
         let path = favicon_cache_path(&host);
         if path.is_file() {
-            let wide_path = wide(&path.to_string_lossy());
-            let icon = unsafe {
-                LoadImageW(
-                    ptr::null_mut(),
-                    wide_path.as_ptr(),
-                    IMAGE_ICON,
-                    size,
-                    size,
-                    LR_LOADFROMFILE,
-                ) as HICON
-            };
+            // The worker accepted the file at 16 and 32 px; fall back to 32
+            // if this DPI's exact size is rejected, so a usable cache entry
+            // is never deleted and refetched in a loop.
+            let mut icon = load_icon_file(&path, size);
+            if icon.is_null() {
+                icon = load_icon_file(&path, 32);
+            }
             if !icon.is_null() {
                 app.favicons.insert(host, icon);
                 continue;

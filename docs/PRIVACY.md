@@ -17,7 +17,7 @@ Alice collects nothing. This page lists what leaves the machine.
 
 ## Request policy
 
-Every request is: (1) upgraded to HTTPS, (2) stripped of tracking parameters, (3) matched against 102,316 ad/tracker/telemetry hosts, (4) header-shaped. Documents pass ad rules so deliberate navigation lands; telemetry is blocked at all types. On Windows, WebView2 runs with background networking, component updates, crash upload, pings, field trials, sync, Privacy Sandbox, ad topics, attribution, Edge identity/shopping/on-ramp and SmartScreen checks disabled, plus dark mode and `en-US`. Full switch list: [ARCHITECTURE.md](ARCHITECTURE.md).
+Every request is: (1) upgraded to HTTPS, (2) stripped of tracking parameters, (3) matched against 102,725 ad/tracker/telemetry hosts, (4) header-shaped. Documents pass ad rules so deliberate navigation lands; telemetry is blocked at all types. On Windows, WebView2 runs with background networking, component updates, crash upload, pings, field trials, sync, Privacy Sandbox, ad topics, attribution, Edge identity/shopping/on-ramp and SmartScreen checks disabled, plus dark mode and `en-US`. Full switch list: [ARCHITECTURE.md](ARCHITECTURE.md).
 
 ## Network calls Alice itself makes
 

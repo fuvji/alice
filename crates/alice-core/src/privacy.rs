@@ -153,7 +153,9 @@ pub fn strip_tracking(url: &mut Url) -> usize {
 }
 
 fn is_tracking_param(name: &str) -> bool {
-    if name.len() >= 4 && name[..4].eq_ignore_ascii_case("utm_") {
+    // Compare bytes: query names can hold non-ASCII text, and slicing a str at
+    // byte 4 would panic when that offset falls inside a multi-byte character.
+    if name.len() >= 4 && name.as_bytes()[..4].eq_ignore_ascii_case(b"utm_") {
         return true;
     }
     TRACKING_PARAMS
@@ -315,6 +317,20 @@ mod tests {
         .unwrap();
         assert_eq!(strip_tracking(&mut url), 5);
         assert_eq!(url.query(), Some("id=4"));
+    }
+
+    #[test]
+    fn non_ascii_query_names_do_not_panic() {
+        for raw in [
+            "https://shop.test/p?a\u{00e9}\u{00e9}=1&id=2",
+            "https://shop.test/p?\u{00e9}\u{00e9}\u{00e9}=1&utm_source=mail",
+            "https://shop.test/p?\u{4e2d}\u{6587}=1&fbclid=x",
+        ] {
+            let mut url = Url::parse(raw).unwrap();
+            let had_tracking = has_tracking(&url);
+            let removed = strip_tracking(&mut url);
+            assert_eq!(removed > 0, had_tracking, "{raw}");
+        }
     }
 
     #[test]

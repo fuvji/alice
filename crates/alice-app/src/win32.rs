@@ -147,6 +147,7 @@ pub const WS_EX_DLGMODALFRAME: u32 = 0x0000_0001;
 pub const WS_CHILD: u32 = 0x4000_0000;
 pub const WS_CLIPSIBLINGS: u32 = 0x0400_0000;
 pub const WS_VISIBLE: u32 = 0x1000_0000;
+pub const WS_CLIPCHILDREN: u32 = 0x0200_0000;
 pub const WS_TABSTOP: u32 = 0x0001_0000;
 pub const WS_BORDER: u32 = 0x0080_0000;
 pub const ES_AUTOHSCROLL: u32 = 0x0080;
@@ -285,6 +286,7 @@ unsafe extern "system" {
     pub fn PostQuitMessage(code: i32);
     pub fn DestroyWindow(hwnd: HWND) -> i32;
     pub fn LoadCursorW(instance: HINSTANCE, name: *const u16) -> HCURSOR;
+    pub fn DestroyIcon(icon: HICON) -> i32;
     pub fn LoadImageW(
         instance: HINSTANCE,
         name: *const u16,
@@ -455,6 +457,14 @@ unsafe extern "system" {
         kind: u32,
         data: *const u8,
         bytes: u32,
+    ) -> i32;
+    pub fn RegQueryValueExW(
+        key: HKEY,
+        value_name: *const u16,
+        reserved: *mut u32,
+        kind: *mut u32,
+        data: *mut u8,
+        bytes: *mut u32,
     ) -> i32;
     pub fn RegCloseKey(key: HKEY) -> i32;
 }

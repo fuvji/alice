@@ -125,6 +125,7 @@ const WM_APP_EDIT_BOOKMARK: u32 = 0x8007;
 const WM_APP_UPDATE: u32 = 0x8008;
 const WM_APP_MENU: u32 = 0x8009;
 const WM_APP_ICONS: u32 = 0x800A;
+const WM_APP_SELECT_TAB: u32 = 0x800B;
 const UPDATE_RECHECK_MS: u64 = 6 * 60 * 60 * 1_000;
 const UPDATE_INSTALL_REST_MS: u64 = 4_000;
 const MB_ICONINFORMATION: u32 = 0x0000_0040;
@@ -155,6 +156,9 @@ struct Tab {
     core: *mut c_void,
     title: String,
     url: String,
+    /// Lowercase host of `url`, kept in step with it so every subresource
+    /// request does not parse the page URL again.
+    host: String,
     pending_document: String,
     /// Tick count when the tab was last active.
     last_active: u64,
@@ -175,6 +179,15 @@ struct Tab {
     audible: bool,
     /// The whole view is muted (ICoreWebView2_8 IsMuted).
     muted: bool,
+}
+
+impl Tab {
+    /// Replace the tab URL and its cached lowercase host together, so the two
+    /// can never drift apart when a new navigation path is added.
+    fn set_url(&mut self, url: String) {
+        self.host = host_of(&url);
+        self.url = url;
+    }
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -433,14 +446,6 @@ pub fn run() {
         enable_dark_menus();
         reset_log();
         set_app_id();
-        if check == Check::None {
-            // Make Alice a registered browser candidate in HKCU so Windows
-            // Default apps lists it. Only the user can confirm the choice.
-            if register_default_browser() {
-                log("default browser capability registered");
-            }
-        }
-
         // One Alice per desktop. A second launch restores the window it finds
         // instead of paying for another WebView2 environment. The isolated
         // check runs skip the guard so they can never steal a real window.
@@ -460,6 +465,15 @@ pub fn run() {
                     SetForegroundWindow(existing);
                 }
                 return;
+            }
+        }
+        if check == Check::None {
+            // Make Alice a registered browser candidate in HKCU so Windows
+            // Default apps lists it. Only the user can confirm the choice.
+            // This runs after the single-instance guard so a forwarded link
+            // does not touch the registry.
+            if register_default_browser() {
+                log("default browser capability registered");
             }
         }
 
@@ -493,7 +507,7 @@ pub fn run() {
             0,
             class_name.as_ptr(),
             title.as_ptr(),
-            WS_OVERLAPPEDWINDOW,
+            WS_OVERLAPPEDWINDOW | WS_CLIPCHILDREN,
             CW_USEDEFAULT,
             CW_USEDEFAULT,
             1200,
@@ -654,7 +668,9 @@ fn set_app_id() {
     }
 }
 
-/// Create a registry key under HKCU and set one string value.
+/// Create a registry key under HKCU and set one string value when it differs
+/// from what is already stored. A normal launch changes nothing, so the
+/// registry is not rewritten every time Alice starts.
 fn reg_string(key: &str, name: Option<&str>, value: &str) -> bool {
     unsafe {
         let sub = wide(key);
@@ -666,7 +682,7 @@ fn reg_string(key: &str, name: Option<&str>, value: &str) -> bool {
             0,
             ptr::null(),
             0,
-            0x0002_0006, // KEY_WRITE
+            0x0002_001f, // KEY_READ | KEY_WRITE
             ptr::null_mut(),
             &mut handle,
             &mut disposition,
@@ -675,16 +691,30 @@ fn reg_string(key: &str, name: Option<&str>, value: &str) -> bool {
             return false;
         }
         let name_w = name.map(wide);
+        let name_ptr = name_w.as_ref().map_or(ptr::null(), |text| text.as_ptr());
         let data = wide(value);
         let bytes = (data.len() * 2) as u32;
-        let ok = RegSetValueExW(
+        let mut kind = 0u32;
+        let mut stored = vec![0u16; data.len()];
+        let mut got = (stored.len() * 2) as u32;
+        let queried = RegQueryValueExW(
             handle,
-            name_w.as_ref().map_or(ptr::null(), |text| text.as_ptr()),
-            0,
-            1, // REG_SZ
-            data.as_ptr() as *const u8,
-            bytes,
-        ) == 0;
+            name_ptr,
+            ptr::null_mut(),
+            &mut kind,
+            stored.as_mut_ptr() as *mut u8,
+            &mut got,
+        );
+        let unchanged = queried == 0 && kind == 1 && got == bytes && stored == data;
+        let ok = unchanged
+            || RegSetValueExW(
+                handle,
+                name_ptr,
+                0,
+                1, // REG_SZ
+                data.as_ptr() as *const u8,
+                bytes,
+            ) == 0;
         RegCloseKey(handle);
         ok
     }
@@ -1183,7 +1213,7 @@ unsafe fn refresh_internal_page(app: &mut App, index: usize, page: &str) {
         let Some(tab) = app.tabs.get_mut(index) else {
             return;
         };
-        tab.url = page.to_string();
+        tab.set_url(page.to_string());
         tab.title = internal_title(page).to_string();
         tab.pending_document.clear();
         tab.core
@@ -2273,6 +2303,12 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, w: WPARAM, l: LPARAM) ->
                 }
                 0
             }
+            WM_APP_SELECT_TAB => {
+                if !APP.is_null() {
+                    select_tab_shortcut(app(), w);
+                }
+                0
+            }
             WM_APP_EDIT_BOOKMARK => {
                 if !APP.is_null() {
                     let app = app();
@@ -2388,11 +2424,23 @@ unsafe fn tab_click(x: i32, y: i32) {
 unsafe fn middle_click(x: i32, y: i32) {
     let app = app();
     let bar_h = scaled(app, BAR_H);
-    if y >= bar_h {
-        return;
-    }
     let mut client: RECT = std::mem::zeroed();
     GetClientRect(app.hwnd, &mut client);
+    if y >= bar_h {
+        // Middle-click a bookmark opens it in a background tab, as in other
+        // Chromium browsers. The current page stays in front.
+        let books_h = books_height(app);
+        if books_h > 0 && y < bar_h + books_h {
+            if let Some(index) = bookmark_ui::bookmark_index_at(app, x, y, client.right) {
+                if let Some(bookmark) = app.bookmarks.get(index) {
+                    if let Some(Resolution::Navigate(url)) = resolve(&bookmark.url) {
+                        new_tab(app, url.to_string(), false);
+                    }
+                }
+            }
+        }
+        return;
+    }
     let chrome = chrome_layout(app, client.right);
     for hit in &chrome.tabs {
         if inside(&hit.rect, x, y) {
@@ -2402,18 +2450,41 @@ unsafe fn middle_click(x: i32, y: i32) {
     }
 }
 
+/// Tab index for Ctrl+1..Ctrl+9: digits 1–8 pick that tab (clamped to the
+/// last tab when fewer exist) and 9 always picks the last tab.
+fn selected_tab_index(count: usize, key: i32) -> Option<usize> {
+    if count == 0 {
+        return None;
+    }
+    match key {
+        0x31..=0x38 => Some(((key - 0x31) as usize).min(count - 1)),
+        0x39 => Some(count - 1),
+        _ => None,
+    }
+}
+
+unsafe fn select_tab_shortcut(app: &mut App, index: usize) {
+    let Some(tab) = app.tabs.get(index) else {
+        return;
+    };
+    let id = tab.id;
+    activate_tab(app, id);
+}
+
 unsafe fn new_tab(app: &mut App, url: String, activate: bool) -> usize {
     if app.env.is_null() {
         return 0;
     }
     let id = app.next_tab;
     app.next_tab += 1;
+    let host = host_of(&url);
     app.tabs.push(Tab {
         id,
         controller: ptr::null_mut(),
         core: ptr::null_mut(),
         title: "New Tab".to_string(),
         url,
+        host,
         pending_document: String::new(),
         last_active: GetTickCount64(),
         suspended: false,
@@ -2452,7 +2523,10 @@ unsafe fn new_tab(app: &mut App, url: String, activate: bool) -> usize {
     if activate {
         activate_tab(app, id);
     } else {
-        InvalidateRect(app.hwnd, ptr::null(), 1);
+        // The chrome geometry changes as soon as the tab is in the list. Layout
+        // moves the address EDIT to match the new field width even though the
+        // new tab stays in the background.
+        layout(app);
     }
     id
 }
@@ -3195,14 +3269,32 @@ unsafe fn handle_shortcut(app: &mut App, key: i32, page_focus: bool) -> bool {
         close_active(app, page_focus);
         return true;
     }
-    if ctrl && key == VK_TAB {
-        let delta = if shift { -1 } else { 1 };
+    if ctrl && (key == VK_TAB || key == 0x21 || key == 0x22) {
+        // Ctrl+Tab and Ctrl+Shift+Tab cycle; Ctrl+PageDown and Ctrl+PageUp do
+        // the same, as in other browsers.
+        let delta = if key == VK_TAB {
+            if shift { -1 } else { 1 }
+        } else if key == 0x21 {
+            -1
+        } else {
+            1
+        };
         if page_focus {
             unsafe { PostMessageW(app.hwnd, WM_APP_CYCLE_TAB, delta as usize, 0) };
         } else {
             cycle_tab(app, delta);
         }
         return true;
+    }
+    if ctrl && !alt {
+        if let Some(index) = selected_tab_index(app.tabs.len(), key) {
+            if page_focus {
+                unsafe { PostMessageW(app.hwnd, WM_APP_SELECT_TAB, index, 0) };
+            } else {
+                select_tab_shortcut(app, index);
+            }
+            return true;
+        }
     }
     if alt && key == VK_LEFT {
         let core = active_core(app);
@@ -3445,7 +3537,7 @@ unsafe fn navigate_url(app: &mut App, url: &Url) {
     let decision = app.session.intercept(url, ResourceType::Document, None);
     if decision.is_blocked() {
         let original = url.to_string();
-        app.tabs[index].url = original.clone();
+        app.tabs[index].set_url(original.clone());
         app.tabs[index].pending_document.clear();
         show_address(app, &original);
         show_blocked(app, index, &url.host);
@@ -3453,7 +3545,7 @@ unsafe fn navigate_url(app: &mut App, url: &Url) {
     }
     let destination = decision.url.to_string();
     app.session.set_top_level(&decision.url.host);
-    app.tabs[index].url = destination.clone();
+    app.tabs[index].set_url(destination.clone());
     app.tabs[index].pending_document = destination.clone();
     show_address(app, &destination);
     unsafe { update_star(app) };
@@ -3871,7 +3963,7 @@ unsafe extern "system" fn on_event(
                         app.tabs[index].pending_document = uri;
                     }
                     NavPolicy::Rewrite(destination) => {
-                        app.tabs[index].url = destination.clone();
+                        app.tabs[index].set_url(destination.clone());
                         app.tabs[index].pending_document = destination.clone();
                         if is_active {
                             show_address(app, &destination);
@@ -3902,7 +3994,7 @@ unsafe extern "system" fn on_event(
                 if url.scheme != "http" && url.scheme != "https" {
                     return;
                 }
-                let top = host_of(&app.tabs[index].url);
+                let top = app.tabs[index].host.as_str();
                 if app.tabs[index].pending_document == uri {
                     // Top-level document: strip client hints and (when the
                     // switch is on and the target is cross-site) the referrer.
@@ -3927,8 +4019,7 @@ unsafe extern "system" fn on_event(
                 check::on_navigation(app, tag);
                 let core = app.tabs[index].core;
                 if !core.is_null() {
-                    let host = host_of(&app.tabs[index].url);
-                    let css = app.session.cosmetic_css_for(&host);
+                    let css = app.session.cosmetic_css_for(&app.tabs[index].host);
                     if !css.is_empty() {
                         webview2::core_execute_script(core, &cosmetic_script(&css));
                     }
@@ -3938,7 +4029,7 @@ unsafe extern "system" fn on_event(
             webview2::EVENT_SOURCE_CHANGED => {
                 let source = webview2::core_source(sender);
                 if !source.is_empty() && source != "about:blank" {
-                    app.tabs[index].url = source.clone();
+                    app.tabs[index].set_url(source.clone());
                     if is_active {
                         if !app.edit_focused {
                             show_address(app, &source);
@@ -4046,7 +4137,9 @@ enum SubresourcePolicy {
 }
 
 fn subresource_policy(session: &mut Session, url: &Url, top_level: &str) -> SubresourcePolicy {
-    session.set_top_level(top_level);
+    // The session already tracks the top-level site from navigation; the
+    // initiator argument carries the same value for referral and partition
+    // decisions without copying it on every subresource request.
     let decision = session.intercept(url, ResourceType::Other, Some(top_level));
     match decision.verdict {
         Verdict::Block(reason) => SubresourcePolicy::Block(reason),
@@ -4192,6 +4285,7 @@ mod tests {
             core: ptr::null_mut(),
             title: String::new(),
             url: String::new(),
+            host: String::new(),
             pending_document: String::new(),
             last_active: 0,
             suspended,
@@ -4328,6 +4422,54 @@ mod tests {
         assert!(mute.right > mute.left);
         assert!(mute.right <= close.left);
         assert!(mute.left >= wide.left);
+    }
+
+    #[test]
+    fn ctrl_digit_selects_tabs_and_clamps_to_the_last_tab() {
+        assert_eq!(selected_tab_index(0, 0x31), None);
+        assert_eq!(selected_tab_index(3, 0x31), Some(0));
+        assert_eq!(selected_tab_index(3, 0x33), Some(2));
+        assert_eq!(selected_tab_index(3, 0x35), Some(2));
+        assert_eq!(selected_tab_index(3, 0x39), Some(2));
+        assert_eq!(selected_tab_index(12, 0x38), Some(7));
+        assert_eq!(selected_tab_index(12, 0x39), Some(11));
+        assert_eq!(selected_tab_index(3, 0x30), None);
+        assert_eq!(selected_tab_index(3, 0x41), None);
+    }
+
+    #[test]
+    fn bookmark_favicons_use_bounded_candidates_and_complete_ico_files() {
+        assert_eq!(
+            bookmark_ui::favicon_urls("example.com"),
+            vec![
+                "https://example.com/favicon.ico".to_string(),
+                "https://www.example.com/favicon.ico".to_string()
+            ]
+        );
+        assert_eq!(
+            bookmark_ui::favicon_urls("www.example.com"),
+            vec!["https://www.example.com/favicon.ico".to_string()]
+        );
+        assert_eq!(
+            bookmark_ui::favicon_urls("127.0.0.1"),
+            vec!["https://127.0.0.1/favicon.ico".to_string()]
+        );
+        assert_eq!(
+            bookmark_ui::favicon_urls("blog.example.com"),
+            vec!["https://blog.example.com/favicon.ico".to_string()]
+        );
+        assert_eq!(
+            bookmark_ui::favicon_urls("example.co.uk"),
+            vec!["https://example.co.uk/favicon.ico".to_string()]
+        );
+        assert!(!bookmark_ui::valid_ico(b"<html></html>"));
+        let mut ico = vec![0u8, 0, 1, 0, 1, 0];
+        ico.extend_from_slice(&[16, 16, 0, 0, 1, 0, 32, 0, 4, 0, 0, 0, 22, 0, 0, 0]);
+        assert!(!bookmark_ui::valid_ico(&ico));
+        ico.extend_from_slice(&[0x89, b'P', b'N', b'G']);
+        assert!(bookmark_ui::valid_ico(&ico));
+        ico.pop();
+        assert!(!bookmark_ui::valid_ico(&ico));
     }
 
     #[test]
