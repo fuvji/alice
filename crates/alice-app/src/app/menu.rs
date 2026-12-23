@@ -405,15 +405,20 @@ unsafe fn paint_menu(app: &App, hwnd: HWND) {
             right: menu.width,
             bottom: menu.height,
         };
-        // One rounded surface with a 1 px outline in the toolbar line colour.
-        fill_round(dc, &client, app.brush_line, menu.radius);
+        // One rounded surface with a 1 px outline, anti-aliased with GDI+ so
+        // the corners are smooth at every DPI.
+        if !icons::fill_round_aa(dc, &client, LINE, menu.radius as f32) {
+            fill_round(dc, &client, app.brush_line, menu.radius);
+        }
         let inner = RECT {
             left: 1,
             top: 1,
             right: menu.width - 1,
             bottom: menu.height - 1,
         };
-        fill_round(dc, &inner, app.brush_bar, (menu.radius - 1).max(1));
+        if !icons::fill_round_aa(dc, &inner, BAR, (menu.radius - 1).max(1) as f32) {
+            fill_round(dc, &inner, app.brush_bar, (menu.radius - 1).max(1));
+        }
         SetBkMode(dc, 1);
         let old = SelectObject(dc, app.font_ui as *mut c_void);
         let row_radius = sc(app.dpi, ROW_RADIUS);
@@ -445,7 +450,23 @@ unsafe fn paint_menu(app: &App, hwnd: HWND) {
                     };
                     let hot = menu.hover == Some(index);
                     if hot {
-                        fill_round(dc, &rect, app.brush_tab, row_radius);
+                        let fill = if menu.pressed == Some(index) {
+                            BUTTON_HOT
+                        } else {
+                            ACTIVE_TAB
+                        };
+                        if !icons::fill_round_aa(dc, &rect, fill, row_radius as f32) {
+                            fill_round(
+                                dc,
+                                &rect,
+                                if menu.pressed == Some(index) {
+                                    app.brush_hot
+                                } else {
+                                    app.brush_tab
+                                },
+                                row_radius,
+                            );
+                        }
                     }
                     let icon_left = rect.left + scaled(app, 8);
                     let icon_top = rect.top + (menu.row_h - icon_size) / 2;

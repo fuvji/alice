@@ -55,10 +55,18 @@ else
 fi
 
 echo
+echo "== media hold proof =="
+if command -v powershell.exe >/dev/null 2>&1; then
+  powershell.exe -NoProfile -ExecutionPolicy Bypass -File scripts/test-media-hold.ps1
+else
+  echo "skipped: Windows PowerShell and an interactive desktop are required"
+fi
+
+echo
 echo "== live site =="
 if command -v curl >/dev/null 2>&1; then
-  code="$(curl -s -o /dev/null -w '%{http_code}' --max-time 20 https://alice-nb1tvs.freebuff.site/)"
-  echo "https://alice-nb1tvs.freebuff.site -> $code"
+  code="$(curl -s -o /dev/null -w '%{http_code}' --max-time 20 https://fuvji.github.io/alice/)"
+  echo "https://fuvji.github.io/alice/ -> $code"
   [ "$code" = "200" ] || { echo "site probe failed"; exit 1; }
 fi
 

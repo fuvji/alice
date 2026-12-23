@@ -265,7 +265,7 @@ pub(super) fn delete_bookmark(app: &mut App, index: usize) {
     log(&format!("bookmark deleted · {}", removed.url));
     unsafe {
         update_star(app);
-        InvalidateRect(app.hwnd, ptr::null(), 0);
+        layout(app);
     }
 }
 
@@ -435,17 +435,19 @@ fn dialog_layout(dpi: u32, width: i32, height: i32) -> DialogLayout {
     }
 }
 
-fn draw_field_outline(dc: HDC, rect: &RECT, color: HBRUSH) {
-    unsafe {
-        let line = 1;
-        let top = RECT { left: rect.left - line, top: rect.top - line, right: rect.right + line, bottom: rect.top };
-        let bottom = RECT { left: rect.left - line, top: rect.bottom, right: rect.right + line, bottom: rect.bottom + line };
-        let left = RECT { left: rect.left - line, top: rect.top, right: rect.left, bottom: rect.bottom };
-        let right = RECT { left: rect.right, top: rect.top, right: rect.right + line, bottom: rect.bottom };
-        FillRect(dc, &top, color);
-        FillRect(dc, &bottom, color);
-        FillRect(dc, &left, color);
-        FillRect(dc, &right, color);
+/// Rounded field rect in the native edit dialog: the child EDIT sits in a
+/// centered band inset past the pill's curved ends, like the address bar.
+fn edit_field_rect(field: &RECT, dpi: u32) -> RECT {
+    let scale = |value: i32| (value * dpi as i32 / 96).max(1);
+    let height = (field.bottom - field.top).max(2);
+    let inset = scale(8).min((field.right - field.left).max(2) / 4);
+    let band = scale(18).min(height);
+    let top = field.top + (height - band) / 2;
+    RECT {
+        left: field.left + inset,
+        top,
+        right: field.right - inset,
+        bottom: top + band,
     }
 }
 
@@ -574,11 +576,13 @@ pub(super) unsafe fn edit_bookmark_dialog(app: &mut App, index: usize, x: i32, y
         let state_ptr = Box::into_raw(state);
         DIALOG = state_ptr;
 
+        let title_rect = edit_field_rect(&layout.title, dpi);
+        let url_rect = edit_field_rect(&layout.url, dpi);
         let title_edit = create_child(
             "EDIT",
             &bookmark.title,
             WS_CHILD | WS_VISIBLE | WS_TABSTOP | ES_AUTOHSCROLL,
-            &layout.title,
+            &title_rect,
             dialog,
             11,
             app.font_ui,
@@ -587,7 +591,7 @@ pub(super) unsafe fn edit_bookmark_dialog(app: &mut App, index: usize, x: i32, y
             "EDIT",
             &bookmark.url,
             WS_CHILD | WS_VISIBLE | WS_TABSTOP | ES_AUTOHSCROLL,
-            &layout.url,
+            &url_rect,
             dialog,
             12,
             app.font_ui,
@@ -610,6 +614,12 @@ pub(super) unsafe fn edit_bookmark_dialog(app: &mut App, index: usize, x: i32, y
             ID_BOOKMARK_SAVE,
             app.font_ui,
         );
+        let margin = (scaled(app, 2) as isize) | ((scaled(app, 2) as isize) << 16);
+        for edit in [title_edit, url_edit] {
+            if !edit.is_null() {
+                SendMessageW(edit, EM_SETMARGINS, 3, margin);
+            }
+        }
         (*state_ptr).title_edit = title_edit;
         (*state_ptr).url_edit = url_edit;
 
@@ -708,8 +718,17 @@ unsafe extern "system" fn dialog_proc(
                     FillRect(dc, &client, app.brush_bg);
                     let layout = dialog_layout(app.dpi.max(96), client.right, client.bottom);
                     let pad = scaled(app, 24);
-                    draw_field_outline(dc, &layout.title, app.brush_line);
-                    draw_field_outline(dc, &layout.url, app.brush_line);
+                    let ring = scaled(app, 1) as f32;
+                    for field in [&layout.title, &layout.url] {
+                        if !icons::pill(dc, field, FIELD_BG, FIELD_LINE, ring) {
+                            fill_round(
+                                dc,
+                                field,
+                                app.brush_field,
+                                (field.bottom - field.top) / 2,
+                            );
+                        }
+                    }
                     let old = SelectObject(dc, app.font_ui as *mut c_void);
                     SetBkMode(dc, 1);
                     SetTextColor(dc, TEXT_DIM);
@@ -780,7 +799,17 @@ unsafe extern "system" fn dialog_proc(
                 } else {
                     app.brush_button
                 };
-                fill_round(draw.hdc, &draw.rc_item, brush, scaled(app, 10));
+                let radius = ((draw.rc_item.bottom - draw.rc_item.top) as f32 / 2.0).max(1.0);
+                let fill = if save {
+                    ACCENT
+                } else if pressed {
+                    BUTTON_HOT
+                } else {
+                    BUTTON_BG
+                };
+                if !icons::fill_round_aa(draw.hdc, &draw.rc_item, fill, radius) {
+                    fill_round(draw.hdc, &draw.rc_item, brush, radius as i32);
+                }
                 let old = SelectObject(draw.hdc, app.font_ui as *mut c_void);
                 SetBkMode(draw.hdc, 1);
                 SetTextColor(

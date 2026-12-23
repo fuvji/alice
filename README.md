@@ -1,16 +1,26 @@
-# Alice
+# Alice Browser
 
-**The quiet browser.** A Rust policy engine plus a native Windows window that upgrades, strips and filters every request before it leaves the machine.
+**The quiet browser.** A Rust policy engine plus a native Windows window that upgrades, strips and filters every request before it leaves the machine — with media-safe idle, a fully dark UI and a 1.59 MB app.
 
-`alice-core 1.1.9` · codename **Aurora** · Windows native app · macOS/Linux/SteamOS launcher + CLI · [live site](https://alice-nb1tvs.freebuff.site)
+`alice-core 1.2.0` · codename **Aurora** · Windows native app · macOS/Linux/SteamOS launcher + CLI · [live site](https://fuvji.github.io/alice/)
 
 ## Pieces
 
 | Crate | Role |
 | --- | --- |
-| `alice-core` | Zero-dependency engine: URL parse, DuckDuckGo-only omnibox, tracking strip, 102,725-host filter, header plan, storage partition, bounded cache. |
-| `alice-app` | Native Windows app: Win32 frame, Helium Compact single-row chrome, tabs, address field, bookmarks, settings, raw WebView2 host, auto-updater. Windows-only. |
+| `alice-core` | Zero-dependency engine: URL parse, DuckDuckGo-only omnibox, tracking strip (86 parameters), compiled 102,725-host filter, header plan, storage partition, bounded cache. |
+| `alice-app` | Native Windows app: Win32 frame, Helium Compact single-row chrome, tabs, address field, bookmarks, settings, raw WebView2 host, media-safe idle governor, auto-updater, uninstaller. Windows-only. |
 | `alice-shell` | `alice` CLI/launcher: audit, self-check, stats; opens a Chromium-family app window with a disposable profile on macOS/Linux (system browser fallback). |
+
+## What changed in 1.2.0
+
+- **Media-safe idle** — background calls, streams and music keep playing while quiet tabs still rest. A pre-document guard (`MEDIA_GUARD_SCRIPT`) wraps `navigator.mediaDevices.getUserMedia` / `getDisplayMedia` and counts live capture tracks. A tiny capture probe runs once when Alice Browser moves to the background, on every tab activation and every 1.5 s only while media is active. Any tab that is audible or holds a microphone, camera or screen-capture track keeps the session awake: no full rest, no `TrySuspend`, no low-memory target and no view release; other quiet hidden tabs still lower their memory target and sleep. When the call or stream ends, the next tick rests as usual. Verified live by the new `scripts/test-media-hold.ps1` (11/11 checks): minimized with a looping tone and a live microphone track, the log showed no `session resting` and no `tab 1 sleeping`, the page ticked 26 times in 2.6 s, capture kept the session awake after the tone paused at 7 s, then `tab 1 capture stopped`, rest, sleep, `rest trim · 8 processes`, restore and continued page ticks. Test-only `ALICE_FAKE_MEDIA=1` adds Chromium's fake capture device on machines without a microphone (the `WEBVIEW2_ADDITIONAL_BROWSER_ARGUMENTS` environment variable is overridden by the app's own engine options). `--autoplay-policy=no-user-gesture-required` is now set, and the permission handler allows autoplay always, microphone and camera **only when the request comes from a user click or key gesture** (`IsUserInitiated`); every other kind is denied. Live log: `permission allowed · tab 1 · kind 1` and `/audio?ev=playing`; `ALICE_FAKE_MEDIA=1` is a test-only flag that also lets the synthetic fixture capture start without a gesture. `test-rest-wake.ps1` still passes 10/10 for the no-media path.
+- **Compiled filter database and size** — `crates/alice-core/build.rs` compiles `assets/blocklist.txt` into a 728,556-byte `include_bytes!` blob: FNV-1a 64 with splitmix finalizer, 17-bit hash-and-displace table with 15-bit buckets, 30-bit fingerprint plus 2-bit category, and sorted exception hashes. Runtime lookup walks dot suffixes of the host without allocation; the dynamic `HashMap` path stays for `from_text` and extension. A test compares all 102,725 host rules and sampled subdomains against the text source. Bundled parse fell from **100.94 ms to 0.93 ms** (once per process, on the startup worker) and the blob is 728,556 bytes instead of 2.43 MB of text. `alice-app.exe` is **1,588,224 bytes** (1.1.9: 3,274,752, −1,686,528, **−51.5%**); `alice.exe` is **1,138,688 bytes** (1.1.9: 2,843,648, **−60.0%**). Blocking lookups cost more than the old text-trie bloom path (blocked host 58.6 → 170.6 ns, clean host 41.6 → 76.7 ns, deep listed 68.1 → 129.7 ns — still 5.86–13.03 M decisions/s and far below per-page work); the engine bench section below lists the rest.
+- **Fully dark UI** — the engine no longer passes `--force-dark-mode`, which made Chromium report `prefers-color-scheme: light`; instead each controller gets `ICoreWebView2Profile::put_PreferredColorScheme(DARK)` (through `ICoreWebView2_13::get_Profile`, slot 105) and `ICoreWebView2Controller2::put_DefaultBackgroundColor` (`#0f1014`), alongside dark internal pages and dark native popup menus. Verified live: `matchMedia('(prefers-color-scheme: dark)').matches === true`, `/report?dark=1`, and the fixture page rendered its dark stylesheet in a screenshot.
+- **Chrome polish** — the address child EDIT is inset 8 px past the pill's curved left border with 2 px internal margins, so text starts 10 px inside the 14 px pill and never covers the rounded end or focus ring (verified live at 96 DPI in a 4× crop). The tab close X, speaker button and star now show anti-aliased hover circles like the `+` button, with pressed states; bookmark add and delete call `layout(app)` so the bookmarks bar and WebView bounds update on the same click. Verified live with posted mouse messages: star hover circle, close hover circle, and after clicking the star, `bookmark added`, `bookmarks.tsv` written, the bookmarks bar drawn and the page shifted down **without switching tabs**. Bookmark dialog fields and owner-drawn buttons use AA pills; menu surface, row hover and pressed fills use AA rounded paths; bookmark chips keep AA pills.
+- **Privacy and debloat** — tracking parameters grow from 58 to **86**: `si`, `spm`, `scm`, `share_id`, `trk`, `trkc`, `_bta_tid`, `_bta_c`, `dm_i`, `ef_id`, `s_kwcid`, `_kx`, `ml_subscriber`, `ml_subscriber_hash`, `pk_cid`, `pk_content`, `pk_group`, `pk_placement`, `mtm_campaign`, `mtm_source`, `mtm_medium`, `mtm_keyword`, `mtm_content`, `mtm_cid`, `mtm_group`, `mtm_placement`, `gad_source`, `gclsrc`. Engine switches add `--force-webrtc-ip-handling-policy=default_public_interface_only` so WebRTC does not expose local interface addresses, plus more disabled Edge/Chromium background features; WebRTC traffic still uses the public IP. Autoplay is allowed; microphone and camera are allowed only after a user click or key gesture; location, notifications, clipboard read, sensors and all other permission kinds are denied at the WebView2 boundary. `docs/PRIVACY.md` states plainly that Alice Browser cannot hide the public IP address without a VPN or proxy.
+- **Branding and uninstall** — product name is **Alice Browser** in the window title, wordmark, installer display name, shortcuts, registry display strings, update prompts and User-Agent. Internal registry keys (`Alice`, `AliceHTML`), install folder `%LOCALAPPDATA%\Alice\App` and `Alice.exe` stay unchanged so existing installs auto-update. Inno Setup creates a Start Menu **Uninstall Alice Browser** shortcut, and the Settings page shows an **Uninstall** row only for installed builds (`update::is_installed_build()`): clicking it starts `unins000.exe` next to the app and closes the window. `[UninstallDelete]` removes WebView2 data, update files, cached favicons, settings, bookmarks, history, logs and old Alice shortcuts. Website: `https://fuvji.github.io/alice/`.
+- **Tests** — **121 automated tests** pass (3 shell, 38 app, 69 core, 10 engine, 1 documentation), including `compiled_database_matches_the_text_source` (all 102,725 rules plus a subdomain each), `extending_the_compiled_engine_keeps_bundled_rules`, `permissions_require_a_user_gesture_for_capture` and `media_tabs_are_never_treated_as_quiet`. Live: `test-media-hold.ps1` 11/11, `test-rest-wake.ps1` 10/10, `--idle-check` exit 0, `alice --self-check` PASS, `alice --stats`: 102,725 host rules, 0 exceptions, 12 generic cosmetic, 1,899 site cosmetic rules, 0 skipped. Local package: `Alice-Portable.exe` **1,588,224 bytes**, `Alice-Setup.exe` **2,987,648 bytes** (1.1.9 published: 3,174,666), `Alice-Portable.zip` **1,680,782 bytes** (1.1.9 published: 2,259,851), `alice-cli.exe` **1,138,688 bytes**. Builds remain unsigned (see [docs/CODE_SIGNING.md](docs/CODE_SIGNING.md)).
 
 ## What changed in 1.1.9
 
@@ -130,7 +140,7 @@ cd alice
 ./scripts/install.ps1          # per-user install + shortcuts
 ```
 
-Live checks: `scripts/test-find.ps1`, `test-traffic.ps1`, `test-headers.ps1`, `test-idle.ps1`, `test-rest-wake.ps1`, `test-cosmetic.ps1`. `test-rest-wake.ps1` is the permanent full-rest proof (minimize until trim, restore, page resumes and stays awake) and needs an interactive Windows desktop; `scripts/verify.sh` runs it when `powershell.exe` is available.
+Live checks: `scripts/test-find.ps1`, `test-traffic.ps1`, `test-headers.ps1`, `test-idle.ps1`, `test-rest-wake.ps1`, `test-media-hold.ps1`, `test-cosmetic.ps1`. `test-rest-wake.ps1` is the permanent full-rest proof (minimize until trim, restore, page resumes and stays awake). `test-media-hold.ps1` proves media-safe idle: a minimized page with a looping tone and a microphone track keeps the session awake and ticking, then rests after both stop; it also checks `prefers-color-scheme: dark`, autoplay and microphone permission. It uses `ALICE_FAKE_MEDIA=1` so Chromium supplies a fake capture device when the machine has no microphone. Both need an interactive Windows desktop; `scripts/verify.sh` runs them when `powershell.exe` is available.
 `cargo run --release -p alice-core --bin alice-bench` measures the engine. `powershell -File scripts/measure.ps1` measures real cold start, app memory and CPU foreground and resting. `powershell -File scripts/profile-tabs.ps1 -Counts "1,5,15"` opens 1, 5 or 15 real tabs (add `-SiteMode same` for one site per tab and `-Json` for machine-readable output, including the `live`, `settled` and `released` awake phases); pass `-Exe <path>` to profile another build. `powershell -File scripts/compare-start.ps1 -BaselineExe <old.exe> -Pairs 10` compares two builds in alternating runs and prints startup stage medians when the builds log boot marks. `ALICE_TRACE=1` writes an opt-in log to the data directory.
 
 ## Measured performance
@@ -139,19 +149,19 @@ Windows · x86_64 · Rust 1.100.1 · release profile · `alice-bench`, one opera
 
 | Operation | Time | Throughput |
 | --- | ---: | ---: |
-| Session create | 67.9 ns | 14.7 M/s |
-| Filter decision — blocked host | 58.6 ns | 17.1 M/s |
-| Filter decision — clean host | 41.6 ns | 24.0 M/s |
-| Filter decision — deep listed host | 68.1 ns | 14.7 M/s |
-| URL parse | 556.1 ns | 1.80 M/s |
-| Intercept — rewritten navigation | 557.8 ns | 1.79 M/s |
-| Intercept — clean subresource | 183.5 ns | 5.45 M/s |
-| Header plan — cross-site | 1.4 ns | 718 M/s |
-| Cache hit — 2 KiB entry | 89.4 ns | 11.2 M/s |
-| Omnibox resolve — search | 411.6 ns | 2.43 M/s |
-| Omnibox resolve — bang | 238.5 ns | 4.19 M/s |
-| Cosmetic stylesheet — site page | 407.3 ns | 2.46 M/s |
-| Bundled filter parse (102,725 hosts) | 100.94 ms | once per process; on a worker during startup |
+| Session create | 76.9 ns | 13.00 M/s |
+| Filter decision — blocked host | 170.6 ns | 5.86 M/s |
+| Filter decision — clean host | 76.7 ns | 13.03 M/s |
+| Filter decision — deep listed host | 129.7 ns | 7.71 M/s |
+| URL parse | 569.2 ns | 1.76 M/s |
+| Intercept — rewritten navigation | 618.2 ns | 1.62 M/s |
+| Intercept — clean subresource | 236.2 ns | 4.23 M/s |
+| Header plan — cross-site | 1.6 ns | 617.9 M/s |
+| Cache hit — 2 KiB entry | 95.3 ns | 10.5 M/s |
+| Omnibox resolve — search | 453.9 ns | 2.20 M/s |
+| Omnibox resolve — bang | 275.4 ns | 3.63 M/s |
+| Cosmetic stylesheet — site page | 447.0 ns | 2.24 M/s |
+| Bundled filter parse (102,725 hosts) | 0.93 ms | compiled hash table; was 100.94 ms for text parsing |
 
 Numbers move a few percent between runs. Reproduce on your machine.
 

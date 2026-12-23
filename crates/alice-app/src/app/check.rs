@@ -77,6 +77,13 @@ impl Runtime {
                 webview2::ENGINE_ARGUMENTS,
                 COSMETIC_CHECK_HOST
             )
+        } else if std::env::var_os("ALICE_FAKE_MEDIA").is_some() {
+            // Live media proof: synthesize a microphone so the capture hold
+            // path can be tested on machines with no input device.
+            format!(
+                "{} --use-fake-device-for-media-stream",
+                webview2::ENGINE_ARGUMENTS
+            )
         } else {
             webview2::ENGINE_ARGUMENTS.to_string()
         }

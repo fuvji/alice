@@ -25,6 +25,9 @@ use std::collections::{HashMap, HashSet};
 use std::hash::{BuildHasher, Hasher};
 use std::sync::{Arc, OnceLock};
 
+mod compact;
+use compact::{Compact, BUNDLED_BLOB};
+
 /// Why a host is on a list.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum Category {
@@ -154,6 +157,9 @@ impl BuildHasher for FastBuild {
 /// parsed once and shared by every session and every settings toggle.
 #[derive(Clone, Default)]
 struct FilterData {
+    /// Read-only compiled rules for the bundled list; `None` for test and
+    /// update engines built from text.
+    compact: Option<Compact>,
     rules: HashMap<String, Category, FastBuild>,
     /// Last two labels of every rule. A host whose two-label suffix is absent
     /// cannot match any rule, so most clean requests stop after one probe. A
@@ -198,9 +204,7 @@ impl FilterEngine {
     /// process; later calls share the same database.
     pub fn bundled() -> Self {
         static BUNDLED: OnceLock<Arc<FilterData>> = OnceLock::new();
-        let data = BUNDLED.get_or_init(|| {
-            Arc::new(FilterData::parse(include_str!("../assets/blocklist.txt")))
-        });
+        let data = BUNDLED.get_or_init(|| Arc::new(FilterData::bundled()));
         new_engine(Arc::clone(data))
     }
 
@@ -253,9 +257,11 @@ impl FilterEngine {
 
     /// Current counters and contents.
     pub fn stats(&self) -> FilterStats {
+        let compact = self.data.compact;
         FilterStats {
-            rules: self.data.rules.len(),
-            exceptions: self.data.exceptions.len(),
+            rules: self.data.rules.len() + compact.map_or(0, |data| data.host_rules()),
+            exceptions: self.data.exceptions.len()
+                + compact.map_or(0, |data| data.exception_rules()),
             cosmetic: self.data.cosmetic.len(),
             site_cosmetic: self.data.site_rules,
             unsupported: self.data.unsupported,
@@ -310,6 +316,37 @@ const PROCEDURAL: &[&str] = &[
 ];
 
 impl FilterData {
+    /// Build the read-only engine from the compiled blob: hash tables are
+    /// zero-copy slices and only the small cosmetic lists are parsed.
+    fn bundled() -> Self {
+        let compact = Compact::parse(BUNDLED_BLOB);
+        let mut data = FilterData {
+            compact: Some(compact),
+            unsupported: compact.unsupported,
+            ..FilterData::default()
+        };
+        let mut lines = compact.cosmetic_text().lines();
+        for _ in 0..compact.generic {
+            if let Some(selector) = lines.next() {
+                data.cosmetic.push(selector.into());
+            }
+        }
+        // The generator writes an `!site` marker between the generic list and
+        // the host-scoped entries.
+        let _ = lines.next();
+        for line in lines {
+            let Some((host, selector)) = line.split_once('\t') else {
+                continue;
+            };
+            data.site_cosmetic
+                .entry(host.to_string())
+                .or_default()
+                .push(selector.into());
+        }
+        data.site_rules = compact.site_rules;
+        data
+    }
+
     fn parse(text: &str) -> Self {
         let lines = text.lines().count();
         let hosts = (lines / 2).max(16);
@@ -446,21 +483,30 @@ impl FilterData {
         if host.is_empty() {
             return None;
         }
+        let dynamic = !self.rules.is_empty() || !self.exceptions.is_empty();
+        if !dynamic {
+            return self.compact.and_then(|compact| compact.lookup_static(host));
+        }
         if !self.exceptions.is_empty() && walk(host, |c| self.exceptions.contains(c)) {
             return None;
         }
-
-        // One probe rejects clean hosts, and answers hosts whose two-label key
-        // is the only rule underneath it.
-        let key = two_label(host)?;
-        match self.gate.get(key) {
-            Some(gate) if !gate.deeper => return gate.category,
-            Some(_) => {}
-            None => return None,
+        if let Some(compact) = self.compact {
+            if compact.exception_rules() != 0
+                && walk(host, |candidate| compact.is_exception(candidate))
+            {
+                return None;
+            }
         }
-
         let mut candidate = host;
         loop {
+            // The bundled rules were loaded first, so they win on a tie with a
+            // rule added later by `extend`; a deeper dynamic rule still matches
+            // before a shallower bundled rule.
+            if let Some(compact) = self.compact {
+                if let Some(category) = compact.category(candidate) {
+                    return Some(category);
+                }
+            }
             if let Some(&category) = self.rules.get(candidate) {
                 return Some(category);
             }
@@ -726,6 +772,77 @@ mod tests {
             e.category_of("www.google-analytics.com"),
             Some(Category::Trackers)
         );
+    }
+
+    #[test]
+    fn compiled_database_matches_the_text_source() {
+        let source = include_str!("../assets/blocklist.txt");
+        let text = FilterEngine::from_text(source);
+        let bundled = FilterEngine::bundled();
+        let a = text.stats();
+        let b = bundled.stats();
+        assert_eq!(a.rules, b.rules, "host rule count");
+        assert_eq!(a.exceptions, b.exceptions, "exception count");
+        assert_eq!(a.cosmetic, b.cosmetic, "generic cosmetic count");
+        assert_eq!(a.site_cosmetic, b.site_cosmetic, "site cosmetic count");
+        assert_eq!(a.unsupported, b.unsupported, "skipped rule count");
+        // Every host rule and its subdomains must resolve to the same category
+        // as the text parser, and clean hosts must stay allowed.
+        let mut checked = 0usize;
+        for raw in source.lines() {
+            let line = raw.trim();
+            if line.starts_with("@@||") || !line.starts_with("||") {
+                continue;
+            }
+            let Some(host) = clean_host(line.strip_prefix("||").unwrap_or(line)) else {
+                continue;
+            };
+            assert_eq!(
+                bundled.category_of(&host),
+                text.category_of(&host),
+                "rule {host}"
+            );
+            let sub = format!("sub.{host}");
+            assert_eq!(
+                bundled.category_of(&sub),
+                text.category_of(&sub),
+                "subdomain {sub}"
+            );
+            checked += 1;
+        }
+        assert!(checked >= a.rules, "too few rules compared: {checked} < {}", a.rules);
+        for host in [
+            "example.com",
+            "cdn.example.net",
+            "news.bbc.co.uk",
+            "api.github.com",
+            "not-in-the-list.invalid",
+            "localhost",
+        ] {
+            assert_eq!(bundled.category_of(host), text.category_of(host), "{host}");
+        }
+        // Cosmetic rules must still follow the top-level site.
+        assert_eq!(
+            bundled.cosmetic_css_for("www.nytimes.com").len() > bundled.cosmetic_css().len(),
+            true
+        );
+    }
+
+    #[test]
+    fn extending_the_compiled_engine_keeps_bundled_rules() {
+        let mut engine = FilterEngine::bundled();
+        let before = engine.stats().rules;
+        engine.extend("! [ads]\n||only-in-extended.test^\n");
+        assert_eq!(engine.stats().rules, before + 1);
+        assert_eq!(
+            engine.category_of("only-in-extended.test"),
+            Some(Category::Ads)
+        );
+        assert_eq!(
+            engine.category_of("securepubads.g.doubleclick.net"),
+            Some(Category::Ads)
+        );
+        assert_eq!(FilterEngine::bundled().category_of("only-in-extended.test"), None);
     }
 
     #[test]

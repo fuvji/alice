@@ -82,9 +82,12 @@ jobs:
             if (-not (Test-Path (Join-Path $dir $name))) { throw "installed file missing: $name" }
           }
           & (Join-Path $dir "alice-cli.exe") --version
+          $uninstallShortcut = Join-Path $env:APPDATA "Microsoft\Windows\Start Menu\Programs\Alice Browser\Uninstall Alice Browser.lnk"
+          if (-not (Test-Path $uninstallShortcut)) { throw "Start Menu uninstall shortcut missing" }
           $uninstall = Start-Process -FilePath (Join-Path $dir "unins000.exe") -ArgumentList @("/VERYSILENT", "/SUPPRESSMSGBOXES", "/NORESTART") -Wait -PassThru
           if ($uninstall.ExitCode -ne 0) { throw "uninstaller exit code $($uninstall.ExitCode)" }
           Remove-Item (Join-Path ([Environment]::GetFolderPath("Desktop")) "Alice.lnk") -Force -ErrorAction SilentlyContinue
+          Remove-Item (Join-Path ([Environment]::GetFolderPath("Desktop")) "Alice Browser.lnk") -Force -ErrorAction SilentlyContinue
 
       - name: Upload Windows downloads
         uses: actions/upload-artifact@v4

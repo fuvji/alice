@@ -33,13 +33,13 @@ foreach ($doc in @("LICENSE", "README.md")) {
 
 $programs = Join-Path $env:APPDATA "Microsoft\Windows\Start Menu\Programs"
 New-Item -ItemType Directory -Force -Path $programs | Out-Null
-$shortcutPath = Join-Path $programs "Alice.lnk"
+$shortcutPath = Join-Path $programs "Alice Browser.lnk"
 
 $shell = New-Object -ComObject WScript.Shell
 $shortcut = $shell.CreateShortcut($shortcutPath)
 $shortcut.TargetPath = $installed
 $shortcut.WorkingDirectory = $appDir
-$shortcut.Description = "Alice - the quiet browser"
+$shortcut.Description = "Alice Browser - fast, quiet, private"
 $shortcut.IconLocation = (Join-Path $appDir "alice.ico") + ",0"
 $shortcut.Save()
 
@@ -49,11 +49,11 @@ if (-not $NoDesktop) {
     $desktop = [Environment]::GetFolderPath("Desktop")
     if ($desktop) {
         New-Item -ItemType Directory -Force -Path $desktop | Out-Null
-        $desktopShortcut = Join-Path $desktop "Alice.lnk"
+        $desktopShortcut = Join-Path $desktop "Alice Browser.lnk"
         $link = $shell.CreateShortcut($desktopShortcut)
         $link.TargetPath = $installed
         $link.WorkingDirectory = $appDir
-        $link.Description = "Alice - the quiet browser"
+        $link.Description = "Alice Browser - fast, quiet, private"
         $link.IconLocation = (Join-Path $appDir "alice.ico") + ",0"
         $link.Save()
     }

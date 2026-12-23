@@ -31,7 +31,7 @@ mod menu;
 mod pages;
 use pages::{
     blocked_html, cosmetic_script, internal_page_html, new_tab_html, FIND_SCRIPT,
-    YOUTUBE_AD_SCRIPT,
+    MEDIA_GUARD_SCRIPT, YOUTUBE_AD_SCRIPT,
 };
 
 const GW_OWNER: u32 = 4;
@@ -95,6 +95,14 @@ const SLEEP_BACKGROUND_MS: u64 = 0;
 /// renderer process. The tab keeps its title and address; selecting it builds
 /// a fresh view and loads the page again.
 const RELEASE_AFTER_MS: u64 = 30_000;
+/// While a tab is audible or holds a microphone/camera/screen track, the
+/// governor polls one page counter at this interval to learn when the call
+/// or stream ends. No timer, audio or renderer state is touched.
+const MEDIA_PROBE_MS: u64 = 1_500;
+/// A probe with no callback after this long is ignored so a stalled renderer
+/// can never block rest forever.
+const MEDIA_PROBE_STALE_MS: u64 = 1_000;
+const MEDIA_PROBE_SCRIPT: &str = "(() => { try { return (typeof window.__aliceCaptureActive === 'function') ? window.__aliceCaptureActive() : 0; } catch (_) { return 0; } })()";
 const SIZE_MINIMIZED: usize = 1;
 
 const ADDRESS_HINT: &str = "Search or enter address";
@@ -117,6 +125,7 @@ const BAR: u32 = rgb(0x15, 0x16, 0x1b);
 const BOOKS_BG: u32 = rgb(0x12, 0x13, 0x18);
 const BUTTON_BG: u32 = rgb(0x21, 0x23, 0x2a);
 const BUTTON_HOT: u32 = rgb(0x2d, 0x30, 0x39);
+const BUTTON_PRESS: u32 = rgb(0x39, 0x3d, 0x49);
 const FIELD_BG: u32 = rgb(0x1c, 0x1e, 0x24);
 const TEXT: u32 = rgb(0xf4, 0xf5, 0xf8);
 const TEXT_DIM: u32 = rgb(0xa4, 0xa8, 0xb6);
@@ -190,6 +199,14 @@ struct Tab {
     audible: bool,
     /// The whole view is muted (ICoreWebView2_8 IsMuted).
     muted: bool,
+    /// The page holds a live microphone, camera or screen-capture track.
+    media_capture: bool,
+    /// A capture probe is waiting for its script result.
+    media_probe_pending: bool,
+    /// Tick when the last capture probe was sent.
+    media_probe_at: u64,
+    /// Increments for every probe so stale results are dropped.
+    media_probe_gen: u64,
     /// Zoom factor remembered across tab switches and view rebuilds.
     zoom: f64,
     /// WebView2 id of the registered YouTube ad script, empty when none.
@@ -231,6 +248,9 @@ struct App {
     hover_zoom: Option<ZoomPart>,
     pressed_zoom: Option<ZoomPart>,
     hover_tab: Option<usize>,
+    hover_close: Option<usize>,
+    hover_mute: Option<usize>,
+    hover_bookmark: Option<usize>,
     hover_new_tab: bool,
     font_ui: HFONT,
     brush_bg: HBRUSH,
@@ -264,6 +284,8 @@ struct App {
     resting_since: Option<u64>,
     /// Working sets were trimmed after every tab suspended in this rest.
     rest_trimmed: bool,
+    /// Tick when the last capture-probe sweep ran.
+    media_probe_last: u64,
     /// Background auto-update state for installed builds.
     auto_update: bool,
     update_checking: bool,
@@ -546,11 +568,11 @@ pub fn run() {
             lpsz_class_name: class_name.as_ptr(),
         };
         if RegisterClassW(&class) == 0 {
-            fatal("Alice could not register its window class.");
+            fatal("Alice Browser could not register its window class.");
             return;
         }
 
-        let title = wide("Alice");
+        let title = wide("Alice Browser");
         let hwnd = CreateWindowExW(
             0,
             class_name.as_ptr(),
@@ -566,7 +588,7 @@ pub fn run() {
             ptr::null_mut(),
         );
         if hwnd.is_null() {
-            fatal("Alice could not create its window.");
+            fatal("Alice Browser could not create its window.");
             return;
         }
         dark_frame(hwnd);
@@ -597,6 +619,9 @@ pub fn run() {
             hover_zoom: None,
             pressed_zoom: None,
             hover_tab: None,
+            hover_close: None,
+            hover_mute: None,
+            hover_bookmark: None,
             hover_new_tab: false,
             // Compact browser type: 13 px Segoe UI at thin weight (100).
             font_ui: CreateFontW(
@@ -641,6 +666,7 @@ pub fn run() {
             background_since: None,
             resting_since: None,
             rest_trimmed: false,
+            media_probe_last: 0,
             auto_update: false,
             update_checking: false,
             last_update_check: 0,
@@ -784,8 +810,12 @@ fn register_default_browser() -> bool {
     let icon = format!("\"{exe}\",0");
     let caps = r"Software\Clients\StartMenuInternet\Alice\Capabilities";
     let mut ok = true;
-    ok &= reg_string(caps, Some("ApplicationName"), "Alice");
-    ok &= reg_string(caps, Some("ApplicationDescription"), "Alice - the quiet browser");
+    ok &= reg_string(caps, Some("ApplicationName"), "Alice Browser");
+    ok &= reg_string(
+        caps,
+        Some("ApplicationDescription"),
+        "Alice Browser - fast, quiet, private",
+    );
     ok &= reg_string(caps, Some("ApplicationIcon"), &icon);
     let urls = format!(r"{caps}\URLAssociations");
     ok &= reg_string(&urls, Some("http"), "AliceHTML");
@@ -805,13 +835,13 @@ fn register_default_browser() -> bool {
     ok &= reg_string(
         r"Software\Classes\AliceHTML",
         None,
-        "Alice HTML Document",
+        "Alice Browser HTML Document",
     );
     ok &= reg_string(r"Software\Classes\AliceHTML\DefaultIcon", None, &icon);
     ok &= reg_string(
         r"Software\Classes\AliceHTML\Application",
         Some("ApplicationName"),
-        "Alice",
+        "Alice Browser",
     );
     ok &= reg_string(
         r"Software\Classes\AliceHTML\Application",
@@ -820,6 +850,28 @@ fn register_default_browser() -> bool {
     );
     ok &= reg_string(r"Software\Classes\AliceHTML\shell\open\command", None, &open);
     ok
+}
+
+/// Start the Inno Setup uninstaller next to the installed executable. The
+/// window closes right away so the uninstaller can remove the program files.
+fn uninstall_app() -> bool {
+    let Ok(exe) = std::env::current_exe() else {
+        return false;
+    };
+    let Some(dir) = exe.parent() else {
+        return false;
+    };
+    let uninstaller = dir.join("unins000.exe");
+    if !uninstaller.is_file() {
+        return false;
+    }
+    match std::process::Command::new(&uninstaller).spawn() {
+        Ok(_) => true,
+        Err(error) => {
+            log(&format!("uninstall could not start · {error}"));
+            false
+        }
+    }
 }
 
 /// Open the Windows Default apps page directly on Alice's entry. Windows 11
@@ -943,6 +995,7 @@ fn boot_flush() {
     BOOT_FLUSHED.store(true, Ordering::Relaxed);
 }
 
+static DARK_SCHEME_SETTLED: AtomicBool = AtomicBool::new(false);
 static BOOT_START: OnceLock<Instant> = OnceLock::new();
 static BOOT_MARKS: OnceLock<Mutex<Vec<(&'static str, f64)>>> = OnceLock::new();
 static BOOT_FLUSHED: AtomicBool = AtomicBool::new(false);
@@ -1161,6 +1214,9 @@ unsafe fn toggle_bookmark(app: &mut App) {
     save_bookmarks(&app.bookmarks);
     bookmark_ui::refresh_favicons(app);
     update_star(app);
+    // The bookmark bar changes the page bounds; move WebView2 down at once so
+    // it never covers the new bar until the next tab switch.
+    layout(app);
 }
 
 fn record_history(app: &mut App, index: usize) {
@@ -1204,7 +1260,7 @@ fn internal_title(page: &str) -> &'static str {
         "alice:bookmarks" => "Bookmarks",
         "alice:history" => "History",
         "alice:settings" => "Settings",
-        _ => "Alice",
+        _ => "Alice Browser",
     }
 }
 
@@ -1217,6 +1273,21 @@ unsafe fn copy_wide(ptr: *const u16) -> String {
         len += 1;
     }
     String::from_utf16_lossy(unsafe { std::slice::from_raw_parts(ptr, len) })
+}
+
+/// Permission policy: autoplay is always allowed; microphone and camera only
+/// when the request comes from a user click or key gesture. The live-fixture
+/// flag `ALICE_FAKE_MEDIA` also lets a synthetic capture start without a
+/// gesture so the media-hold proof can run unattended; it never affects a
+/// normal launch.
+fn permission_allowed(kind: i32, user_initiated: bool, fake_media: bool) -> bool {
+    if kind == webview2::PERMISSION_AUTOPLAY {
+        return true;
+    }
+    if kind == webview2::PERMISSION_MICROPHONE || kind == webview2::PERMISSION_CAMERA {
+        return user_initiated || fake_media;
+    }
+    false
 }
 
 fn is_youtube_host(host: &str) -> bool {
@@ -1365,6 +1436,14 @@ unsafe fn apply_settings_command(app: &mut App, index: usize, uri: &str) {
             "update" => {
                 spawn_update_check(app, true);
                 refresh_internal_page(app, index, "alice:settings");
+            }
+            "uninstall" => {
+                if uninstall_app() {
+                    log("uninstaller started");
+                    PostMessageW(app.hwnd, WM_CLOSE, 0, 0);
+                } else {
+                    log("uninstaller not found");
+                }
             }
             _ => {}
         }
@@ -1639,7 +1718,7 @@ unsafe fn sync_zoom(app: &mut App, tag: usize) {
 fn fatal(message: &str) {
     log(&format!("fatal: {message}"));
     let text = wide(message);
-    let title = wide("Alice");
+    let title = wide("Alice Browser");
     unsafe {
         MessageBoxW(
             ptr::null_mut(),
@@ -2129,15 +2208,21 @@ unsafe fn layout(app: &mut App) {
         let band = scaled(app, EDIT_BAND).min(field);
         let top = bar.edit.top + (field - band) / 2;
         // The child EDIT stops before the inline star button; the parent owns
-        // the star area and paints the full pill behind both.
+        // the star area and paints the full pill behind both. The left edge is
+        // inset past the pill's curved border and focus ring so the square
+        // EDIT background never covers the rounded end or spills outside it.
         let edit_right = if bar.star.right > bar.star.left {
             bar.star.left - scaled(app, 1)
         } else {
             bar.edit.right
         };
-        let width = (edit_right - bar.edit.left).max(1);
-        MoveWindow(app.edit, bar.edit.left, top, width, band, 1);
-        let left_margin = scaled(app, 10);
+        let inset = scaled(app, 8).min((edit_right - bar.edit.left).max(2) / 4);
+        let edit_left = bar.edit.left + inset;
+        let width = (edit_right - edit_left).max(1);
+        MoveWindow(app.edit, edit_left, top, width, band, 1);
+        // Margin is relative to the inset EDIT: 8 + 2 keeps text 10 px from
+        // the pill edge, exactly where it sat before the inset.
+        let left_margin = scaled(app, 2);
         let right_margin = scaled(app, 2);
         let margins = left_margin as isize | ((right_margin as isize) << 16);
         // Set both margins so a long address stops before the star.
@@ -2272,12 +2357,12 @@ unsafe fn paint(hwnd: HWND) {
         let pressed = app.pressed == Some(tool);
         let hot = enabled && (app.hover == Some(tool) || pressed);
         if hot {
-            let fill = if pressed { BUTTON_HOT } else { BUTTON_BG };
+            let fill = if pressed { BUTTON_PRESS } else { BUTTON_HOT };
             if !icons::fill_round_aa(dc, &rect, fill, scaled(app, BUTTON) as f32 / 2.0) {
                 fill_round(
                     dc,
                     &rect,
-                    if pressed { app.brush_hot } else { app.brush_button },
+                    app.brush_hot,
                     scaled(app, BUTTON) / 2,
                 );
             }
@@ -2329,6 +2414,20 @@ unsafe fn paint(hwnd: HWND) {
                 fill_round(dc, &hit.rect, app.brush_button, scaled(app, TAB_RADIUS));
             }
         }
+        let close_hot = show_close && app.hover_close == Some(hit.id);
+        let mute_hot = show_mute && app.hover_mute == Some(hit.id);
+        if mute_hot {
+            let radius = ((hit.mute.bottom - hit.mute.top) as f32 / 2.0).max(1.0);
+            if !icons::fill_round_aa(dc, &hit.mute, BUTTON_HOT, radius) {
+                fill_round(dc, &hit.mute, app.brush_hot, radius as i32);
+            }
+        }
+        if close_hot {
+            let radius = ((hit.close.bottom - hit.close.top) as f32 / 2.0).max(1.0);
+            if !icons::fill_round_aa(dc, &hit.close, BUTTON_HOT, radius) {
+                fill_round(dc, &hit.close, app.brush_hot, radius as i32);
+            }
+        }
         let title = tab
             .map(|tab| {
                 if tab.title.is_empty() {
@@ -2371,6 +2470,8 @@ unsafe fn paint(hwnd: HWND) {
                     &hit.mute,
                     if tab.muted {
                         ACCENT
+                    } else if mute_hot {
+                        TEXT
                     } else if is_active {
                         ICON_TEXT
                     } else {
@@ -2384,7 +2485,11 @@ unsafe fn paint(hwnd: HWND) {
                 dc,
                 Icon::Close,
                 &hit.close,
-                if is_active { ICON_TEXT } else { TEXT_DIM },
+                if close_hot || is_active {
+                    TEXT
+                } else {
+                    TEXT_DIM
+                },
             );
         }
     }
@@ -2409,13 +2514,13 @@ unsafe fn paint(hwnd: HWND) {
         if !icons::fill_round_aa(
             dc,
             &chrome.new_tab,
-            BUTTON_BG,
+            BUTTON_HOT,
             scaled(app, NEW_TAB) as f32 / 2.0,
         ) {
             fill_round(
                 dc,
                 &chrome.new_tab,
-                app.brush_button,
+                app.brush_hot,
                 scaled(app, NEW_TAB) / 2,
             );
         }
@@ -2457,8 +2562,19 @@ unsafe fn paint(hwnd: HWND) {
                 &bookmark.title
             };
             let host = bookmark_ui::url_host(&bookmark.url);
-            if !icons::fill_round_aa(dc, &hit.rect, BUTTON_BG, scaled(app, BOOKS) as f32 / 2.0) {
-                fill_round(dc, &hit.rect, app.brush_button, scaled(app, BOOKS) / 2);
+            let book_hot = app.hover_bookmark == Some(hit.index);
+            let fill = if book_hot { BUTTON_HOT } else { BUTTON_BG };
+            if !icons::fill_round_aa(dc, &hit.rect, fill, scaled(app, BOOKS) as f32 / 2.0) {
+                fill_round(
+                    dc,
+                    &hit.rect,
+                    if book_hot {
+                        app.brush_hot
+                    } else {
+                        app.brush_button
+                    },
+                    scaled(app, BOOKS) / 2,
+                );
             }
             let middle = (hit.rect.top + hit.rect.bottom) / 2;
             let icon = app
@@ -2490,7 +2606,9 @@ unsafe fn paint(hwnd: HWND) {
                     right: hit.rect.left + scaled(app, 10) + dot,
                     bottom: middle - dot / 2 + dot,
                 };
-                fill_round(dc, &dot_rect, app.brush_accent, dot / 2 + 1);
+                if !icons::fill_round_aa(dc, &dot_rect, ACCENT, dot as f32 / 2.0) {
+                    fill_round(dc, &dot_rect, app.brush_accent, dot / 2);
+                }
                 hit.rect.left + scaled(app, 21)
             };
             let text = wide(label);
@@ -2669,15 +2787,41 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, w: WPARAM, l: LPARAM) ->
                         None
                     };
                     let hover_new_tab = inside(&chrome.new_tab, x, y);
+                    let active = active_id(app);
+                    let mut hover_close = None;
+                    let mut hover_mute = None;
+                    if let Some(hit) = chrome
+                        .tabs
+                        .iter()
+                        .find(|hit| hover_tab == Some(hit.id))
+                    {
+                        if close_visible(app, hit, active, true) && inside(&hit.close, x, y) {
+                            hover_close = Some(hit.id);
+                        }
+                        if tab_show_mute(app, hit) && inside(&hit.mute, x, y) {
+                            hover_mute = Some(hit.id);
+                        }
+                    }
+                    let hover_bookmark = if y >= bar_h {
+                        bookmark_ui::bookmark_index_at(app, x, y, client.right)
+                    } else {
+                        None
+                    };
                     if app.hover != tool
                         || app.hover_zoom != hover_zoom
                         || app.hover_tab != hover_tab
                         || app.hover_new_tab != hover_new_tab
+                        || app.hover_close != hover_close
+                        || app.hover_mute != hover_mute
+                        || app.hover_bookmark != hover_bookmark
                     {
                         app.hover = tool;
                         app.hover_zoom = hover_zoom;
                         app.hover_tab = hover_tab;
                         app.hover_new_tab = hover_new_tab;
+                        app.hover_close = hover_close;
+                        app.hover_mute = hover_mute;
+                        app.hover_bookmark = hover_bookmark;
                         InvalidateRect(app.hwnd, ptr::null(), 0);
                     }
                     let mut track = TRACKMOUSEEVENT {
@@ -2696,11 +2840,17 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, w: WPARAM, l: LPARAM) ->
                     if app.hover.is_some()
                         || app.hover_zoom.is_some()
                         || app.hover_tab.is_some()
+                        || app.hover_close.is_some()
+                        || app.hover_mute.is_some()
+                        || app.hover_bookmark.is_some()
                         || app.hover_new_tab
                     {
                         app.hover = None;
                         app.hover_zoom = None;
                         app.hover_tab = None;
+                        app.hover_close = None;
+                        app.hover_mute = None;
+                        app.hover_bookmark = None;
                         app.hover_new_tab = false;
                         InvalidateRect(app.hwnd, ptr::null(), 0);
                     }
@@ -2989,6 +3139,10 @@ unsafe fn new_tab(app: &mut App, url: String, activate: bool) -> usize {
         rebuilding: false,
         audible: false,
         muted: false,
+        media_capture: false,
+        media_probe_pending: false,
+        media_probe_at: 0,
+        media_probe_gen: 0,
         zoom: 1.0,
         ad_script_id: String::new(),
         ad_script_gen: 0,
@@ -3037,6 +3191,92 @@ unsafe fn set_tab_memory_low(tab: &mut Tab, low: bool) {
         && webview2::core_set_memory_low(tab.core, low)
     {
         tab.memory_low = low;
+    }
+}
+
+unsafe extern "system" fn on_media_script(
+    _app_ptr: *mut c_void,
+    tag: usize,
+    _generation: u64,
+    hr: i32,
+    _id: *const u16,
+) {
+    if hr < 0 {
+        log(&format!(
+            "media guard registration failed for tab {tag} (0x{:08X})",
+            hr as u32
+        ));
+    }
+}
+
+/// Result of the capture probe: 0 means no live microphone, camera or screen
+/// track; any positive number keeps the idle governor from resting the
+/// session and from lowering this tab's memory target.
+unsafe extern "system" fn on_media_result(
+    app_ptr: *mut c_void,
+    tag: usize,
+    generation: u64,
+    hr: i32,
+    result: *const u16,
+) {
+    if app_ptr.is_null() {
+        return;
+    }
+    unsafe {
+        let app = &mut *(app_ptr as *mut App);
+        let Some(index) = tab_index(app, tag) else {
+            return;
+        };
+        let tab = &mut app.tabs[index];
+        if tab.media_probe_gen != generation {
+            return;
+        }
+        tab.media_probe_pending = false;
+        let active = hr >= 0 && {
+            let text = webview2::read_wide(result);
+            text.trim().trim_matches('"').parse::<u32>().unwrap_or(0) > 0
+        };
+        if tab.media_capture != active {
+            tab.media_capture = active;
+            let id = tab.id;
+            log(&format!(
+                "tab {id} capture {}",
+                if active { "active" } else { "stopped" }
+            ));
+        }
+    }
+}
+
+/// Ask every live tab how many capture tracks it holds. Cheap: one tiny
+/// expression per tab, at most once per grace interval or media poll. Tabs
+/// without a document, internal pages and suspended views are skipped.
+unsafe fn probe_all_tabs(app: &mut App, now: u64) {
+    app.media_probe_last = now;
+    let app_ptr = app as *mut App as *mut c_void;
+    for index in 0..app.tabs.len() {
+        let tab = &mut app.tabs[index];
+        if tab.controller.is_null() || tab.core.is_null() || tab.suspended || tab.suspend_pending {
+            continue;
+        }
+        if tab.url.is_empty() || tab.url.starts_with("alice:") {
+            continue;
+        }
+        tab.media_probe_gen = tab.media_probe_gen.wrapping_add(1);
+        let generation = tab.media_probe_gen;
+        tab.media_probe_pending = true;
+        tab.media_probe_at = now;
+        let tag = tab.id;
+        let hr = webview2::core_execute_script_result(
+            tab.core,
+            MEDIA_PROBE_SCRIPT,
+            app_ptr,
+            tag,
+            generation,
+            on_media_result,
+        );
+        if hr < 0 {
+            tab.media_probe_pending = false;
+        }
     }
 }
 
@@ -3094,6 +3334,9 @@ unsafe fn activate_tab(app: &mut App, id: usize) {
         // page, so typing starts a search at once.
         focus_address(app);
     }
+    // A newly hidden tab may already hold a call; refresh camera/microphone
+    // state now so it is protected before its grace period ends.
+    probe_all_tabs(app, now);
     InvalidateRect(app.hwnd, ptr::null(), 1);
 }
 
@@ -3151,6 +3394,9 @@ unsafe fn release_tab_view(tab: &mut Tab) {
     tab.ad_script_gen = tab.ad_script_gen.wrapping_add(1);
     tab.ad_reload_pending = false;
     tab.audible = false;
+    tab.media_capture = false;
+    tab.media_probe_pending = false;
+    tab.media_probe_gen = tab.media_probe_gen.wrapping_add(1);
     // Keep tab.muted so a muted tab stays muted after its view is rebuilt.
     log(&format!("tab {} released", tab.id));
 }
@@ -3373,6 +3619,10 @@ unsafe fn idle_tick(app: &mut App) {
     let active = active_index(app);
     let app_ptr = app as *mut App as *mut c_void;
 
+    let media_hold = app
+        .tabs
+        .iter()
+        .any(|tab| !tab.controller.is_null() && (tab.audible || tab.media_capture));
     if !background {
         if app.resting {
             wake_rest(app);
@@ -3381,11 +3631,32 @@ unsafe fn idle_tick(app: &mut App) {
     } else {
         if app.background_since.is_none() {
             app.background_since = Some(now);
+            // Probe once on the way to rest so a call or stream that began
+            // while Alice was visible is known before any tab is suspended.
+            probe_all_tabs(app, now);
         }
+        let probes_pending = app.tabs.iter().any(|tab| {
+            tab.media_probe_pending
+                && now.saturating_sub(tab.media_probe_at) < MEDIA_PROBE_STALE_MS
+        });
         let elapsed = now.saturating_sub(app.background_since.unwrap_or(now));
-        if !app.resting && elapsed >= threshold && active.is_some() {
+        // A live call, stream or audio tab holds rest off without touching
+        // the page. Other hidden tabs still lower their memory target and
+        // sleep, so the session stays light. The next tick after media ends
+        // enters rest as usual.
+        if !app.resting
+            && elapsed >= threshold
+            && active.is_some()
+            && !media_hold
+            && !probes_pending
+        {
             enter_rest(app);
         }
+    }
+    // While something is audible or capturing, poll once per interval to see
+    // when it ends; otherwise no probe runs, so rest stays at 1 Hz.
+    if media_hold && now.saturating_sub(app.media_probe_last) >= MEDIA_PROBE_MS {
+        probe_all_tabs(app, now);
     }
 
     idle_update(app, now);
@@ -3409,9 +3680,14 @@ unsafe fn idle_tick(app: &mut App) {
                 tab.suspend_pending = true;
             }
         } else {
-            set_tab_memory_low(&mut app.tabs[index], !is_active || background);
             let tab = &mut app.tabs[index];
+            let quiet = !tab.audible && !tab.media_capture;
+            // Hidden media tabs keep the normal memory target and never sleep
+            // or release, so calls, streams and music never stutter. Other
+            // hidden tabs lower their target at once as before.
+            set_tab_memory_low(tab, !is_active && quiet);
             if !is_active
+                && quiet
                 && !tab.suspended
                 && !tab.suspend_pending
                 && now.saturating_sub(tab.last_active) >= threshold
@@ -3420,7 +3696,7 @@ unsafe fn idle_tick(app: &mut App) {
                 if webview2::core_try_suspend(core, app_ptr, tag, on_suspend_result) {
                     tab.suspend_pending = true;
                 }
-            } else if !is_active && should_release(now, tab.sleep_since) {
+            } else if !is_active && quiet && should_release(now, tab.sleep_since) {
                 release_tab_view(tab);
             }
         }
@@ -3592,7 +3868,7 @@ unsafe fn handle_update_message(app: &mut App, raw: usize) {
     log(&format!("update check · {}", result.summary()));
     match result {
         update::CheckResult::UpToDate(version) => {
-            app.update_status = format!("Alice {version} is up to date.");
+            app.update_status = format!("Alice Browser {version} is up to date.");
             if manual {
                 show_update_notice(app, &app.update_status);
             }
@@ -3602,15 +3878,16 @@ unsafe fn handle_update_message(app: &mut App, raw: usize) {
             match prepared {
                 Some(Ok(path)) => {
                     app.update_ready = Some(path);
-                    app.update_status =
-                        format!("Alice {version} is ready. It installs while Alice rests.");
+                    app.update_status = format!(
+                        "Alice Browser {version} is ready. It installs while Alice Browser rests."
+                    );
                 }
                 Some(Err(error)) => {
                     app.update_status = format!("Update {version} download failed: {error}");
                 }
                 None => {
                     app.update_status = format!(
-                        "Alice {version} is available at github.com/fuvji/alice/releases/latest."
+                        "Alice Browser {version} is available at github.com/fuvji/alice/releases/latest."
                     );
                 }
             }
@@ -4091,11 +4368,11 @@ unsafe fn set_text(hwnd: HWND, text: &str) {
 unsafe fn update_window_title(app: &App) {
     let title = active_index(app)
         .map(|index| app.tabs[index].title.as_str())
-        .unwrap_or("Alice");
-    let full = if title.is_empty() || title == "Alice" {
-        "Alice".to_string()
+        .unwrap_or("Alice Browser");
+    let full = if title.is_empty() || title == "Alice Browser" {
+        "Alice Browser".to_string()
     } else {
-        format!("{title} — Alice")
+        format!("{title} — Alice Browser")
     };
     let wide_title = wide(&full);
     unsafe {
@@ -4344,6 +4621,23 @@ unsafe extern "system" fn controller_created(
             webview2::com_release(settings);
         }
 
+        // Every page sees a dark color scheme and a dark default background,
+        // and no white flash can appear before first paint.
+        if !webview2::controller_set_dark_background(controller) {
+            log(&format!("tab {tag} dark background unavailable"));
+        }
+        if !webview2::core_set_dark_scheme(core) {
+            log(&format!("tab {tag} dark color scheme unavailable"));
+        } else if !DARK_SCHEME_SETTLED.swap(true, Ordering::Relaxed) {
+            // The profile scheme is pushed to the browser process async. Give
+            // the first navigation a few milliseconds so the very first
+            // document already sees prefers-color-scheme: dark.
+            std::thread::sleep(std::time::Duration::from_millis(15));
+        }
+        app.tabs[index].media_capture = false;
+        app.tabs[index].media_probe_pending = false;
+        app.tabs[index].media_probe_gen = app.tabs[index].media_probe_gen.wrapping_add(1);
+
         // Restore the tab's zoom on a new or rebuilt controller.
         let zoom = app.tabs[index].zoom;
         if (zoom - 1.0).abs() > 0.0001 {
@@ -4366,6 +4660,16 @@ unsafe extern "system" fn controller_created(
                 on_ad_script,
             );
         }
+        // Always-on guard that reports live microphone, camera and capture
+        // tracks to the idle governor without changing page behaviour.
+        webview2::core_add_document_script(
+            core,
+            MEDIA_GUARD_SCRIPT,
+            app_ptr,
+            tag,
+            script_gen,
+            on_media_script,
+        );
 
         for kind in [
             webview2::EVENT_NAVIGATION_STARTING,
@@ -4487,6 +4791,10 @@ unsafe extern "system" fn on_event(
                     apply_bookmarks_command(app, index, &uri);
                     return;
                 }
+                let tab = &mut app.tabs[index];
+                tab.media_capture = false;
+                tab.media_probe_pending = false;
+                tab.media_probe_gen = tab.media_probe_gen.wrapping_add(1);
                 match top_level_policy(&mut app.session, &uri) {
                     NavPolicy::Allow => {
                         app.tabs[index].pending_document = uri;
@@ -4596,7 +4904,18 @@ unsafe extern "system" fn on_event(
                 }
             }
             webview2::EVENT_PERMISSION_REQUESTED => {
-                webview2::permission_deny(args);
+                let kind = webview2::permission_kind(args);
+                let user_initiated = webview2::permission_user_initiated(args);
+                let fake_media = std::env::var_os("ALICE_FAKE_MEDIA").is_some();
+                if permission_allowed(kind, user_initiated, fake_media) {
+                    // Autoplay always; microphone and camera only after a user
+                    // gesture. Every other kind stays denied below.
+                    webview2::permission_allow(args);
+                    log(&format!("permission allowed · tab {tag} · kind {kind}"));
+                } else {
+                    webview2::permission_deny(args);
+                    log(&format!("permission denied · tab {tag} · kind {kind}"));
+                }
             }
             webview2::EVENT_ZOOM_CHANGED => {
                 if !app.hwnd.is_null() {
@@ -4830,6 +5149,10 @@ mod tests {
             rebuilding: false,
             audible: false,
             muted: false,
+            media_capture: false,
+            media_probe_pending: false,
+            media_probe_at: 0,
+            media_probe_gen: 0,
             zoom: 1.0,
             ad_script_id: String::new(),
             ad_script_gen: 0,
@@ -4868,6 +5191,35 @@ mod tests {
         ] {
             assert!(YOUTUBE_AD_SCRIPT.contains(needle), "missing {needle}");
         }
+    }
+
+    #[test]
+    fn media_tabs_are_never_treated_as_quiet() {
+        let tab = test_tab(1, false, None);
+        assert!(!tab.audible && !tab.media_capture);
+        assert!(MEDIA_PROBE_MS >= 1_000 && MEDIA_PROBE_MS <= 3_000);
+        assert!(MEDIA_PROBE_STALE_MS < MEDIA_PROBE_MS);
+        assert!(MEDIA_PROBE_SCRIPT.contains("__aliceCaptureActive"));
+        for needle in [
+            "getUserMedia",
+            "getDisplayMedia",
+            "readyState",
+            "__aliceCaptureActive",
+        ] {
+            assert!(MEDIA_GUARD_SCRIPT.contains(needle), "missing {needle}");
+        }
+    }
+
+    #[test]
+    fn permissions_require_a_user_gesture_for_capture() {
+        use webview2::{PERMISSION_AUTOPLAY, PERMISSION_CAMERA, PERMISSION_MICROPHONE};
+        assert!(!permission_allowed(PERMISSION_MICROPHONE, false, false));
+        assert!(permission_allowed(PERMISSION_MICROPHONE, true, false));
+        assert!(!permission_allowed(PERMISSION_CAMERA, false, false));
+        assert!(permission_allowed(PERMISSION_CAMERA, true, false));
+        assert!(permission_allowed(PERMISSION_AUTOPLAY, false, false));
+        assert!(permission_allowed(PERMISSION_MICROPHONE, false, true));
+        assert!(!permission_allowed(3, true, true)); // geolocation
     }
 
     #[test]

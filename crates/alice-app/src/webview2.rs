@@ -27,13 +27,16 @@ const E_OUTOFMEMORY: Hr = 0x8007_000Eu32 as i32;
 /// phishing lookups and Edge's shopping/identity/on-ramp features. Network
 /// traffic that remains is the page the user asked for.
 pub const ENGINE_ARGUMENTS: &str = "--disable-background-networking \
---disable-background-mode --disable-component-update --disable-sync \
+--disable-component-update --disable-sync --safebrowsing-disable-auto-update \
 --disable-domain-reliability --disable-client-side-phishing-detection \
 --disable-default-apps --disable-breakpad --disable-crash-reporter \
 --disable-component-extensions-with-background-pages --no-pings \
 --no-first-run --no-default-browser-check --disable-field-trial-config --disable-notifications \
---accept-lang=en-US,en --lang=en-US --force-dark-mode \
---disable-features=msEdgeOnRamp,msEdgeIdentityFeature,msEdgeFRE,msEdgeSync,msEdgeCollections,msEdgeShopping,msSmartScreenProtection,Translate,OptimizationHints,MediaRouter,InterestFeedContentSuggestions,AutofillServerCommunication,PrivacySandboxSettings4,PrivacySandboxAdsAPIs,TopicsAPI,AttributionReporting,AttributionReportingCrossAppWeb,InterestGroupStorage,PrivateAggregationApi,SharedStorageAPI,TrustTokens,FirstPartySets,RelatedWebsiteSets,SegmentationPlatform,NetworkTimeServiceQuerying";
+--accept-lang=en-US,en --lang=en-US --autoplay-policy=no-user-gesture-required \
+--disable-background-timer-throttling --disable-backgrounding-occluded-windows \
+--disable-renderer-backgrounding \
+--force-webrtc-ip-handling-policy=default_public_interface_only \
+--disable-features=msEdgeOnRamp,msEdgeIdentityFeature,msEdgeFRE,msEdgeSync,msEdgeCollections,msEdgeShopping,msSmartScreenProtection,Translate,OptimizationHints,MediaRouter,InterestFeedContentSuggestions,AutofillServerCommunication,PrivacySandboxSettings4,PrivacySandboxAdsAPIs,TopicsAPI,BrowsingTopics,InterestCohort,AttributionReporting,AttributionReportingCrossAppWeb,InterestGroupStorage,PrivateAggregationApi,SharedStorageAPI,TrustTokens,FirstPartySets,RelatedWebsiteSets,SegmentationPlatform,NetworkTimeServiceQuerying,NetworkPrediction,Prerender2,SpeculationRulesPrefetch,ReduceAcceptLanguage,AcceptCHFrame";
 
 const fn guid(data1: u32, data2: u16, data3: u16, data4: [u8; 8]) -> GUID {
     GUID {
@@ -51,6 +54,9 @@ const IID_SETTINGS8: GUID = guid(0x9e6b0e8f, 0x86ad, 0x4e81, [0x81, 0x47, 0xa9, 
 const IID_CORE_8: GUID = guid(0xe9632730, 0x6e1e, 0x43ab, [0xb7, 0xb8, 0x7b, 0x2c, 0x9e, 0x62, 0xe0, 0x94]);
 const IID_CORE_19: GUID = guid(0x6921f954, 0x79b0, 0x437f, [0xa9, 0x97, 0xc8, 0x58, 0x11, 0x89, 0x7c, 0x68]);
 const IID_CORE_3: GUID = guid(0xa0d6df20, 0x3b92, 0x416d, [0xaa, 0x0c, 0x43, 0x7a, 0x9c, 0x72, 0x78, 0x57]);
+const IID_CORE_13: GUID = guid(0xf75f09a8, 0x667e, 0x4983, [0x88, 0xd6, 0xc8, 0x77, 0x3f, 0x31, 0x5e, 0x84]);
+const IID_PROFILE: GUID = guid(0x79110ad3, 0xcd5d, 0x4373, [0x8b, 0xc3, 0xc6, 0x06, 0x58, 0xf1, 0x7a, 0x5f]);
+const IID_CONTROLLER2: GUID = guid(0xc979903e, 0xd4ca, 0x4228, [0x92, 0xeb, 0x47, 0xee, 0x3f, 0xa9, 0x6e, 0xab]);
 
 pub type CreateEnvironment = unsafe extern "system" fn(
     browser_folder: *const u16,
@@ -73,6 +79,8 @@ pub type SuspendCallback =
     unsafe extern "system" fn(app: *mut c_void, tag: usize, suspended: bool);
 pub type ScriptCallback =
     unsafe extern "system" fn(app: *mut c_void, tag: usize, generation: u64, hr: Hr, id: *const u16);
+pub type ScriptResultCallback =
+    unsafe extern "system" fn(app: *mut c_void, tag: usize, generation: u64, hr: Hr, result: *const u16);
 
 pub const EVENT_NAVIGATION_STARTING: u32 = 1;
 pub const EVENT_SOURCE_CHANGED: u32 = 2;
@@ -84,6 +92,21 @@ pub const EVENT_WEB_RESOURCE: u32 = 7;
 pub const EVENT_PERMISSION_REQUESTED: u32 = 8;
 pub const EVENT_AUDIO: u32 = 9;
 pub const EVENT_ZOOM_CHANGED: u32 = 10;
+
+/// WebView2 permission kinds (COREWEBVIEW2_PERMISSION_KIND).
+pub const PERMISSION_MICROPHONE: i32 = 1;
+pub const PERMISSION_CAMERA: i32 = 2;
+pub const PERMISSION_AUTOPLAY: i32 = 9;
+
+/// COREWEBVIEW2_COLOR is four bytes in A, R, G, B order.
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub struct Color {
+    pub a: u8,
+    pub r: u8,
+    pub g: u8,
+    pub b: u8,
+}
 
 #[repr(C)]
 pub struct EnvHandlerVtbl {
@@ -200,8 +223,8 @@ pub struct PermissionArgsVtbl {
     pub add_ref: unsafe extern "system" fn(*mut c_void) -> u32,
     pub release: unsafe extern "system" fn(*mut c_void) -> u32,
     pub get_uri: *const c_void,
-    pub get_kind: *const c_void,
-    pub get_is_user_initiated: *const c_void,
+    pub get_kind: unsafe extern "system" fn(*mut c_void, *mut i32) -> Hr,
+    pub get_is_user_initiated: unsafe extern "system" fn(*mut c_void, *mut i32) -> Hr,
     pub get_state: *const c_void,
     pub put_state: unsafe extern "system" fn(*mut c_void, i32) -> Hr,
 }
@@ -436,6 +459,25 @@ pub struct ScriptHandler {
 }
 
 #[repr(C)]
+pub struct ExecuteHandlerVtbl {
+    pub query_interface:
+        unsafe extern "system" fn(*mut ExecuteHandler, *const c_void, *mut *mut c_void) -> Hr,
+    pub add_ref: unsafe extern "system" fn(*mut ExecuteHandler) -> u32,
+    pub release: unsafe extern "system" fn(*mut ExecuteHandler) -> u32,
+    pub invoke: unsafe extern "system" fn(*mut ExecuteHandler, Hr, *const u16) -> Hr,
+}
+
+#[repr(C)]
+pub struct ExecuteHandler {
+    pub vtbl: *const ExecuteHandlerVtbl,
+    pub refs: u32,
+    pub app: *mut c_void,
+    pub tag: usize,
+    pub generation: u64,
+    pub callback: ScriptResultCallback,
+}
+
+#[repr(C)]
 pub struct AccelArgsVtbl {
     pub query_interface: *const c_void,
     pub add_ref: *const c_void,
@@ -495,6 +537,13 @@ static SCRIPT_VTBL: ScriptHandlerVtbl = ScriptHandlerVtbl {
     add_ref: script_add_ref,
     release: script_release,
     invoke: script_invoke,
+};
+
+static EXECUTE_VTBL: ExecuteHandlerVtbl = ExecuteHandlerVtbl {
+    query_interface: execute_qi,
+    add_ref: execute_add_ref,
+    release: execute_release,
+    invoke: execute_invoke,
 };
 
 unsafe extern "system" fn env_options_qi(
@@ -695,6 +744,51 @@ unsafe extern "system" fn script_invoke(
     unsafe {
         let callback = (*this).callback;
         callback((*this).app, (*this).tag, (*this).generation, hr, id);
+    }
+    S_OK
+}
+
+unsafe extern "system" fn execute_qi(
+    this: *mut ExecuteHandler,
+    _iid: *const c_void,
+    out: *mut *mut c_void,
+) -> Hr {
+    if out.is_null() {
+        return E_POINTER;
+    }
+    unsafe {
+        *out = this as *mut c_void;
+        execute_add_ref(this);
+    }
+    S_OK
+}
+
+unsafe extern "system" fn execute_add_ref(this: *mut ExecuteHandler) -> u32 {
+    unsafe {
+        (*this).refs += 1;
+        (*this).refs
+    }
+}
+
+unsafe extern "system" fn execute_release(this: *mut ExecuteHandler) -> u32 {
+    unsafe {
+        (*this).refs = (*this).refs.saturating_sub(1);
+        let refs = (*this).refs;
+        if refs == 0 {
+            drop(Box::from_raw(this));
+        }
+        refs
+    }
+}
+
+unsafe extern "system" fn execute_invoke(
+    this: *mut ExecuteHandler,
+    hr: Hr,
+    result: *const u16,
+) -> Hr {
+    unsafe {
+        let callback = (*this).callback;
+        callback((*this).app, (*this).tag, (*this).generation, hr, result);
     }
     S_OK
 }
@@ -1048,12 +1142,38 @@ pub unsafe fn core_add_permission_requested(core: *mut c_void, handler: *mut Eve
     unsafe { (vtbl::<CoreVtbl>(core).add_permission_requested)(core, handler, &mut token) }
 }
 
-/// COREWEBVIEW2_PERMISSION_STATE_DENY. Every permission prompt a page can
-/// raise — location, notifications, camera, microphone, clipboard, sensors —
-/// is refused without showing UI or asking a remote service.
+/// Permission kind a page is asking for, or 0 when unknown.
+pub unsafe fn permission_kind(args: *mut c_void) -> i32 {
+    let mut kind = 0i32;
+    unsafe {
+        (vtbl::<PermissionArgsVtbl>(args).get_kind)(args, &mut kind);
+    }
+    kind
+}
+
+/// True when the permission request came from a user click or key gesture.
+pub unsafe fn permission_user_initiated(args: *mut c_void) -> bool {
+    let mut value = 0i32;
+    unsafe {
+        (vtbl::<PermissionArgsVtbl>(args).get_is_user_initiated)(args, &mut value);
+    }
+    value != 0
+}
+
+/// COREWEBVIEW2_PERMISSION_STATE_DENY. Location, notifications, sensors,
+/// clipboard reads and every other prompt are refused without UI or a remote
+/// lookup. Autoplay is allowed; microphone and camera need a user gesture.
 pub unsafe fn permission_deny(args: *mut c_void) {
     unsafe {
         (vtbl::<PermissionArgsVtbl>(args).put_state)(args, 2);
+    }
+}
+
+/// COREWEBVIEW2_PERMISSION_STATE_ALLOW, used only for autoplay and for
+/// user-initiated microphone or camera requests.
+pub unsafe fn permission_allow(args: *mut c_void) {
+    unsafe {
+        (vtbl::<PermissionArgsVtbl>(args).put_state)(args, 1);
     }
 }
 
@@ -1530,4 +1650,93 @@ pub unsafe fn core_resume(core: *mut c_void) -> bool {
     let ok = unsafe { resume(object) } >= 0;
     unsafe { com_release(object) };
     ok
+}
+
+/// ICoreWebView2Controller2::put_DefaultBackgroundColor (slot 27). A dark
+/// default background removes the white flash before a page paints and shows
+/// the chrome colour behind transparent pages.
+pub unsafe fn controller_set_dark_background(controller: *mut c_void) -> bool {
+    let object = unsafe { query_interface(controller, &IID_CONTROLLER2) };
+    if object.is_null() {
+        return false;
+    }
+    let table = unsafe { *(object as *mut *const *const c_void) };
+    let put: unsafe extern "system" fn(*mut c_void, Color) -> Hr =
+        unsafe { std::mem::transmute(*table.add(27)) };
+    let color = Color {
+        a: 0xff,
+        r: 0x0f,
+        g: 0x10,
+        b: 0x14,
+    };
+    let ok = unsafe { put(object, color) } >= 0;
+    unsafe { com_release(object) };
+    ok
+}
+
+/// Force `prefers-color-scheme: dark` for every page through
+/// ICoreWebView2_13::get_Profile (slot 105) and
+/// ICoreWebView2Profile::put_PreferredColorScheme (slot 9, DARK = 2).
+pub unsafe fn core_set_dark_scheme(core: *mut c_void) -> bool {
+    let (object, entry) = unsafe { interface_entry(core, &IID_CORE_13, 105) };
+    if object.is_null() {
+        return false;
+    }
+    let get_profile: unsafe extern "system" fn(*mut c_void, *mut *mut c_void) -> Hr =
+        unsafe { std::mem::transmute(entry) };
+    let mut profile = std::ptr::null_mut();
+    let mut ok = false;
+    if unsafe { get_profile(object, &mut profile) } >= 0 && !profile.is_null() {
+        let profile_object = unsafe { query_interface(profile, &IID_PROFILE) };
+        if !profile_object.is_null() {
+            let table = unsafe { *(profile_object as *mut *const *const c_void) };
+            let put: unsafe extern "system" fn(*mut c_void, i32) -> Hr =
+                unsafe { std::mem::transmute(*table.add(9)) };
+            ok = unsafe { put(profile_object, 2) } >= 0;
+            unsafe { com_release(profile_object) };
+        }
+        unsafe { com_release(profile) };
+    }
+    unsafe { com_release(object) };
+    ok
+}
+
+/// Run an expression in the page and hand its JSON result back to `callback`.
+/// The result string belongs to WebView2 and is copied before the callback
+/// returns to its caller.
+pub unsafe fn core_execute_script_result(
+    core: *mut c_void,
+    script: &str,
+    app: *mut c_void,
+    tag: usize,
+    generation: u64,
+    callback: ScriptResultCallback,
+) -> Hr {
+    let script = crate::win32::wide(script);
+    let handler = Box::into_raw(Box::new(ExecuteHandler {
+        vtbl: &EXECUTE_VTBL,
+        refs: 1,
+        app,
+        tag,
+        generation,
+        callback,
+    }));
+    let run = unsafe { vtbl::<CoreVtbl>(core).execute_script };
+    let hr = unsafe { run(core, script.as_ptr(), handler as *mut c_void) };
+    unsafe {
+        execute_release(handler);
+    }
+    hr
+}
+
+/// Copy a WebView2-owned NUL-terminated wide string without freeing it.
+pub unsafe fn read_wide(ptr: *const u16) -> String {
+    if ptr.is_null() {
+        return String::new();
+    }
+    let mut len = 0usize;
+    while unsafe { *ptr.add(len) } != 0 {
+        len += 1;
+    }
+    String::from_utf16_lossy(unsafe { std::slice::from_raw_parts(ptr, len) })
 }

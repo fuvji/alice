@@ -40,9 +40,9 @@ pub enum CheckResult {
 impl CheckResult {
     pub fn summary(&self) -> String {
         match self {
-            CheckResult::UpToDate(version) => format!("Alice {version} is up to date."),
+            CheckResult::UpToDate(version) => format!("Alice Browser {version} is up to date."),
             CheckResult::Available(info) => format!(
-                "Alice {} is available. Downloading in the background.",
+                "Alice Browser {} is available. Downloading in the background.",
                 info.tag.trim_start_matches(['v', 'V'])
             ),
             CheckResult::Error(message) => format!("Update check failed: {message}"),
@@ -143,7 +143,7 @@ pub fn http_get(url: &str, limit: usize) -> Result<Vec<u8>, String> {
         return Err("only https URLs are allowed".to_string());
     }
     let (host, path) = split_https(url)?;
-    let agent = wide(&format!("Alice/{} (Windows)", VERSION));
+    let agent = wide(&format!("AliceBrowser/{} (Windows)", VERSION));
     let session = unsafe { WinHttpOpen(agent.as_ptr(), 4, std::ptr::null(), std::ptr::null(), 0) };
     let session = if session.is_null() {
         unsafe { WinHttpOpen(agent.as_ptr(), 0, std::ptr::null(), std::ptr::null(), 0) }
@@ -195,7 +195,7 @@ pub fn http_get(url: &str, limit: usize) -> Result<Vec<u8>, String> {
         "*/*"
     };
     let headers = wide(&format!(
-        "Accept: {accept}\r\nUser-Agent: Alice/{VERSION}\r\n"
+        "Accept: {accept}\r\nUser-Agent: AliceBrowser/{VERSION}\r\n"
     ));
     unsafe {
         WinHttpAddRequestHeaders(request.0, headers.as_ptr(), u32::MAX, 0x2000_0000);
