@@ -1,6 +1,6 @@
 # Alice Browser
 
-**The quiet browser.** A Rust policy engine plus a native Windows window that upgrades, strips and filters every request before it leaves the machine — with media-safe idle, a fully dark UI and a 1.59 MB app.
+**The quiet browser.** A Rust policy engine plus a native Windows window that upgrades, strips and filters every request before it leaves the machine — with media-safe idle, a fully dark UI and a 1.48 MB release app.
 
 `alice-core 1.2.0` · codename **Aurora** · Windows native app · macOS/Linux/SteamOS launcher + CLI · [live site](https://fuvji.github.io/alice/)
 
