@@ -29,6 +29,34 @@ public static class RestWakeNative {
     [DllImport("user32.dll")] public static extern bool IsWindow(IntPtr hWnd);
     [DllImport("user32.dll")] public static extern IntPtr GetForegroundWindow();
 }
+public static class RestEnergy {
+    [StructLayout(LayoutKind.Sequential)] struct State { public uint Version, Control, Flags; }
+    [DllImport("kernel32.dll")] static extern IntPtr OpenProcess(uint access, bool inherit, int pid);
+    // GetProcessInformation(ProcessPowerThrottling) returns error 87 on Windows 11
+    // 22621; the kernel answers the same 12-byte state through
+    // NtQueryInformationProcess class 77 (ProcessPowerThrottlingState).
+    [DllImport("ntdll.dll")] static extern int NtQueryInformationProcess(IntPtr process, int cls, out State info, int size, out int len);
+    [DllImport("kernel32.dll")] static extern bool GetProcessTimes(IntPtr process, out long creation, out long exit, out long kernel, out long user);
+    [DllImport("kernel32.dll")] static extern bool CloseHandle(IntPtr handle);
+    public static int Flags(int pid) {
+        IntPtr h = OpenProcess(0x0400, false, pid);
+        if (h == IntPtr.Zero) return -1;
+        try {
+            State s; int len;
+            int status = NtQueryInformationProcess(h, 77, out s, Marshal.SizeOf(typeof(State)), out len);
+            return status == 0 ? (int)s.Flags : -1;
+        } finally { CloseHandle(h); }
+    }
+    public static double CpuMs(int pid) {
+        IntPtr h = OpenProcess(0x1000, false, pid);
+        if (h == IntPtr.Zero) return -1;
+        try {
+            long c, e, k, u;
+            if (!GetProcessTimes(h, out c, out e, out k, out u)) return -1;
+            return (k + u) / 10000.0;
+        } finally { CloseHandle(h); }
+    }
+}
 public static class FocusKeeper {
     [DllImport("user32.dll")] static extern bool SetForegroundWindow(IntPtr hWnd);
     [DllImport("user32.dll")] static extern bool BringWindowToTop(IntPtr hWnd);
@@ -234,13 +262,21 @@ try {
     }
     $checks.Add(@{ Name = "minimize put the session into full rest"; Ok = ($rested -and $restSegment -match "session resting") })
     $checks.Add(@{ Name = "rest suspended the tab and trimmed working sets"; Ok = ($rested -and $restSegment -match "tab 1 sleeping" -and $restSegment -match "rest trim") })
+    # Windows efficiency mode (EcoQoS): execution speed + ignore timer resolution.
+    $restFlags = [RestEnergy]::Flags($app.Id)
+    $checks.Add(@{ Name = "rest switched the process to efficiency mode (EcoQoS)"; Ok = ($rested -and $restFlags -eq 5 -and $restSegment -match "energy efficiency") })
 
-    # The script must be quiet once the trim confirms every tab is suspended.
+    # The script and the governor must both be quiet once the trim confirms
+    # every tab is suspended.
     Receive-Until 250
     $ticksAtRest = $ticks.Count
+    $cpuAtRest = [RestEnergy]::CpuMs($app.Id)
     Receive-Until 1000
     $ticksQuiet = $ticks.Count
+    $cpuRestDelta = [RestEnergy]::CpuMs($app.Id) - $cpuAtRest
     $checks.Add(@{ Name = "page script stopped during rest"; Ok = ($rested -and $ticksAtRest -gt 0 -and $ticksQuiet -eq $ticksAtRest) })
+    $checks.Add(@{ Name = "rest used under 100 ms of CPU during the quiet second"; Ok = ($rested -and $cpuRestDelta -ge 0 -and $cpuRestDelta -lt 100) })
+    Write-Output ("info  rest CPU over 1 s: " + [math]::Round($cpuRestDelta, 2) + " ms")
 
     # Restore and focus. The trace must show the tab resumed and the session
     # awake, and the page counter must continue from where it stopped.
@@ -269,6 +305,8 @@ try {
     $wakeLog = Read-AliceLog $logPath
     $wakeSegment = if ($wakeLog.Length -ge $logOffset) { $wakeLog.Substring($logOffset) } else { $wakeLog }
     $checks.Add(@{ Name = "restore resumed the tab and woke the session"; Ok = ($restored -and $woke -and $wakeSegment -match "tab 1 resumed" -and $wakeSegment -match "session awake") })
+    $wakeFlags = [RestEnergy]::Flags($app.Id)
+    $checks.Add(@{ Name = "wake returned the process to normal speed"; Ok = ($woke -and $wakeFlags -eq 0 -and $wakeSegment -match "energy normal") })
 
     # Hold Alice in the foreground for 2.5 continuous seconds. If the desktop
     # steals focus, FocusKeeper takes it back; the hold timer restarts if the

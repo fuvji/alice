@@ -1,7 +1,8 @@
 # Compose the 1200 x 630 social preview card (site/preview.png) from
-# site/previews/browsing.png and the Alice palette. GDI+ only, no dependencies.
-# Run scripts/capture-previews.ps1 first. Needs Windows PowerShell and the
-# Segoe UI Variable fonts that ship with Windows 11.
+# site/previews/browsing.png, the Alice palette and the developer pictures in
+# site/team/ (fuvji.jpg and the @epufk monogram drawn with GDI+). GDI+ only, no
+# dependencies. Run scripts/capture-previews.ps1 first. Needs Windows PowerShell
+# and the Segoe UI Variable fonts that ship with Windows 11.
 $ErrorActionPreference = "Stop"
 Add-Type -AssemblyName System.Drawing
 
@@ -53,6 +54,50 @@ function New-Light([single]$Size, [string]$Family) {
     } catch {
         return New-Object System.Drawing.Font("Segoe UI", $Size, [System.Drawing.FontStyle]::Regular, [System.Drawing.GraphicsUnit]::Pixel)
     }
+}
+
+# Round developer pictures: the real fuvji.jpg and a GDI+ copy of epufk.svg
+# (gradient disc, thin "e" ring and bar, mint dot).
+function Draw-Pfp([System.Drawing.Graphics]$G, [string]$Path, [single]$X, [single]$Y, [single]$D) {
+    $clip = Round-Path $X $Y $D $D ($D / 2)
+    $state = $G.Save()
+    $G.SetClip($clip)
+    $img = [System.Drawing.Image]::FromFile($Path)
+    $side = [Math]::Min($img.Width, $img.Height)
+    $sx = ($img.Width - $side) / 2
+    $sy = ($img.Height - $side) / 2
+    $dest = New-Object System.Drawing.RectangleF($X, $Y, $D, $D)
+    $src = New-Object System.Drawing.RectangleF([single]$sx, [single]$sy, [single]$side, [single]$side)
+    $G.DrawImage($img, $dest, $src, [System.Drawing.GraphicsUnit]::Pixel)
+    $img.Dispose()
+    $G.Restore($state)
+    $clip.Dispose()
+}
+
+function Draw-Epufk([System.Drawing.Graphics]$G, [single]$X, [single]$Y, [single]$D) {
+    $s = $D / 96.0
+    $clip = Round-Path $X $Y $D $D ($D / 2)
+    $state = $G.Save()
+    $G.SetClip($clip)
+    $rect = New-Object System.Drawing.RectangleF($X, $Y, $D, $D)
+    $bg = New-Object System.Drawing.Drawing2D.LinearGradientBrush($rect, (Color "#2b3566"), (Color "#0d0f17"), 55.0)
+    $G.FillRectangle($bg, $X, $Y, $D, $D)
+    $bg.Dispose()
+    $pen = New-Object System.Drawing.Pen((Color "#aab3ff"), [single](3.2 * $s))
+    $pen.StartCap = [System.Drawing.Drawing2D.LineCap]::Round
+    $pen.EndCap = [System.Drawing.Drawing2D.LineCap]::Round
+    $cx = $X + 48 * $s
+    $cy = $Y + 48 * $s
+    $r = 18.5 * $s
+    $G.DrawEllipse($pen, [single]($cx - $r), [single]($cy - $r), [single]($r * 2), [single]($r * 2))
+    $G.DrawLine($pen, [single]$cx, [single]$cy, [single]($cx + $r), [single]$cy)
+    $pen.Dispose()
+    $dotBrush = New-Object System.Drawing.SolidBrush((Color "#7de0c0"))
+    $dr = 4.2 * $s
+    $G.FillEllipse($dotBrush, [single]($X + 76 * $s - $dr), [single]($Y + 74 * $s - $dr), [single]($dr * 2), [single]($dr * 2))
+    $dotBrush.Dispose()
+    $G.Restore($state)
+    $clip.Dispose()
 }
 
 $display = "Segoe UI Variable Display Light"
@@ -182,6 +227,35 @@ $urlX = [single]($btnX + $btnW + 22)
 $g.DrawString("fuvji.github.io/alice", $urlFont, $urlBrush, $urlX, 491, $typo)
 $subFont = New-Light 12 $text
 $g.DrawString(("Free " + $dot + " Windows, macOS and Linux"), $subFont, $smallBrush, $urlX, 518, $typo)
+
+# Developer row under the button: both profile pictures, names and a line.
+$fuvji = Join-Path $root "site\team\fuvji.jpg"
+if (-not (Test-Path -LiteralPath $fuvji)) {
+    throw "missing $fuvji; the site/team pictures are required"
+}
+$avX = 64.0
+$avY = 560.0
+$avD = 38.0
+$avGap = 8.0
+$ring = New-Object System.Drawing.Pen((Color "#4a568c"), 1.4)
+$ringBrush = New-Object System.Drawing.SolidBrush($dark)
+$g.FillEllipse($ringBrush, [single]($avX - 2.5), [single]($avY - 2.5), [single]($avD + 5), [single]($avD + 5))
+$g.FillEllipse($ringBrush, [single]($avX + $avD + $avGap - 2.5), [single]($avY - 2.5), [single]($avD + 5), [single]($avD + 5))
+Draw-Pfp $g $fuvji $avX $avY $avD
+Draw-Epufk $g ($avX + $avD + $avGap) $avY $avD
+$g.DrawEllipse($ring, [single]($avX - 2.5), [single]($avY - 2.5), [single]($avD + 5), [single]($avD + 5))
+$g.DrawEllipse($ring, [single]($avX + $avD + $avGap - 2.5), [single]($avY - 2.5), [single]($avD + 5), [single]($avD + 5))
+$teamFont = New-Light 14.5 $text
+$teamY = [single]($avY + 8)
+$tx = [single]($avX + 2 * $avD + $avGap + 14)
+$p1 = "Built by "
+$p2 = "fuvji & @epufk"
+$p3 = (" " + $dot + " two developers, one quiet browser")
+$g.DrawString($p1, $teamFont, (New-Object System.Drawing.SolidBrush($ink2)), $tx, $teamY, $typo)
+$w1 = $g.MeasureString($p1, $teamFont, 2000, $typo).Width
+$g.DrawString($p2, $teamFont, (New-Object System.Drawing.SolidBrush($ink)), [single]($tx + $w1), $teamY, $typo)
+$w2 = $g.MeasureString($p2, $teamFont, 2000, $typo).Width
+$g.DrawString($p3, $teamFont, (New-Object System.Drawing.SolidBrush($ink3)), [single]($tx + $w1 + $w2), $teamY, $typo)
 
 # Screenshot card with shadow and rounded clip.
 $img = [System.Drawing.Image]::FromFile($shot)

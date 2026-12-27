@@ -88,13 +88,19 @@ const UI_FONT_WEIGHT: i32 = FW_THIN;
 /// background, every controller is hidden and suspended at once (full rest)
 /// with no foreground grace. The visible foreground tab is never hidden, so
 /// reading a page never blanks it. Input and activation restore the active
-/// tab. Awake ticks run at 4 Hz; full rest slows to 1 Hz and trims working
-/// sets once every tab confirms suspension.
+/// tab. A quiet foreground window ticks once per second; full rest slows to
+/// one tick per 2 s and trims working sets once every tab confirms suspension.
+/// The 4 Hz pace runs only while something needs it: a focus or minimize
+/// transition, pending media probes, pending suspends or the zoom pill.
+/// Focus loss, restore and minimize also run the governor at once through
+/// their window messages, so rest still starts within about a second.
 const TIMER_IDLE: usize = 1;
-const IDLE_TICK_MS: u32 = 250;
-/// While resting, the governor runs at 1 Hz; activation and window restore
-/// wake the session immediately through their messages.
-const REST_TICK_MS: u32 = 1_000;
+const FAST_TICK_MS: u32 = 250;
+const IDLE_TICK_MS: u32 = 1_000;
+const REST_TICK_MS: u32 = 2_000;
+/// Moderate idle (a chat tab holds a live socket) stays at 1 Hz, so probes
+/// still run every 2 s and Discord answers as before.
+const MODERATE_TICK_MS: u32 = 1_000;
 const SLEEP_FOREGROUND_MS: u64 = 8_000;
 const SLEEP_BACKGROUND_MS: u64 = 0;
 /// A hidden tab that stays asleep this long releases its WebView2 view and
@@ -389,6 +395,12 @@ struct App {
     resting_since: Option<u64>,
     /// Working sets were trimmed after every tab suspended in this rest.
     rest_trimmed: bool,
+    /// Windows power state of the process: normal, or efficiency mode (EcoQoS)
+    /// during moderate idle and full rest.
+    energy: Energy,
+    /// Current idle timer period in milliseconds, so the timer is retimed
+    /// only when the governor's pace changes.
+    idle_ms: u32,
     /// Tick when the last capture-probe sweep ran.
     media_probe_last: u64,
     /// Background auto-update state for installed builds.
@@ -777,8 +789,8 @@ pub fn run() {
             drag_bookmark: None,
             hover_new_tab: false,
             // Compact browser type: 13 px Segoe UI at thin weight (100).
-            font_ui: unsafe { ui_font(&face_ui, dpi, 13) },
-            font_small: unsafe { ui_font(&face_ui, dpi, 11) },
+            font_ui: ui_font(&face_ui, dpi, 13),
+            font_small: ui_font(&face_ui, dpi, 11),
             brush_bg,
             brush_bar: CreateSolidBrush(BAR),
             brush_button: CreateSolidBrush(BUTTON_BG),
@@ -809,6 +821,8 @@ pub fn run() {
             background_since: None,
             resting_since: None,
             rest_trimmed: false,
+            energy: Energy::Awake,
+            idle_ms: IDLE_TICK_MS,
             media_probe_last: 0,
             auto_update: false,
             update_checking: false,
@@ -3532,10 +3546,11 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, w: WPARAM, l: LPARAM) ->
             }
             WM_ACTIVATE => {
                 let result = DefWindowProcW(hwnd, msg, w, l);
-                if !APP.is_null() && w != WA_INACTIVE {
-                    // Only the idle governor wakes the session: it checks the
-                    // real foreground window, so WebView2 focus changes cannot
-                    // bounce a background window in and out of rest.
+                if !APP.is_null() {
+                    // Focus gain wakes at once and focus loss starts the
+                    // background probe at once. The governor still decides
+                    // from the real foreground window, so WebView2 focus
+                    // changes cannot bounce Alice in and out of rest.
                     idle_tick(app());
                 }
                 result
@@ -4830,23 +4845,124 @@ fn reset_hidden_sleeps(tabs: &mut [Tab], active: Option<usize>, now: u64) {
     }
 }
 
-/// Enter full rest: mark the session asleep and slow the governor to 1 Hz.
-/// The idle tick then hides every controller, lowers its memory target,
-/// suspends each tab through TrySuspend and trims working sets once all tabs
-/// confirm suspension.
+/// Process energy state for Windows efficiency mode (EcoQoS). Awake runs at
+/// normal speed. Moderate idle (a chat tab holds a live socket) and full rest
+/// ask Windows for efficiency mode, so the scheduler prefers low-power cores.
+/// Full rest also lets Windows ignore timer-resolution requests; moderate
+/// idle keeps timers untouched, so chat sockets and page timers answer as
+/// before.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Energy {
+    Awake,
+    Moderate,
+    Rest,
+}
+
+impl Energy {
+    /// `PROCESS_POWER_THROTTLING_STATE.StateMask` for this state.
+    fn flags(self) -> u32 {
+        match self {
+            Energy::Awake => 0,
+            Energy::Moderate => PROCESS_POWER_THROTTLING_EXECUTION_SPEED,
+            Energy::Rest => {
+                PROCESS_POWER_THROTTLING_EXECUTION_SPEED
+                    | PROCESS_POWER_THROTTLING_IGNORE_TIMER_RESOLUTION
+            }
+        }
+    }
+
+    fn label(self) -> &'static str {
+        match self {
+            Energy::Awake => "normal",
+            Energy::Moderate => "efficiency · moderate",
+            Energy::Rest => "efficiency · rest",
+        }
+    }
+}
+
+/// Ask Windows for efficiency mode (EcoQoS) or normal speed. A failed call
+/// leaves the session at normal speed and logs it once per change.
+unsafe fn apply_energy(app: &mut App, state: Energy) {
+    if app.energy == state {
+        return;
+    }
+    app.energy = state;
+    let info = PROCESS_POWER_THROTTLING_STATE {
+        version: PROCESS_POWER_THROTTLING_CURRENT_VERSION,
+        control_mask: PROCESS_POWER_THROTTLING_EXECUTION_SPEED
+            | PROCESS_POWER_THROTTLING_IGNORE_TIMER_RESOLUTION,
+        state_mask: state.flags(),
+    };
+    let ok = unsafe {
+        SetProcessInformation(
+            GetCurrentProcess(),
+            PROCESS_INFORMATION_CLASS_POWER_THROTTLING,
+            &info as *const PROCESS_POWER_THROTTLING_STATE as *mut c_void,
+            std::mem::size_of::<PROCESS_POWER_THROTTLING_STATE>() as u32,
+        )
+    } != 0;
+    if ok {
+        log(&format!("energy {}", state.label()));
+    } else {
+        log("energy mode unavailable");
+    }
+}
+
+/// Idle timer period for the current governor state. A quiet foreground
+/// window ticks at 1 Hz; full rest ticks once per 2 s; moderate idle stays at
+/// 1 Hz; a transition, pending probe, pending suspend or the zoom pill uses
+/// the fast 4 Hz pace.
+fn idle_interval_ms(resting: bool, moderate: bool, busy: bool) -> u32 {
+    if resting {
+        REST_TICK_MS
+    } else if moderate {
+        MODERATE_TICK_MS
+    } else if busy {
+        FAST_TICK_MS
+    } else {
+        IDLE_TICK_MS
+    }
+}
+
+fn idle_pace(app: &App) -> u32 {
+    let busy = app.background_since.is_some()
+        || app.zoom_until != 0
+        || app
+            .tabs
+            .iter()
+            .any(|tab| tab.media_probe_pending || tab.suspend_pending);
+    idle_interval_ms(app.resting, app.moderate, busy)
+}
+
+/// Retime the idle timer only when the wanted pace changes.
+unsafe fn sync_idle_timer(app: &mut App) {
+    let want = idle_pace(app);
+    if app.idle_ms != want {
+        app.idle_ms = want;
+        unsafe { SetTimer(app.hwnd, TIMER_IDLE, want, ptr::null_mut()) };
+    }
+}
+
+/// Enter full rest: mark the session asleep, ask Windows for efficiency mode
+/// and slow the governor to one tick per 2 s. The idle tick then hides every
+/// controller, lowers its memory target, suspends each tab through TrySuspend
+/// and trims working sets once all tabs confirm suspension.
 unsafe fn enter_rest(app: &mut App) {
     if app.resting {
         return;
     }
     app.resting = true;
+    app.moderate = false;
     app.rest_trimmed = false;
     app.resting_since = Some(GetTickCount64());
-    SetTimer(app.hwnd, TIMER_IDLE, REST_TICK_MS, ptr::null_mut());
+    unsafe { apply_energy(app, Energy::Rest) };
+    unsafe { sync_idle_timer(app) };
     log("session resting");
 }
 
-/// Leave rest and restore only the active tab. Hidden tabs stay suspended
-/// until the user activates them; page state and history are kept.
+/// Leave rest, return to normal speed and restore only the active tab. Hidden
+/// tabs stay suspended until the user activates them; page state and history
+/// are kept.
 unsafe fn wake_rest(app: &mut App) {
     if !app.resting {
         return;
@@ -4855,7 +4971,8 @@ unsafe fn wake_rest(app: &mut App) {
     app.rest_trimmed = false;
     app.resting_since = None;
     app.background_since = None;
-    SetTimer(app.hwnd, TIMER_IDLE, IDLE_TICK_MS, ptr::null_mut());
+    unsafe { apply_energy(app, Energy::Awake) };
+    unsafe { sync_idle_timer(app) };
     let now = GetTickCount64();
     let active = active_index(app);
     for index in 0..app.tabs.len() {
@@ -4886,24 +5003,28 @@ unsafe fn wake_rest(app: &mut App) {
 }
 
 /// Enter moderate idle: a chat tab holds a live socket, so Alice stays awake
-/// at 1 Hz and never suspends that tab. Returning to the window leaves this
-/// state at once, so the chat never reloads or freezes.
+/// at 1 Hz, never suspends that tab and asks Windows for efficiency mode
+/// without changing timer resolution, so chat sockets and page timers behave
+/// as before. Returning to the window leaves this state at once, so the chat
+/// never reloads or freezes.
 unsafe fn enter_moderate(app: &mut App) {
     if app.moderate || app.resting {
         return;
     }
     app.moderate = true;
-    SetTimer(app.hwnd, TIMER_IDLE, REST_TICK_MS, ptr::null_mut());
+    unsafe { apply_energy(app, Energy::Moderate) };
+    unsafe { sync_idle_timer(app) };
     log("session moderate");
 }
 
-/// Leave moderate idle and return the governor to its normal awake pace.
+/// Leave moderate idle, return to normal speed and the normal awake pace.
 unsafe fn leave_moderate(app: &mut App) {
     if !app.moderate {
         return;
     }
     app.moderate = false;
-    SetTimer(app.hwnd, TIMER_IDLE, IDLE_TICK_MS, ptr::null_mut());
+    unsafe { apply_energy(app, Energy::Awake) };
+    unsafe { sync_idle_timer(app) };
     log("session awake");
 }
 
@@ -5075,6 +5196,7 @@ unsafe fn idle_tick(app: &mut App) {
             log(&format!("rest trim · {trimmed} processes"));
         }
     }
+    unsafe { sync_idle_timer(app) };
 }
 
 /// Auto-update footer for the idle tick: recheck every six hours, and install
@@ -7358,9 +7480,33 @@ mod tests {
     fn idle_policy_rests_aggressively_without_spinning() {
         assert_eq!(SLEEP_FOREGROUND_MS, 8_000);
         assert_eq!(SLEEP_BACKGROUND_MS, 0);
-        assert_eq!(IDLE_TICK_MS, 250);
-        assert_eq!(REST_TICK_MS, 1_000);
+        assert_eq!(FAST_TICK_MS, 250);
+        assert_eq!(IDLE_TICK_MS, 1_000);
+        assert_eq!(MODERATE_TICK_MS, 1_000);
+        assert_eq!(REST_TICK_MS, 2_000);
+        assert!(FAST_TICK_MS < IDLE_TICK_MS && IDLE_TICK_MS <= MODERATE_TICK_MS);
         assert!(REST_TICK_MS > IDLE_TICK_MS);
+        // A quiet foreground window and moderate idle tick at 1 Hz, full rest
+        // at one tick per 2 s, and transitions or probes use the 4 Hz pace.
+        assert_eq!(idle_interval_ms(false, false, false), 1_000);
+        assert_eq!(idle_interval_ms(false, true, false), 1_000);
+        assert_eq!(idle_interval_ms(true, false, false), 2_000);
+        assert_eq!(idle_interval_ms(false, false, true), 250);
+        assert_eq!(idle_interval_ms(false, true, true), 1_000);
+        assert_eq!(idle_interval_ms(true, false, true), 2_000);
+        // Efficiency mode: moderate idle throttles speed only; full rest also
+        // ignores timer resolution; awake clears both flags.
+        assert_eq!(Energy::Awake.flags(), 0);
+        assert_eq!(
+            Energy::Moderate.flags(),
+            PROCESS_POWER_THROTTLING_EXECUTION_SPEED
+        );
+        assert_eq!(
+            Energy::Rest.flags(),
+            PROCESS_POWER_THROTTLING_EXECUTION_SPEED
+                | PROCESS_POWER_THROTTLING_IGNORE_TIMER_RESOLUTION
+        );
+        assert_ne!(Energy::Moderate, Energy::Rest);
     }
 
     #[test]
@@ -8335,7 +8481,7 @@ mod tests {
         assert!(MEDIA_GUARD_SCRIPT.contains("__aliceLiveSockets"));
         assert!(MEDIA_GUARD_SCRIPT.contains("WebSocket"));
         assert!(MEDIA_GUARD_SCRIPT.contains("Reflect.construct"));
-        assert_eq!(REST_TICK_MS, 1_000);
+        assert_eq!(REST_TICK_MS, 2_000);
         assert!(REST_TICK_MS > IDLE_TICK_MS);
     }
 

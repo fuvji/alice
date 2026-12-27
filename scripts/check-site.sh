@@ -1,6 +1,7 @@
 #!/usr/bin/env bash
-# Check the static website in site/: local assets only, one inline slideshow
-# script, real preview images, a 1200 x 630 social card and bounded weight.
+# Check the static website in site/: local assets only, one inline script,
+# real preview images, local team pictures, the live demo and simulator hooks,
+# a 1200 x 630 social card and bounded weight.
 # Exit status is non-zero when a check fails.
 set -euo pipefail
 
@@ -40,8 +41,9 @@ grep -q 'font-weight:100' "$html" || fail "thin body font"
 grep -q 'border-radius:999px' "$html" || fail "pill radius"
 grep -q 'prefers-reduced-motion' "$html" || fail "reduced motion rule"
 
-# Every image is a local preview under site/previews/ and exists.
-[ "$(grep -o 'src="' "$html" | wc -l | tr -d ' ')" = "$(grep -o 'src="previews/' "$html" | wc -l | tr -d ' ')" ] || fail "non-local image source"
+# Every image is a local file: preview slides under site/previews/ and team
+# profile pictures under site/team/, and each one exists.
+[ "$(grep -o 'src="' "$html" | wc -l | tr -d ' ')" = "$(grep -oE 'src="(previews|team)/' "$html" | wc -l | tr -d ' ')" ] || fail "non-local image source"
 slides="$(grep -o 'src="previews/[^"]*"' "$html" | sed 's/src="//;s/"$//' | sort -u)"
 count="$(printf '%s\n' "$slides" | grep -c .)"
 [ "$count" -ge 6 ] || fail "expected at least 6 preview slides, found $count"
@@ -49,8 +51,21 @@ for img in $slides; do
   [ -s "site/$img" ] || fail "missing site/$img"
 done
 [ "$(find site/previews -maxdepth 1 -type f | wc -l | tr -d ' ')" = "$count" ] || fail "unused file in site/previews"
+team="$(grep -o 'src="team/[^"]*"' "$html" | sed 's/src="//;s/"$//' | sort -u)"
+team_count="$(printf '%s\n' "$team" | grep -c .)"
+[ "$team_count" -ge 2 ] || fail "expected at least 2 team pictures, found $team_count"
+for img in $team; do
+  [ -s "site/$img" ] || fail "missing site/$img"
+done
+[ "$(find site/team -maxdepth 1 -type f | wc -l | tr -d ' ')" = "$team_count" ] || fail "unused file in site/team"
 [ "$(find site -maxdepth 1 -type f | wc -l | tr -d ' ')" = "3" ] || fail "unexpected file in site/"
-[ "$(find site -mindepth 1 -maxdepth 1 -type d | wc -l | tr -d ' ')" = "1" ] || fail "unexpected folder in site/"
+[ "$(find site -mindepth 1 -maxdepth 1 -type d | wc -l | tr -d ' ')" = "2" ] || fail "unexpected folder in site/"
+
+# Team section and interactive demos.
+for needle in 'id="team"' 'src="team/fuvji.jpg"' 'src="team/epufk.svg"' 'class="pfp"' 'id="try-url"' 'id="try-after"' 'id="try-badges"' 'id="idle-demo"' 'data-idle="chat"' 'id="idle-badge"'; do
+  grep -q "$needle" "$html" || fail "page feature: $needle"
+done
+grep -q 'EcoQoS' "$html" || fail "energy copy"
 
 # Slideshow controls and accessible structure.
 for needle in 'class="showcase"' 'aria-roledescription="carousel"' 'id="track"' 'id="dots"' 'id="prev"' 'id="next"' 'id="play"' 'id="slide-tag"' 'id="slide-cap"' 'id="slide-count"' 'id="slide-status"'; do
@@ -66,4 +81,4 @@ bytes="$(wc -c < "$html" | tr -d ' ')"
 total="$(du -sb site | cut -f1)"
 [ "$total" -le 1600000 ] || fail "site is $total bytes (cap 1600000)"
 card="$(wc -c < site/preview.png | tr -d ' ')"
-echo "site ok: $bytes-byte page, $count previews, $card-byte social card, $total bytes total, local assets only"
+echo "site ok: $bytes-byte page, $count previews, $team_count team pictures, $card-byte social card, $total bytes total, local assets only"

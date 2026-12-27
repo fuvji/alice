@@ -491,6 +491,13 @@ unsafe extern "system" {
     pub fn Process32FirstW(snapshot: HANDLE, entry: *mut PROCESSENTRY32W) -> i32;
     pub fn Process32NextW(snapshot: HANDLE, entry: *mut PROCESSENTRY32W) -> i32;
     pub fn OpenProcess(access: u32, inherit: i32, pid: u32) -> HANDLE;
+    pub fn GetCurrentProcess() -> HANDLE;
+    pub fn SetProcessInformation(
+        process: HANDLE,
+        class: i32,
+        info: *mut c_void,
+        size: u32,
+    ) -> i32;
     pub fn SetProcessWorkingSetSize(
         process: HANDLE,
         minimum: usize,
@@ -562,6 +569,23 @@ unsafe extern "system" {
 
 pub const COINIT_APARTMENTTHREADED: u32 = 0x2;
 pub const DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2: isize = -4;
+
+/// `PROCESS_INFORMATION_CLASS::ProcessPowerThrottling` and the
+/// `PROCESS_POWER_THROTTLING_STATE` bits used by Windows efficiency mode
+/// (EcoQoS): `EXECUTION_SPEED` schedules the process on low-power cores and
+/// `IGNORE_TIMER_RESOLUTION` lets Windows drop high-resolution timer requests.
+pub const PROCESS_INFORMATION_CLASS_POWER_THROTTLING: i32 = 4;
+pub const PROCESS_POWER_THROTTLING_CURRENT_VERSION: u32 = 1;
+pub const PROCESS_POWER_THROTTLING_EXECUTION_SPEED: u32 = 0x1;
+pub const PROCESS_POWER_THROTTLING_IGNORE_TIMER_RESOLUTION: u32 = 0x4;
+
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub struct PROCESS_POWER_THROTTLING_STATE {
+    pub version: u32,
+    pub control_mask: u32,
+    pub state_mask: u32,
+}
 
 const TH32CS_SNAPPROCESS: u32 = 0x0000_0002;
 const PROCESS_SET_QUOTA: u32 = 0x0100;

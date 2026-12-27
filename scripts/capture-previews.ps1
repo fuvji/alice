@@ -2,8 +2,9 @@
 #
 # The script runs the release app in an isolated profile and download folder,
 # sizes the client area to 1280 x 800, opens the New Tab, Settings, Bookmarks,
-# a local "Field Notes" fixture (with the rounded link context menu open), the
-# downloads panel and the main menu, and saves one PNG per slide into
+# a local "Field Notes" fixture (with the rounded link context menu open), a
+# local "Aurora Study" picture page (with the rounded image context menu open),
+# the downloads panel and the main menu, and saves one PNG per slide into
 # site/previews/. Nothing outside the temp folders and site/previews/ changes.
 # Needs an interactive Windows desktop. The app starts with --menu-check, which
 # skips the single-instance guard, so the capture runs in its own profile while
@@ -109,7 +110,65 @@ main{max-width:680px;margin:0 auto;padding:56px 32px}h1{font-size:38px;font-weig
 </main></body></html>
 '@
 
-$pages = @{ "/journal" = $journalHtml; "/essay" = $essayHtml }
+$photoHtml = @'
+<!doctype html><html lang="en"><head><meta charset="utf-8"><meta name="color-scheme" content="dark"><title>Aurora Study</title><style>
+html{color-scheme:dark}
+body{margin:0;min-height:100vh;background:radial-gradient(900px 560px at 18% -10%,#232c4c 0,#11131a 60%,#0d0f14 100%);color:#f2f4f9;font-family:'Segoe UI Variable Display','Segoe UI',system-ui;font-weight:100;line-height:1.5}
+main{max-width:1060px;margin:0 auto;padding:34px 44px 0}
+.top{display:flex;align-items:baseline;justify-content:space-between;margin-bottom:18px}
+.kicker{font-size:11px;letter-spacing:.24em;text-transform:uppercase;color:#8e96ab}
+h1{font-size:26px;font-weight:100;letter-spacing:-.02em;margin:0}
+figure{margin:0;border-radius:26px;overflow:hidden;border:1px solid rgba(255,255,255,.09);box-shadow:0 40px 80px -40px rgba(0,0,0,.95)}
+figure img{display:block;width:100%;height:auto}
+figcaption{display:flex;justify-content:space-between;gap:18px;margin-top:12px;color:#8e96ab;font-size:12.5px}
+</style></head><body><main>
+<div class="top"><div class="kicker">Aurora Study &middot; Plate 04</div><h1>Northern light, kept still.</h1></div>
+<figure><img src="/art/aurora.svg" width="960" height="430" alt="Aurora Study"></figure>
+<figcaption><span>Right-click the picture: save it, copy its address or set it as your wallpaper.</span><span>Alice preview &middot; 960 &times; 430</span></figcaption>
+</main></body></html>
+'@
+
+$auroraSvg = @'
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 960 430" width="960" height="430">
+<defs>
+<linearGradient id="sky" x1="0" y1="0" x2="0" y2="1"><stop offset="0" stop-color="#070a18"/><stop offset=".55" stop-color="#0f1c3a"/><stop offset="1" stop-color="#16294f"/></linearGradient>
+<linearGradient id="g1" x1="0" y1="0" x2="1" y2="1"><stop offset="0" stop-color="#7de0c0" stop-opacity="0"/><stop offset=".45" stop-color="#7de0c0" stop-opacity=".85"/><stop offset="1" stop-color="#8b96ff" stop-opacity="0"/></linearGradient>
+<linearGradient id="g2" x1="0" y1="0" x2="1" y2="1"><stop offset="0" stop-color="#8b96ff" stop-opacity="0"/><stop offset=".5" stop-color="#a78bfa" stop-opacity=".7"/><stop offset="1" stop-color="#7de0c0" stop-opacity="0"/></linearGradient>
+<linearGradient id="g3" x1="0" y1="0" x2="1" y2="0"><stop offset="0" stop-color="#7de0c0" stop-opacity="0"/><stop offset=".5" stop-color="#b7f5df" stop-opacity=".8"/><stop offset="1" stop-color="#8b96ff" stop-opacity="0"/></linearGradient>
+<linearGradient id="hill" x1="0" y1="0" x2="0" y2="1"><stop offset="0" stop-color="#141c34"/><stop offset="1" stop-color="#080b16"/></linearGradient>
+<linearGradient id="hill2" x1="0" y1="0" x2="0" y2="1"><stop offset="0" stop-color="#0d1428"/><stop offset="1" stop-color="#05070f"/></linearGradient>
+<linearGradient id="lake" x1="0" y1="0" x2="0" y2="1"><stop offset="0" stop-color="#1b2c52" stop-opacity=".9"/><stop offset="1" stop-color="#0a1122" stop-opacity=".95"/></linearGradient>
+<radialGradient id="glow" cx=".5" cy=".5" r=".5"><stop offset="0" stop-color="#7de0c0" stop-opacity=".32"/><stop offset="1" stop-color="#7de0c0" stop-opacity="0"/></radialGradient>
+<filter id="soft" x="-20%" y="-20%" width="140%" height="140%"><feGaussianBlur stdDeviation="14"/></filter>
+<filter id="line" x="-20%" y="-20%" width="140%" height="140%"><feGaussianBlur stdDeviation="3"/></filter>
+</defs>
+<rect width="960" height="430" fill="url(#sky)"/>
+<g fill="#fff"><circle cx="70" cy="48" r="1.2" opacity=".8"/><circle cx="132" cy="96" r="1" opacity=".55"/><circle cx="210" cy="34" r="1.1" opacity=".7"/><circle cx="286" cy="72" r=".9" opacity=".5"/><circle cx="352" cy="28" r="1.3" opacity=".8"/><circle cx="430" cy="64" r="1" opacity=".55"/><circle cx="498" cy="30" r="1.1" opacity=".7"/><circle cx="564" cy="82" r=".9" opacity=".5"/><circle cx="640" cy="40" r="1.2" opacity=".8"/><circle cx="712" cy="70" r="1" opacity=".55"/><circle cx="790" cy="32" r="1.1" opacity=".7"/><circle cx="858" cy="88" r=".9" opacity=".5"/><circle cx="912" cy="46" r="1.2" opacity=".75"/><circle cx="40" cy="120" r=".9" opacity=".5"/><circle cx="904" cy="128" r="1" opacity=".55"/><circle cx="606" cy="124" r=".8" opacity=".45"/><circle cx="168" cy="150" r=".8" opacity=".4"/></g>
+<ellipse cx="480" cy="220" rx="440" ry="160" fill="url(#glow)"/>
+<g filter="url(#soft)" fill="none" stroke-linecap="round">
+<path d="M-20 190 C 140 70, 300 230, 470 120 S 760 150, 990 60" stroke="url(#g1)" stroke-width="46" opacity=".8"/>
+<path d="M-20 250 C 180 150, 360 270, 560 170 S 820 190, 990 120" stroke="url(#g2)" stroke-width="34" opacity=".7"/>
+<path d="M60 120 C 220 40, 380 170, 560 70 S 800 80, 960 10" stroke="url(#g3)" stroke-width="20" opacity=".55"/>
+</g>
+<g filter="url(#line)" fill="none" stroke-linecap="round">
+<path d="M-20 184 C 140 66, 300 226, 470 116 S 760 146, 990 56" stroke="url(#g1)" stroke-width="6" opacity=".9"/>
+<path d="M120 140 C 260 70, 420 190, 600 100 S 820 110, 960 40" stroke="url(#g3)" stroke-width="4" opacity=".8"/>
+</g>
+<path d="M0 320 L90 268 L150 296 L232 236 L310 300 L392 262 L460 304 L548 246 L632 300 L710 266 L790 312 L872 256 L960 310 L960 430 L0 430 Z" fill="url(#hill)"/>
+<path d="M0 356 L120 318 L210 342 L300 306 L390 346 L500 318 L600 350 L690 324 L800 352 L900 322 L960 344 L960 430 L0 430 Z" fill="url(#hill2)"/>
+<rect y="360" width="960" height="70" fill="url(#lake)"/>
+<g filter="url(#line)" fill="none" stroke-linecap="round" opacity=".55">
+<path d="M180 384 C 300 376, 420 392, 540 384" stroke="#7de0c0" stroke-width="4"/>
+<path d="M420 402 C 540 396, 660 410, 780 402" stroke="#8b96ff" stroke-width="4"/>
+<path d="M250 414 C 350 410, 450 420, 560 414" stroke="#7de0c0" stroke-width="3" opacity=".8"/>
+</g>
+<g fill="#060913"><polygon points="84,362 98,322 112,362"/><polygon points="82,388 98,342 114,388"/><polygon points="130,372 142,340 154,372"/><polygon points="128,394 142,356 156,394"/><polygon points="846,364 860,326 874,364"/><polygon points="844,390 860,344 876,390"/><polygon points="800,376 812,346 824,376"/><polygon points="798,396 812,360 826,396"/></g>
+<g fill="#04060d"><rect x="96" y="386" width="4" height="44"/><rect x="140" y="392" width="4" height="38"/><rect x="858" y="388" width="4" height="42"/><rect x="810" y="394" width="4" height="36"/></g>
+</svg>
+'@
+
+$pages = @{ "/journal" = $journalHtml; "/essay" = $essayHtml; "/photo" = $photoHtml }
+$images = @{ "/art/aurora.svg" = $auroraSvg }
 $files = @{
     "/files/field-notes.pdf" = @{ Name = "field-notes.pdf"; Type = "application/pdf"; Body = [System.Text.Encoding]::ASCII.GetBytes("%PDF-1.4`n% Alice field notes preview`n") }
     "/files/aurora-theme.json" = @{ Name = "aurora-theme.json"; Type = "application/json"; Body = [System.Text.Encoding]::UTF8.GetBytes("{`"name`":`"Aurora`",`"accent`":`"#8b96ff`"}`n") }
@@ -128,6 +187,8 @@ $handler = {
     $script:hits[$path] = [int]$script:hits[$path] + 1
     if ($pages.ContainsKey($path)) {
         Send-AliceHttpResponse -Request $request -ContentType "text/html; charset=utf-8" -Body $pages[$path]
+    } elseif ($images.ContainsKey($path)) {
+        Send-AliceHttpResponse -Request $request -ContentType "image/svg+xml" -Body $images[$path]
     } elseif ($files.ContainsKey($path)) {
         $entry = $files[$path]
         $body = $entry.Body
@@ -305,9 +366,11 @@ function Set-Address([IntPtr]$Main, [string]$Text) {
     if ($edit -eq [IntPtr]::Zero) { throw "address edit not found" }
     $null = [PreviewNative]::SendMessage($edit, 0x000C, [IntPtr]::Zero, $Text)
     Start-Sleep -Milliseconds 70
-    [PreviewNative]::keybd_event(0x0D, 0, 0, [UIntPtr]::Zero)
-    Start-Sleep -Milliseconds 35
-    [PreviewNative]::keybd_event(0x0D, 0, 2, [UIntPtr]::Zero)
+    # Post Enter straight to the address edit (WM_KEYDOWN, VK_RETURN): the
+    # click gives it focus for a person, and the posted key reaches the same
+    # navigate_from_edit path even when another window takes the foreground
+    # during a long capture.
+    $null = [PreviewNative]::PostMessage($edit, 0x0100, [IntPtr]0x0D, [IntPtr]::Zero)
     Start-Sleep -Milliseconds 90
 }
 
@@ -382,6 +445,25 @@ try {
     Pump 250
     if (-not (Test-OurForeground $app.Id)) { throw "another window took the foreground before browsing.png" }
     Save-ClientShot $main "browsing.png"
+    Tap-Escape
+    Start-Sleep -Milliseconds 250
+
+    # Aurora Study: a plain <img> with no link, so the rounded menu shows the
+    # four image rows (Open image, Save image, Set as desktop wallpaper, Copy
+    # image address; 233 px at 96 DPI). At the 90% page zoom the picture fills
+    # client x 203..1078, y 112..504; right-click at (500, 330) is inside it.
+    Set-Address $main "$base/photo"
+    if (-not (Wait-Hit "/photo" 1 12000)) { throw "the photo fixture did not load" }
+    $null = Wait-Hit "/art/aurora.svg" 1 8000
+    Pump 1000
+    if (-not (Focus-Main $main)) { throw "Alice did not come to the foreground" }
+    Click-Client $main 500 330 -Right
+    $pictureMenu = Wait-Window "AliceContextWindow" $app.Id 3000
+    if ($pictureMenu -eq [IntPtr]::Zero) { throw "the image context menu did not open" }
+    if (-not (Wait-Log $logPath "context menu . shown . \d+x233" 1 3000)) { throw "the image menu did not show four image rows" }
+    Pump 250
+    if (-not (Test-OurForeground $app.Id)) { throw "another window took the foreground before picture.png" }
+    Save-ClientShot $main "picture.png"
     Tap-Escape
     Start-Sleep -Milliseconds 250
 

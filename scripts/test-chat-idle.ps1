@@ -21,6 +21,23 @@ public static class ChatIdleNative {
     [DllImport("user32.dll")] public static extern bool IsIconic(IntPtr hWnd);
     [DllImport("user32.dll")] public static extern IntPtr GetForegroundWindow();
 }
+public static class ChatEnergy {
+    [StructLayout(LayoutKind.Sequential)] struct State { public uint Version, Control, Flags; }
+    [DllImport("kernel32.dll")] static extern IntPtr OpenProcess(uint access, bool inherit, int pid);
+    // The kernel answers the 12-byte EcoQoS state through
+    // NtQueryInformationProcess class 77 (ProcessPowerThrottlingState).
+    [DllImport("ntdll.dll")] static extern int NtQueryInformationProcess(IntPtr process, int cls, out State info, int size, out int len);
+    [DllImport("kernel32.dll")] static extern bool CloseHandle(IntPtr handle);
+    public static int Flags(int pid) {
+        IntPtr h = OpenProcess(0x0400, false, pid);
+        if (h == IntPtr.Zero) return -1;
+        try {
+            State s; int len;
+            int status = NtQueryInformationProcess(h, 77, out s, Marshal.SizeOf(typeof(State)), out len);
+            return status == 0 ? (int)s.Flags : -1;
+        } finally { CloseHandle(h); }
+    }
+}
 public static class ChatFocusKeeper {
     [DllImport("user32.dll")] static extern bool SetForegroundWindow(IntPtr hWnd);
     [DllImport("user32.dll")] static extern bool BringWindowToTop(IntPtr hWnd);
@@ -214,6 +231,10 @@ try {
     $checks.Add(@{ Name = "moderate idle never entered full rest or trimmed"; Ok = ($moderated -and $segment -notmatch "session resting" -and $segment -notmatch "rest trim") })
     $checks.Add(@{ Name = "moderate idle never suspended or released the chat tab"; Ok = ($moderated -and $segment -notmatch "tab 1 sleeping" -and $segment -notmatch "tab 1 released") })
     $checks.Add(@{ Name = "chat page kept ticking in moderate idle"; Ok = ($moderated -and $holdTicks -ge 10) })
+    # Efficiency mode (EcoQoS) speed throttling only: timer resolution stays
+    # untouched, so the chat socket and page timers answer as before.
+    $modFlags = [ChatEnergy]::Flags($app.Id)
+    $checks.Add(@{ Name = "moderate idle used efficiency mode without ignoring timers"; Ok = ($moderated -and $modFlags -eq 1 -and $segment -match "energy efficiency . moderate") })
     Write-Output ("info  moderate hold ticks=" + $holdTicks)
 
     # Restore: the session wakes at once and the same page stays connected.
@@ -240,6 +261,8 @@ try {
     $checks.Add(@{ Name = "returning woke the session from moderate idle"; Ok = ($woke -and $wakeSeg -match "session awake") })
     $checks.Add(@{ Name = "chat tab never reloaded and the socket stayed open"; Ok = ($pageLoadsAfter -eq $pageLoadsBefore -and $events -notmatch "/event\?ws=(closed|error)") })
     $checks.Add(@{ Name = "page counter continued after return"; Ok = ($script:ticks.Count -gt $wakeTicks) })
+    $wakeFlags = [ChatEnergy]::Flags($app.Id)
+    $checks.Add(@{ Name = "returning cleared efficiency mode and kept the chat connected"; Ok = ($woke -and $wakeFlags -eq 0 -and $wakeSeg -match "energy normal" -and $pageLoadsAfter -eq $pageLoadsBefore) })
 
     foreach ($check in $checks) {
         if ($check.Ok) { Write-Output ("PASS  " + $check.Name) }
