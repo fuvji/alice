@@ -589,22 +589,24 @@ pub struct PROCESS_POWER_THROTTLING_STATE {
 
 const TH32CS_SNAPPROCESS: u32 = 0x0000_0002;
 const PROCESS_SET_QUOTA: u32 = 0x0100;
+const PROCESS_SET_INFORMATION: u32 = 0x0200;
 const PROCESS_QUERY_INFORMATION: u32 = 0x0400;
 
-/// Trim the working set of this process and every descendant (the WebView2
-/// browser, renderer and helper processes). Pages move out of physical RAM
-/// while their committed data stays valid; they fault back in on wake.
-pub unsafe fn trim_process_tree(root_pid: u32) -> usize {
+/// Running descendants of `root_pid` (the WebView2 browser, renderer, GPU,
+/// utility and crashpad helper processes), from one Toolhelp snapshot.
+pub unsafe fn descendant_pids(root_pid: u32) -> Vec<u32> {
     let snapshot = unsafe { CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0) };
     if snapshot.is_null() || snapshot == (-1isize) as HANDLE {
-        return 0;
+        return Vec::new();
     }
     let mut pairs: Vec<(u32, u32)> = Vec::with_capacity(256);
     let mut entry: PROCESSENTRY32W = unsafe { std::mem::zeroed() };
     entry.dw_size = std::mem::size_of::<PROCESSENTRY32W>() as u32;
     if unsafe { Process32FirstW(snapshot, &mut entry) } != 0 {
         loop {
-            pairs.push((entry.th32_process_id, entry.th32_parent_process_id));
+            if entry.th32_process_id != root_pid {
+                pairs.push((entry.th32_process_id, entry.th32_parent_process_id));
+            }
             if unsafe { Process32NextW(snapshot, &mut entry) } == 0 {
                 break;
             }
@@ -622,8 +624,56 @@ pub unsafe fn trim_process_tree(root_pid: u32) -> usize {
             }
         }
     }
+    selected.remove(0);
+    selected
+}
+
+/// Ask Windows for an efficiency-mode (EcoQoS) state on one process handle.
+/// `control_mask` covers both bits, so a zero `state_mask` returns the process
+/// to normal speed.
+pub unsafe fn set_power_throttling(process: HANDLE, state_mask: u32) -> bool {
+    let info = PROCESS_POWER_THROTTLING_STATE {
+        version: PROCESS_POWER_THROTTLING_CURRENT_VERSION,
+        control_mask: PROCESS_POWER_THROTTLING_EXECUTION_SPEED
+            | PROCESS_POWER_THROTTLING_IGNORE_TIMER_RESOLUTION,
+        state_mask,
+    };
+    (unsafe {
+        SetProcessInformation(
+            process,
+            PROCESS_INFORMATION_CLASS_POWER_THROTTLING,
+            &info as *const PROCESS_POWER_THROTTLING_STATE as *mut c_void,
+            std::mem::size_of::<PROCESS_POWER_THROTTLING_STATE>() as u32,
+        )
+    }) != 0
+}
+
+/// Apply an efficiency-mode state to every descendant of `root_pid`, so the
+/// whole app tree (Alice's WebView2 processes) runs at the same power level.
+/// Returns how many child processes accepted the state.
+pub unsafe fn set_tree_power_throttling(root_pid: u32, state_mask: u32) -> usize {
+    let mut applied = 0usize;
+    for pid in unsafe { descendant_pids(root_pid) } {
+        let handle = unsafe { OpenProcess(PROCESS_SET_INFORMATION, 0, pid) };
+        if handle.is_null() {
+            continue;
+        }
+        if unsafe { set_power_throttling(handle, state_mask) } {
+            applied += 1;
+        }
+        unsafe { CloseHandle(handle) };
+    }
+    applied
+}
+
+/// Trim the working set of this process and every descendant (the WebView2
+/// browser, renderer and helper processes). Pages move out of physical RAM
+/// while their committed data stays valid; they fault back in on wake.
+pub unsafe fn trim_process_tree(root_pid: u32) -> usize {
+    let mut pids = vec![root_pid];
+    pids.extend(unsafe { descendant_pids(root_pid) });
     let mut trimmed = 0usize;
-    for pid in selected {
+    for pid in pids {
         let handle = unsafe { OpenProcess(PROCESS_SET_QUOTA | PROCESS_QUERY_INFORMATION, 0, pid) };
         if handle.is_null() {
             continue;

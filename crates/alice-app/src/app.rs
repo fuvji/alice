@@ -101,6 +101,9 @@ const REST_TICK_MS: u32 = 2_000;
 /// Moderate idle (a chat tab holds a live socket) stays at 1 Hz, so probes
 /// still run every 2 s and Discord answers as before.
 const MODERATE_TICK_MS: u32 = 1_000;
+/// While resting or in moderate idle, rescan the process tree this often so
+/// WebView2 helper processes that start later also get efficiency mode.
+const ENERGY_RESCAN_MS: u64 = 5_000;
 const SLEEP_FOREGROUND_MS: u64 = 8_000;
 const SLEEP_BACKGROUND_MS: u64 = 0;
 /// A hidden tab that stays asleep this long releases its WebView2 view and
@@ -395,9 +398,12 @@ struct App {
     resting_since: Option<u64>,
     /// Working sets were trimmed after every tab suspended in this rest.
     rest_trimmed: bool,
-    /// Windows power state of the process: normal, or efficiency mode (EcoQoS)
-    /// during moderate idle and full rest.
+    /// Windows power state of the app tree: normal, or efficiency mode
+    /// (EcoQoS) during moderate idle and full rest.
     energy: Energy,
+    /// Tick of the last process-tree energy sweep, so helper processes that
+    /// start later also get the current state.
+    energy_scan_at: u64,
     /// Current idle timer period in milliseconds, so the timer is retimed
     /// only when the governor's pace changes.
     idle_ms: u32,
@@ -822,6 +828,7 @@ pub fn run() {
             resting_since: None,
             rest_trimmed: false,
             energy: Energy::Awake,
+            energy_scan_at: 0,
             idle_ms: IDLE_TICK_MS,
             media_probe_last: 0,
             auto_update: false,
@@ -4880,32 +4887,40 @@ impl Energy {
     }
 }
 
-/// Ask Windows for efficiency mode (EcoQoS) or normal speed. A failed call
-/// leaves the session at normal speed and logs it once per change.
+/// Ask Windows for efficiency mode (EcoQoS) or normal speed, for Alice and
+/// every WebView2 child process. A failed call leaves Alice at normal speed
+/// and logs it once per change.
 unsafe fn apply_energy(app: &mut App, state: Energy) {
     if app.energy == state {
         return;
     }
     app.energy = state;
-    let info = PROCESS_POWER_THROTTLING_STATE {
-        version: PROCESS_POWER_THROTTLING_CURRENT_VERSION,
-        control_mask: PROCESS_POWER_THROTTLING_EXECUTION_SPEED
-            | PROCESS_POWER_THROTTLING_IGNORE_TIMER_RESOLUTION,
-        state_mask: state.flags(),
-    };
-    let ok = unsafe {
-        SetProcessInformation(
-            GetCurrentProcess(),
-            PROCESS_INFORMATION_CLASS_POWER_THROTTLING,
-            &info as *const PROCESS_POWER_THROTTLING_STATE as *mut c_void,
-            std::mem::size_of::<PROCESS_POWER_THROTTLING_STATE>() as u32,
-        )
-    } != 0;
-    if ok {
+    if unsafe { set_power_throttling(GetCurrentProcess(), state.flags()) } {
         log(&format!("energy {}", state.label()));
     } else {
         log("energy mode unavailable");
     }
+    unsafe { apply_energy_tree(app, state, true) };
+}
+
+/// Give every descendant process the current energy state. Awake clears both
+/// bits on the whole tree; rest and moderate set them. With `announce`, log
+/// how many child processes accepted the state.
+unsafe fn apply_energy_tree(app: &mut App, state: Energy, announce: bool) {
+    let applied = unsafe { set_tree_power_throttling(std::process::id(), state.flags()) };
+    if announce && applied > 0 {
+        let kind = if state == Energy::Awake {
+            "normal"
+        } else {
+            "efficiency"
+        };
+        log(&format!("energy tree · {applied} processes · {kind}"));
+    }
+    app.energy_scan_at = if state == Energy::Awake {
+        0
+    } else {
+        GetTickCount64()
+    };
 }
 
 /// Idle timer period for the current governor state. A quiet foreground
@@ -5195,6 +5210,12 @@ unsafe fn idle_tick(app: &mut App) {
             app.rest_trimmed = true;
             log(&format!("rest trim · {trimmed} processes"));
         }
+    }
+    if app.energy != Energy::Awake
+        && now.saturating_sub(app.energy_scan_at) >= ENERGY_RESCAN_MS
+    {
+        let state = app.energy;
+        unsafe { apply_energy_tree(app, state, false) };
     }
     unsafe { sync_idle_timer(app) };
 }
