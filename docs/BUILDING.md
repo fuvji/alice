@@ -2,7 +2,7 @@
 
 ## Requirements
 
-- Rust stable (tested 1.100.1) with `cargo`.
+- Rust stable (tested 1.100.1 and 1.101.0) with `cargo`.
 - Windows: Win32 + WebView2 Runtime (Windows 10/11) for `alice-app`; Inno Setup 6 (`ISCC.exe`) only for `Alice-Setup.exe`.
 - macOS/Linux: builds `alice-core` and `alice` (CLI + native window); `alice-app` compiles as a stub.
 
