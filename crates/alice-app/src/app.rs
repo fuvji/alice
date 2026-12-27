@@ -284,8 +284,8 @@ struct Tab {
     media_probe_playing: u32,
     /// Summed open WebSockets reported by all answers of this probe.
     media_probe_live: u32,
-    /// Zoom factor remembered across tab switches and view rebuilds.
-    zoom: f64,
+    /// Zoom state remembered across tab switches and view rebuilds.
+    zoom: TabZoom,
     /// WebView2 id of the registered YouTube ad script, empty when none.
     ad_script_id: String,
     /// Increments for every new controller so late callbacks cannot attach an
@@ -777,38 +777,8 @@ pub fn run() {
             drag_bookmark: None,
             hover_new_tab: false,
             // Compact browser type: 13 px Segoe UI at thin weight (100).
-            font_ui: CreateFontW(
-                -sc(dpi, 13),
-                0,
-                0,
-                0,
-                UI_FONT_WEIGHT,
-                0,
-                0,
-                0,
-                DEFAULT_CHARSET,
-                0,
-                0,
-                CLEARTYPE_QUALITY,
-                DEFAULT_PITCH | FF_DONTCARE,
-                face_ui.as_ptr(),
-            ),
-            font_small: CreateFontW(
-                -sc(dpi, 11),
-                0,
-                0,
-                0,
-                UI_FONT_WEIGHT,
-                0,
-                0,
-                0,
-                DEFAULT_CHARSET,
-                0,
-                0,
-                CLEARTYPE_QUALITY,
-                DEFAULT_PITCH | FF_DONTCARE,
-                face_ui.as_ptr(),
-            ),
+            font_ui: unsafe { ui_font(&face_ui, dpi, 13) },
+            font_small: unsafe { ui_font(&face_ui, dpi, 11) },
             brush_bg,
             brush_bar: CreateSolidBrush(BAR),
             brush_button: CreateSolidBrush(BUTTON_BG),
@@ -2149,9 +2119,9 @@ unsafe fn zoom_control(app: &mut App, direction: i32) {
     let Some(index) = active_index(app) else {
         return;
     };
-    let before = app.tabs[index].zoom;
+    let before = app.tabs[index].zoom.web;
     unsafe { zoom_active(app, direction) };
-    let after = app.tabs[index].zoom;
+    let after = app.tabs[index].zoom.web;
     if (after - before).abs() > 0.0001 {
         app.default_zoom = after;
         save_preferences(app.settings, app.bookmarks_bar, after);
@@ -2159,8 +2129,8 @@ unsafe fn zoom_control(app: &mut App, direction: i32) {
     }
 }
 
-/// Change the active tab zoom: +1 zooms in, -1 zooms out, 0 resets to the
-/// 90% default.
+/// Change the active tab zoom: +1 zooms in, -1 zooms out, 0 resets (to 100%
+/// on an internal page, to the 90% default on a web page).
 /// The new factor is stored on the tab only when the controller accepts it,
 /// so a rebuilt view keeps it, and the toolbar is laid out again because the
 /// zoom pill can appear or disappear.
@@ -2169,7 +2139,14 @@ unsafe fn zoom_active(app: &mut App, direction: i32) {
         return;
     };
     let current = unsafe { active_zoom(app) };
-    let target = zoom_step(current, direction);
+    let mut zoom = app.tabs[index].zoom;
+    let target = if direction == 0 {
+        zoom.reset()
+    } else {
+        let target = zoom_step(current, direction);
+        zoom.zoom_to(target);
+        target
+    };
     if (target - current).abs() < 0.0001 {
         return;
     }
@@ -2178,7 +2155,7 @@ unsafe fn zoom_active(app: &mut App, direction: i32) {
         log(&format!("tab {} zoom change failed", app.tabs[index].id));
         return;
     }
-    app.tabs[index].zoom = target;
+    app.tabs[index].zoom = zoom;
     app.zoom_until = unsafe { GetTickCount64() } + ZOOM_SHOW_MS;
     log(&format!(
         "tab {} zoom {}%",
@@ -2200,24 +2177,15 @@ unsafe fn sync_zoom(app: &mut App, tag: usize) {
         return;
     }
     let live = webview2::controller_zoom(controller);
-    let old = app.tabs[index].zoom;
-    if (live - old).abs() <= 0.0001 {
-        return;
-    }
-    // Alice's own pages always render at 100% for sharp type and icons. When
-    // the live factor moves from the stored web zoom to 1.0 for an internal
-    // page, that was this override and not a zoom the user asked for: keep
-    // the tab's web zoom for the next site.
-    if old != 1.0
-        && zoom_for_page(old, &app.tabs[index].url) == 1.0
-        && (live - 1.0).abs() <= 0.0001
-    {
+    // A live factor that matches what the tab shows is no user change: it is
+    // Alice's own pin of an internal page at 100%, so the tab keeps its web
+    // zoom for the next site.
+    if app.tabs[index].zoom.note_live(live) == ZoomNote::Same {
         if active_index(app) == Some(index) {
             unsafe { layout(app) };
         }
         return;
     }
-    app.tabs[index].zoom = live;
     if active_index(app) == Some(index) {
         app.zoom_until = unsafe { GetTickCount64() } + ZOOM_SHOW_MS;
         log(&format!(
@@ -2670,29 +2638,105 @@ unsafe fn paint_zoom_stepper(
 /// next standard level above or below, so repeated steps always feel the same.
 /// At the ends of the range (25% or 500% from the web view) a step that would
 /// reverse direction leaves the zoom unchanged.
-/// Zoom a page should show at right now. Alice's own `alice:` pages (New Tab,
+/// Result of comparing a live controller zoom with the zoom a tab shows.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum ZoomNote {
+    /// The live factor is what the tab already shows (a pin or no change).
+    Same,
+    /// A zoom made inside the page (Ctrl+wheel) and stored on the tab.
+    User,
+}
+
+/// Per-tab zoom. Web pages show `web`. Alice's own `alice:` pages (New Tab,
 /// Settings, Bookmarks, Downloads, the blocked page) are laid out for 100%
-/// rendering so ClearType type and vector icons stay on the pixel grid; web
-/// pages use the tab's own zoom.
-fn zoom_for_page(tab_zoom: f64, url: &str) -> f64 {
-    if url.starts_with("alice:") {
-        1.0
-    } else {
-        tab_zoom
+/// rendering so ClearType type and vector icons stay on the pixel grid: they
+/// show `pinned` 100% while `web` is the untouched 90% default, and a
+/// remembered or chosen zoom other than the default applies to every page.
+#[derive(Clone, Copy, Debug)]
+struct TabZoom {
+    /// Zoom for web pages: the remembered default, toolbar zoom or Ctrl+wheel.
+    web: f64,
+    /// Fixed zoom of the internal page on screen while `web` waits for the
+    /// next web page.
+    pinned: Option<f64>,
+    /// The page on screen is an internal `alice:` page.
+    internal: bool,
+}
+
+impl TabZoom {
+    fn new(web: f64) -> Self {
+        Self {
+            web,
+            pinned: None,
+            internal: false,
+        }
+    }
+
+    /// Zoom the page on screen shows right now.
+    fn shown(&self) -> f64 {
+        self.pinned.unwrap_or(self.web)
+    }
+
+    /// Factor the page at `internal` needs now, and move the state to it.
+    fn show_page(&mut self, internal: bool) -> f64 {
+        if internal {
+            // Pin only when coming from a web page at the untouched default,
+            // so a refresh or reload of an internal page keeps the zoom the
+            // user chose there.
+            if !self.internal
+                && self.pinned.is_none()
+                && (self.web - DEFAULT_ZOOM).abs() <= 0.0001
+            {
+                self.pinned = Some(1.0);
+            }
+        } else {
+            self.pinned = None;
+        }
+        self.internal = internal;
+        self.shown()
+    }
+
+    /// Store a zoom the user stepped to; the page shows it from now on.
+    fn zoom_to(&mut self, zoom: f64) {
+        self.web = zoom;
+        self.pinned = None;
+    }
+
+    /// Reset (Ctrl+0, the zoom pill percentage or the menu stepper). An
+    /// internal page returns to 100% and leaves the web zoom at the default.
+    fn reset(&mut self) -> f64 {
+        self.web = DEFAULT_ZOOM;
+        if self.internal {
+            self.pinned = Some(1.0);
+            1.0
+        } else {
+            self.pinned = None;
+            DEFAULT_ZOOM
+        }
+    }
+
+    /// Reconcile a live ZoomFactorChanged value with the state.
+    fn note_live(&mut self, live: f64) -> ZoomNote {
+        if (live - self.shown()).abs() <= 0.0001 {
+            return ZoomNote::Same;
+        }
+        self.web = live;
+        self.pinned = None;
+        ZoomNote::User
     }
 }
 
 /// Bring a live controller to the zoom its current page needs. A controller
 /// already at the wanted factor is left alone, so no ZoomFactorChanged event
 /// is raised for an ordinary navigation.
-unsafe fn apply_tab_zoom(app: &App, index: usize, url: &str) {
-    let Some(tab) = app.tabs.get(index) else {
+unsafe fn apply_tab_zoom(app: &mut App, index: usize, url: &str) {
+    let Some(tab) = app.tabs.get_mut(index) else {
         return;
     };
+    let want = tab.zoom.show_page(url.starts_with("alice:"));
     if tab.controller.is_null() {
         return;
     }
-    let want = zoom_for_page(tab.zoom, url);
     let live = webview2::controller_zoom(tab.controller);
     if (live - want).abs() > 0.0001 {
         webview2::controller_put_zoom(tab.controller, want);
@@ -2728,7 +2772,7 @@ unsafe fn active_zoom(app: &App) -> f64 {
     };
     let tab = &app.tabs[index];
     if tab.controller.is_null() {
-        tab.zoom
+        tab.zoom.shown()
     } else {
         webview2::controller_zoom(tab.controller)
     }
@@ -3443,20 +3487,7 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, w: WPARAM, l: LPARAM) ->
                 // favicons for the new DPI and take the suggested window rect.
                 if !APP.is_null() {
                     let app = app();
-                    let dpi = (w & 0xffff) as u32;
-                    if dpi >= 96 && dpi != app.dpi {
-                        apply_dpi(app, dpi);
-                        let icon_path = ensure_icon();
-                        apply_window_icons(app.hwnd, icon_path.as_deref());
-                        // Cached favicons are HICONs for the old pixel size;
-                        // reload the same cached ICO files for the new size.
-                        for (_, icon) in app.favicons.drain() {
-                            if !icon.is_null() {
-                                DestroyIcon(icon);
-                            }
-                        }
-                        bookmark_ui::refresh_favicons(app);
-                    }
+                    rebuild_for_dpi(app, (w & 0xffff) as u32);
                     let suggested = l as *const RECT;
                     if !suggested.is_null() {
                         let rect = *suggested;
@@ -4109,7 +4140,7 @@ unsafe fn new_tab_ex(
         media_probe_count: 0,
         media_probe_playing: 0,
         media_probe_live: 0,
-        zoom: app.default_zoom,
+        zoom: TabZoom::new(app.default_zoom),
         ad_script_id: String::new(),
         ad_script_gen: 0,
         ad_reload_pending: false,
@@ -4626,7 +4657,9 @@ unsafe fn release_tab_view(tab: &mut Tab) {
     clear_tab_frames(tab);
     if !tab.controller.is_null() {
         // Keep the live zoom (including Ctrl+wheel changes) for the rebuild.
-        tab.zoom = webview2::controller_zoom(tab.controller);
+        // On a pinned internal page this leaves the tab's web zoom alone.
+        let live = webview2::controller_zoom(tab.controller);
+        let _ = tab.zoom.note_live(live);
         webview2::controller_close(tab.controller);
     }
     if !tab.core.is_null() {
@@ -6374,31 +6407,31 @@ fn window_icon_sizes() -> (i32, i32) {
 }
 
 /// Load the window icons for the current system DPI and hand them to Windows.
+/// An icon replaced by `WM_SETICON` is destroyed: the window does not own it.
 unsafe fn apply_window_icons(hwnd: HWND, path: Option<&std::path::Path>) {
     let (big, small) = window_icon_sizes();
     let icon_big = unsafe { load_icon(path, big) };
     let icon_small = unsafe { load_icon(path, small) };
     unsafe {
         if !icon_big.is_null() {
-            SendMessageW(hwnd, WM_SETICON, ICON_BIG, icon_big as isize);
+            let old = SendMessageW(hwnd, WM_SETICON, ICON_BIG, icon_big as isize);
+            if old != 0 {
+                DestroyIcon(old as HICON);
+            }
         }
         if !icon_small.is_null() {
-            SendMessageW(hwnd, WM_SETICON, ICON_SMALL, icon_small as isize);
+            let old = SendMessageW(hwnd, WM_SETICON, ICON_SMALL, icon_small as isize);
+            if old != 0 {
+                DestroyIcon(old as HICON);
+            }
         }
     }
 }
 
-/// Rebuild the UI fonts for a new DPI with rounded pixel heights, so 11 px
-/// text at 125% is 14 px instead of being cut to 13. The address edit gets
-/// the new font immediately.
-unsafe fn apply_dpi(app: &mut App, dpi: u32) {
-    let dpi = dpi.max(96);
-    if dpi == app.dpi {
-        return;
-    }
-    app.dpi = dpi;
-    let face = wide("Segoe UI");
-    let make = |px: i32| unsafe {
+/// Create a chrome font at a DPI-scaled, pixel-rounded height with the thin
+/// weight, so 11 px text at 125% is 14 px instead of being cut to 13.
+unsafe fn ui_font(face: &[u16], dpi: u32, px: i32) -> HFONT {
+    unsafe {
         CreateFontW(
             -sc(dpi, px),
             0,
@@ -6415,8 +6448,15 @@ unsafe fn apply_dpi(app: &mut App, dpi: u32) {
             DEFAULT_PITCH | FF_DONTCARE,
             face.as_ptr(),
         )
-    };
-    let new_ui = make(13);
+    }
+}
+
+/// Rebuild the UI fonts for a new DPI. The address edit gets the new font
+/// immediately.
+unsafe fn apply_dpi(app: &mut App, dpi: u32) {
+    app.dpi = dpi;
+    let face = wide("Segoe UI");
+    let new_ui = unsafe { ui_font(&face, dpi, 13) };
     if !new_ui.is_null() {
         let old = app.font_ui;
         app.font_ui = new_ui;
@@ -6427,7 +6467,7 @@ unsafe fn apply_dpi(app: &mut App, dpi: u32) {
             unsafe { DeleteObject(old as *mut c_void) };
         }
     }
-    let new_small = make(11);
+    let new_small = unsafe { ui_font(&face, dpi, 11) };
     if !new_small.is_null() {
         let old = app.font_small;
         app.font_small = new_small;
@@ -6435,6 +6475,26 @@ unsafe fn apply_dpi(app: &mut App, dpi: u32) {
             unsafe { DeleteObject(old as *mut c_void) };
         }
     }
+}
+
+/// Rebuild everything measured in pixels for a new window DPI: fonts, the
+/// window icons and the cached favicons. A DPI below 96 or the current DPI
+/// leaves the window alone.
+unsafe fn rebuild_for_dpi(app: &mut App, dpi: u32) {
+    if dpi < 96 || dpi == app.dpi {
+        return;
+    }
+    unsafe { apply_dpi(app, dpi) };
+    let icon_path = ensure_icon();
+    unsafe { apply_window_icons(app.hwnd, icon_path.as_deref()) };
+    // Cached favicons are HICONs for the old pixel size; reload the same
+    // cached ICO files for the new size.
+    for (_, icon) in app.favicons.drain() {
+        if !icon.is_null() {
+            unsafe { DestroyIcon(icon) };
+        }
+    }
+    bookmark_ui::refresh_favicons(app);
 }
 
 fn ensure_loader() -> Option<PathBuf> {
@@ -6620,10 +6680,8 @@ unsafe extern "system" fn controller_created(
 
         // Restore the zoom the tab's page needs on a new or rebuilt
         // controller; Alice's own pages stay at 100%.
-        let zoom = zoom_for_page(app.tabs[index].zoom, &app.tabs[index].url);
-        if (zoom - 1.0).abs() > 0.0001 {
-            webview2::controller_put_zoom(controller, zoom);
-        }
+        let url = app.tabs[index].url.clone();
+        apply_tab_zoom(app, index, &url);
 
         // A tab opened by NewWindowRequested: hand this fresh view to the
         // engine before document scripts and the request filter are added, so
@@ -7344,7 +7402,7 @@ mod tests {
             media_probe_count: 0,
             media_probe_playing: 0,
             media_probe_live: 0,
-            zoom: 1.0,
+            zoom: TabZoom::new(1.0),
             ad_script_id: String::new(),
             ad_script_gen: 0,
             ad_reload_pending: false,
@@ -7755,16 +7813,58 @@ mod tests {
 
     #[test]
     fn internal_pages_render_at_full_zoom_and_metrics_round_to_pixels() {
-        assert_eq!(zoom_for_page(0.9, "alice:newtab"), 1.0);
-        assert_eq!(zoom_for_page(0.9, "alice:settings"), 1.0);
-        assert_eq!(zoom_for_page(0.9, "alice:bookmarks"), 1.0);
-        assert_eq!(zoom_for_page(0.9, "alice:downloads"), 1.0);
-        assert_eq!(zoom_for_page(0.9, "https://example.com/"), 0.9);
-        assert_eq!(zoom_for_page(1.25, "http://127.0.0.1/"), 1.25);
+        let mut default = TabZoom::new(DEFAULT_ZOOM);
+        assert_eq!(default.show_page(true), 1.0);
+        assert_eq!(default.web, DEFAULT_ZOOM);
+        assert_eq!(default.show_page(true), 1.0);
+        assert_eq!(default.show_page(false), DEFAULT_ZOOM);
+        let mut remembered = TabZoom::new(1.25);
+        assert_eq!(remembered.show_page(false), 1.25);
+        assert_eq!(remembered.show_page(true), 1.25);
         assert_eq!(sc(96, 13), 13);
         assert_eq!(sc(120, 11), 14);
         assert_eq!(sc(120, 15), 19);
         assert_eq!(sc(144, 13), 20);
+    }
+
+    #[test]
+    fn tab_zoom_keeps_web_zoom_on_blocked_pages_and_resets_internal_pages_to_full() {
+        // Default zoom: internal pages pin 100%, the blocked page and web
+        // pages keep the tab's 90% web zoom, and a released view keeps it too.
+        let mut z = TabZoom::new(DEFAULT_ZOOM);
+        assert_eq!(z.show_page(true), 1.0);
+        assert_eq!(z.note_live(1.0), ZoomNote::Same);
+        assert_eq!(z.web, DEFAULT_ZOOM);
+        assert_eq!(z.show_page(false), DEFAULT_ZOOM);
+        assert_eq!(z.show_page(true), 1.0);
+        assert_eq!(z.reset(), 1.0);
+        assert_eq!(z.web, DEFAULT_ZOOM);
+        // Ctrl+wheel on an internal page becomes that page's zoom and stays
+        // through an internal refresh until it is reset.
+        let mut z = TabZoom::new(DEFAULT_ZOOM);
+        z.show_page(true);
+        assert_eq!(z.note_live(1.1), ZoomNote::User);
+        assert_eq!(z.web, 1.1);
+        assert_eq!(z.shown(), 1.1);
+        assert_eq!(z.show_page(true), 1.1);
+        assert_eq!(z.reset(), 1.0);
+        assert_eq!(z.web, DEFAULT_ZOOM);
+        // Zooming out on the pinned page is not undone by a refresh.
+        let mut z = TabZoom::new(DEFAULT_ZOOM);
+        z.show_page(true);
+        z.zoom_to(DEFAULT_ZOOM);
+        assert_eq!(z.show_page(true), DEFAULT_ZOOM);
+        assert_eq!(z.show_page(false), DEFAULT_ZOOM);
+        // A remembered zoom other than the default applies to internal pages;
+        // reset returns the tab to 100% on an internal page and 90% on the web.
+        let mut z = TabZoom::new(1.25);
+        assert_eq!(z.show_page(true), 1.25);
+        assert_eq!(z.reset(), 1.0);
+        assert_eq!(z.web, DEFAULT_ZOOM);
+        let mut z = TabZoom::new(1.25);
+        z.show_page(false);
+        assert_eq!(z.reset(), DEFAULT_ZOOM);
+        assert_eq!(z.shown(), DEFAULT_ZOOM);
     }
 
     #[test]
