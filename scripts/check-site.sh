@@ -17,7 +17,7 @@ fail() { echo "site asset check failed: $1"; exit 1; }
 
 grep -q 'rel="icon" href="favicon.svg"' "$html" || fail "favicon link"
 grep -q 'rel="canonical" href="https://fuvji.github.io/alice/"' "$html" || fail "canonical link"
-grep -q 'Built by <a href="https://github.com/epufk"' "$html" || fail "author credit"
+grep -Eq 'Built by <a [^>]*href="https://github\.com/epufk"[^>]*>@epufk</a>' "$html" || fail "author credit"
 grep -q 'property="og:image" content="https://fuvji.github.io/alice/preview.png"' "$html" || fail "og:image"
 grep -q 'property="og:image:width" content="1200"' "$html" || fail "og:image:width"
 grep -q 'property="og:image:height" content="630"' "$html" || fail "og:image:height"
