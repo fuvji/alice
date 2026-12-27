@@ -624,8 +624,7 @@ pub unsafe fn descendant_pids(root_pid: u32) -> Vec<u32> {
             }
         }
     }
-    selected.remove(0);
-    selected
+    selected.split_off(1)
 }
 
 /// Ask Windows for an efficiency-mode (EcoQoS) state on one process handle.
@@ -670,8 +669,8 @@ pub unsafe fn set_tree_power_throttling(root_pid: u32, state_mask: u32) -> usize
 /// browser, renderer and helper processes). Pages move out of physical RAM
 /// while their committed data stays valid; they fault back in on wake.
 pub unsafe fn trim_process_tree(root_pid: u32) -> usize {
-    let mut pids = vec![root_pid];
-    pids.extend(unsafe { descendant_pids(root_pid) });
+    let mut pids = unsafe { descendant_pids(root_pid) };
+    pids.push(root_pid);
     let mut trimmed = 0usize;
     for pid in pids {
         let handle = unsafe { OpenProcess(PROCESS_SET_QUOTA | PROCESS_QUERY_INFORMATION, 0, pid) };
@@ -702,4 +701,83 @@ pub unsafe fn take_com_string(ptr: *mut u16) -> String {
     let text = String::from_utf16_lossy(unsafe { std::slice::from_raw_parts(ptr, len) });
     unsafe { CoTaskMemFree(ptr as *mut c_void) };
     text
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::process::{Child, Command, Stdio};
+
+    #[link(name = "ntdll")]
+    unsafe extern "system" {
+        fn NtQueryInformationProcess(
+            process: HANDLE,
+            class: i32,
+            info: *mut c_void,
+            size: u32,
+            len: *mut u32,
+        ) -> i32;
+    }
+
+    unsafe fn read_flags(pid: u32) -> Option<u32> {
+        let handle = unsafe { OpenProcess(PROCESS_QUERY_INFORMATION, 0, pid) };
+        if handle.is_null() {
+            return None;
+        }
+        let mut state: PROCESS_POWER_THROTTLING_STATE = unsafe { std::mem::zeroed() };
+        let mut len = 0u32;
+        let status = unsafe {
+            NtQueryInformationProcess(
+                handle,
+                77,
+                &mut state as *mut PROCESS_POWER_THROTTLING_STATE as *mut c_void,
+                std::mem::size_of::<PROCESS_POWER_THROTTLING_STATE>() as u32,
+                &mut len,
+            )
+        };
+        unsafe { CloseHandle(handle) };
+        (status == 0).then_some(state.state_mask)
+    }
+
+    fn stop(mut child: Child) {
+        let _ = child.kill();
+        let _ = child.wait();
+    }
+
+    #[test]
+    fn tree_power_throttling_reaches_a_child_process_and_clears_it() {
+        // A real child process stands in for the WebView2 helpers, so the
+        // walk, the PROCESS_SET_INFORMATION open, the set and the clear are
+        // all checked without a browser.
+        let child = Command::new("ping")
+            .args(["-n", "30", "127.0.0.1"])
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn()
+            .expect("spawn ping");
+        let pid = child.id();
+        let root = std::process::id();
+        let mut found = false;
+        for _ in 0..40 {
+            if unsafe { descendant_pids(root) }.contains(&pid) {
+                found = true;
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(25));
+        }
+        if !found {
+            stop(child);
+            panic!("descendant_pids did not list the spawned child");
+        }
+        assert_eq!(unsafe { read_flags(pid) }, Some(0));
+        if unsafe { set_tree_power_throttling(root, 5) } == 0 {
+            stop(child);
+            panic!("set_tree_power_throttling did not reach the child");
+        }
+        assert_eq!(unsafe { read_flags(pid) }, Some(5));
+        assert!(unsafe { set_tree_power_throttling(root, 0) } >= 1);
+        assert_eq!(unsafe { read_flags(pid) }, Some(0));
+        stop(child);
+    }
 }

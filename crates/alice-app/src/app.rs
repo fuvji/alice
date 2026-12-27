@@ -4900,19 +4900,19 @@ unsafe fn apply_energy(app: &mut App, state: Energy) {
     } else {
         log("energy mode unavailable");
     }
-    unsafe { apply_energy_tree(app, state, true) };
+    unsafe { apply_energy_tree(app, true) };
 }
 
-/// Give every descendant process the current energy state. Awake clears both
-/// bits on the whole tree; rest and moderate set them. With `announce`, log
-/// how many child processes accepted the state.
-unsafe fn apply_energy_tree(app: &mut App, state: Energy, announce: bool) {
+/// Give every descendant process the current energy state (`app.energy`).
+/// Awake clears both bits on the whole tree; rest and moderate set them. With
+/// `announce`, log how many child processes accepted the state.
+unsafe fn apply_energy_tree(app: &mut App, announce: bool) {
+    let state = app.energy;
     let applied = unsafe { set_tree_power_throttling(std::process::id(), state.flags()) };
     if announce && applied > 0 {
-        let kind = if state == Energy::Awake {
-            "normal"
-        } else {
-            "efficiency"
+        let kind = match state {
+            Energy::Awake => "normal",
+            _ => "efficiency",
         };
         log(&format!("energy tree · {applied} processes · {kind}"));
     }
@@ -5214,8 +5214,7 @@ unsafe fn idle_tick(app: &mut App) {
     if app.energy != Energy::Awake
         && now.saturating_sub(app.energy_scan_at) >= ENERGY_RESCAN_MS
     {
-        let state = app.energy;
-        unsafe { apply_energy_tree(app, state, false) };
+        unsafe { apply_energy_tree(app, false) };
     }
     unsafe { sync_idle_timer(app) };
 }
