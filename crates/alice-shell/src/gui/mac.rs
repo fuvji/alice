@@ -2,7 +2,7 @@
 //! Objective-C runtime. No external crates and no link-time UI frameworks are
 //! needed beyond the libraries every Mac provides.
 
-#![allow(non_snake_case)]
+#![allow(non_snake_case, non_upper_case_globals)]
 
 use std::ffi::{c_char, c_void, CStr, CString};
 use std::ptr;
@@ -32,9 +32,12 @@ const CMD: u64 = 1 << 20;
 const SHIFT: u64 = 1 << 17;
 const CTRL: u64 = 1 << 18;
 
-#[link(name = "System")]
+// libSystem is always linked by std, so these symbols need no `#[link]` (an
+// explicit `#[link(name = "System")]` adds a duplicate `-lSystem`).
 extern "C" {
-    fn dispatch_get_main_queue() -> *mut c_void;
+    // `dispatch_get_main_queue()` is an inline header function on Apple
+    // platforms; the exported main queue object is `_dispatch_main_q`.
+    static _dispatch_main_q: c_void;
     fn dispatch_async(queue: *mut c_void, block: *const c_void);
 }
 
@@ -236,11 +239,15 @@ static LOOKUP_BLOCK: BlockLiteral = BlockLiteral {
     descriptor: std::ptr::addr_of!(RULE_BLOCK_DESCRIPTOR),
 };
 
+fn main_queue() -> *mut c_void {
+    std::ptr::addr_of!(_dispatch_main_q) as *mut c_void
+}
+
 /// Hand work to the main queue. The global block needs no captures.
 unsafe fn enqueue_rules_on_main() {
     unsafe {
         dispatch_async(
-            dispatch_get_main_queue(),
+            main_queue(),
             std::ptr::addr_of!(MAIN_BLOCK) as *const c_void,
         );
     }
