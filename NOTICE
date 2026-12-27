@@ -20,8 +20,9 @@ mirror of any single upstream list.
 
 The website in `site/` uses no external fonts, scripts, stylesheets, images or
 analytics. Everything it loads is part of the repository: the page, its inline
-styles and slideshow script, `favicon.svg`, `preview.png` and the screenshots
-in `site/previews/`. Its only network requests are for those files.
+styles and script, `favicon.svg`, `preview.png`, the developer picture in
+`site/team/` and the screenshots in `site/previews/`. Its only network requests
+are for those files.
 
 Trademarks
 ----------

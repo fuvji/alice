@@ -13,7 +13,7 @@ Seven real screenshots of Alice, captured by `scripts/capture-previews.ps1` and 
 | **Downloads panel**<br>![Downloads panel under the toolbar](site/previews/downloads.png) | **Menu and remembered zoom**<br>![Main menu with the zoom stepper](site/previews/menu.png) | **Settings**<br>![Settings page with protection switches](site/previews/settings.png) |
 | **Bookmarks**<br>![Bookmarks page with Edit and Delete](site/previews/bookmarks.png) | | |
 
-The previews are 1280 x 800 PNG files in `site/previews/`. `scripts/make-preview.ps1` builds the 1200 x 630 social card `site/preview.png` (204,206 bytes, the link preview for the site) from `site/previews/browsing.png`, with the developer pictures from `site/team/` (`fuvji.jpg`, fuvji's real GitHub avatar, and the `@epufk` monogram `epufk.svg`; GitHub has no epufk account, so no photo is invented) and a `Built by fuvji & @epufk` line. The site also adds a live **Try the request policy** card that cleans any pasted link in the browser, an idle simulator (Reading, Alt-tabbed, Discord) that shows the EcoQoS state, and a team section with both profile pictures. Run both scripts on an interactive Windows desktop; they start an isolated app with `--menu-check` in temp folders, so your own Alice window can stay open. `scripts/check-site.sh` (also part of `scripts/verify.sh`) checks the site assets, and `.github/workflows/pages.yml` publishes `site/` to `gh-pages` when the site changes.
+The previews are 1280 x 800 PNG files in `site/previews/`. `scripts/make-preview.ps1` builds the 1200 x 630 social card `site/preview.png` (201,746 bytes, the link preview for the site) from `site/previews/browsing.png`, with the developer picture from `site/team/` (`epufk.jpg`, epufk's real GitHub avatar, 160 x 160 JPEG) and a `Built by @epufk · one quiet browser` line. The site also adds a live **Try the request policy** card that cleans any pasted link in the browser, an idle simulator (Reading, Alt-tabbed, Discord) that shows the EcoQoS state, and a developer section for epufk (epufk and the GitHub account fuvji are the same person). Run both scripts on an interactive Windows desktop; they start an isolated app with `--menu-check` in temp folders, so your own Alice window can stay open. `scripts/check-site.sh` (also part of `scripts/verify.sh`) checks the site assets, and `.github/workflows/pages.yml` publishes `site/` to `gh-pages` when the site changes.
 
 ## Pieces
 
@@ -66,4 +66,4 @@ cd alice
 
 ## Credit
 
-Created by [fuvji](https://github.com/fuvji). Built and maintained by [@epufk](https://github.com/epufk).
+Created, built and maintained by epufk (GitHub: [fuvji](https://github.com/fuvji)).

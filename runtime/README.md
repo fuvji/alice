@@ -9,8 +9,8 @@ dark taskbars. It is generated from the same mark as the website by
 `scripts/make-icon.ps1`.
 It is compiled into the app and written to `%LOCALAPPDATA%\Alice\alice.ico`
 at startup so the window class, title bar and taskbar can load it without a
-sidecar file next to the executable. `scripts/make-shortcut.ps1` and
-`scripts/install.ps1` point their shortcuts at the same file. The installed
+sidecar file next to the executable. `scripts/install.ps1` points its
+shortcuts at the same file. The installed
 per-user copy lives at `%LOCALAPPDATA%\Alice\App\alice.ico`.
 
 This loader is compiled into `Alice.exe` and written to
