@@ -192,7 +192,7 @@ fn build_rows(app: &App) -> Vec<Option<Row>> {
             Icon::Bookmark,
             None,
         ),
-        row(MENU_HISTORY, "History", "Ctrl+H", Icon::History, None),
+        row(MENU_DOWNLOADS, "Downloads", "Ctrl+J", Icon::Download, None),
         None,
         Some(Row {
             id: MENU_ZOOM,
@@ -241,7 +241,7 @@ fn build_rows(app: &App) -> Vec<Option<Row>> {
                 "Check for updates"
             },
             "",
-            Icon::Download,
+            Icon::Reload,
             None,
         ),
     ]
@@ -279,6 +279,7 @@ unsafe fn register_class() -> bool {
 pub(super) unsafe fn show(app: &mut App) {
     unsafe {
         close(app, false);
+        super::context_menu::close(app, false);
         if !register_class() {
             return;
         }
@@ -395,16 +396,26 @@ unsafe fn paint_menu(app: &App, hwnd: HWND) {
         if dc.is_null() {
             return;
         }
-        let Some(menu) = app.menu.as_ref() else {
-            EndPaint(hwnd, &paint);
-            return;
-        };
+        if let Some(menu) = app.menu.as_ref() {
+            if !buffered_paint(hwnd, &paint, |memory| {
+                paint_menu_dc(app, menu, memory);
+            }) {
+                paint_menu_dc(app, menu, dc);
+            }
+        }
+        EndPaint(hwnd, &paint);
+    }
+}
+
+unsafe fn paint_menu_dc(app: &App, menu: &Menu, dc: HDC) {
+    unsafe {
         let client = RECT {
             left: 0,
             top: 0,
             right: menu.width,
             bottom: menu.height,
         };
+        FillRect(dc, &client, app.brush_bar);
         // One rounded surface with a 1 px outline, anti-aliased with GDI+ so
         // the corners are smooth at every DPI.
         if !icons::fill_round_aa(dc, &client, LINE, menu.radius as f32) {
@@ -559,7 +570,6 @@ unsafe fn paint_menu(app: &App, hwnd: HWND) {
             }
         }
         SelectObject(dc, old);
-        EndPaint(hwnd, &paint);
     }
 }
 
@@ -646,9 +656,9 @@ unsafe extern "system" fn popup_proc(hwnd: HWND, msg: u32, w: WPARAM, l: LPARAM)
                 };
                 if let Some(part) = zoom_hit {
                     match part {
-                        ZoomPart::Minus => zoom_active(app, -1),
-                        ZoomPart::Value => zoom_active(app, 0),
-                        ZoomPart::Plus => zoom_active(app, 1),
+                        ZoomPart::Minus => zoom_control(app, -1),
+                        ZoomPart::Value => zoom_control(app, 0),
+                        ZoomPart::Plus => zoom_control(app, 1),
                     }
                     if let Some(menu) = app.menu.as_mut() {
                         menu.pressed = None;
@@ -699,7 +709,7 @@ unsafe extern "system" fn popup_proc(hwnd: HWND, msg: u32, w: WPARAM, l: LPARAM)
                             });
                         if on_stepper {
                             let direction = if w as i32 == VK_RIGHT { 1 } else { -1 };
-                            zoom_active(app, direction);
+                            zoom_control(app, direction);
                             if let Some(menu) = app.menu.as_mut() {
                                 menu.zoom_hot = None;
                                 InvalidateRect(hwnd, ptr::null(), 0);

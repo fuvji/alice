@@ -33,13 +33,13 @@ foreach ($doc in @("LICENSE", "README.md")) {
 
 $programs = Join-Path $env:APPDATA "Microsoft\Windows\Start Menu\Programs"
 New-Item -ItemType Directory -Force -Path $programs | Out-Null
-$shortcutPath = Join-Path $programs "Alice Browser.lnk"
+$shortcutPath = Join-Path $programs "Alice.lnk"
 
 $shell = New-Object -ComObject WScript.Shell
 $shortcut = $shell.CreateShortcut($shortcutPath)
 $shortcut.TargetPath = $installed
 $shortcut.WorkingDirectory = $appDir
-$shortcut.Description = "Alice Browser - fast, quiet, private"
+$shortcut.Description = "Alice - fast, quiet, private"
 $shortcut.IconLocation = (Join-Path $appDir "alice.ico") + ",0"
 $shortcut.Save()
 
@@ -49,14 +49,29 @@ if (-not $NoDesktop) {
     $desktop = [Environment]::GetFolderPath("Desktop")
     if ($desktop) {
         New-Item -ItemType Directory -Force -Path $desktop | Out-Null
-        $desktopShortcut = Join-Path $desktop "Alice Browser.lnk"
+        $desktopShortcut = Join-Path $desktop "Alice.lnk"
         $link = $shell.CreateShortcut($desktopShortcut)
         $link.TargetPath = $installed
         $link.WorkingDirectory = $appDir
-        $link.Description = "Alice Browser - fast, quiet, private"
+        $link.Description = "Alice - fast, quiet, private"
         $link.IconLocation = (Join-Path $appDir "alice.ico") + ",0"
         $link.Save()
     }
+}
+
+# Remove older shortcut names so only Alice remains in Start, search and Desktop.
+$oldShortcuts = @((Join-Path $programs "Alice Browser.lnk"))
+$oldDesktop = [Environment]::GetFolderPath("Desktop")
+if ($oldDesktop) { $oldShortcuts += Join-Path $oldDesktop "Alice Browser.lnk" }
+$oldShortcuts += Join-Path $programs "Alice\Alice Browser.lnk"
+$oldShortcuts += Join-Path $programs "Alice\Uninstall Alice Browser.lnk"
+$oldShortcuts += Join-Path $programs "Alice Browser\Alice Browser.lnk"
+$oldShortcuts += Join-Path $programs "Alice Browser\Uninstall Alice Browser.lnk"
+foreach ($old in $oldShortcuts) {
+    if (Test-Path -LiteralPath $old) { Remove-Item -LiteralPath $old -Force -ErrorAction SilentlyContinue }
+}
+foreach ($dir in @((Join-Path $programs "Alice Browser"))) {
+    if (Test-Path -LiteralPath $dir) { Remove-Item -LiteralPath $dir -Force -Recurse -ErrorAction SilentlyContinue }
 }
 
 # App Paths makes the executable discoverable by Win+R, Explorer and search.

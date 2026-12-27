@@ -12,22 +12,31 @@ use alice_core::{engine, resolve, resolve_with, Resolution};
 
 use super::*;
 
-const BMENU_OPEN: usize = 301;
-const BMENU_COPY: usize = 302;
-const BMENU_EDIT: usize = 303;
-const BMENU_DELETE: usize = 304;
+use super::context_menu::{
+    self, CMD_BOOKMARK_COPY as BMENU_COPY, CMD_BOOKMARK_DELETE as BMENU_DELETE,
+    CMD_BOOKMARK_EDIT as BMENU_EDIT, CMD_BOOKMARK_OPEN as BMENU_OPEN,
+};
 const ID_BOOKMARK_SAVE: usize = 1;
 const ID_BOOKMARK_CANCEL: usize = 2;
+const KEY_A: i32 = 0x41;
 
 struct BookmarkDialog {
     index: usize,
     title_edit: HWND,
     url_edit: HWND,
+    cancel_button: HWND,
     saved: bool,
     result: Option<(String, String)>,
 }
 
 static mut DIALOG: *mut BookmarkDialog = ptr::null_mut();
+
+/// Decode a WM_COMMAND word: control id in the low word and the notification
+/// code (BN_CLICKED and friends) in the high word. The lParam carries the
+/// control window handle, not the notification code.
+pub(super) fn command_parts(w: WPARAM) -> (usize, u16) {
+    ((w & 0xffff) as usize, ((w >> 16) & 0xffff) as u16)
+}
 
 /// Host name for a bookmark URL (lowercase, no port), or empty when the URL
 /// has no usable HTTP(S) host.
@@ -124,9 +133,328 @@ pub(super) fn valid_ico(data: &[u8]) -> bool {
     true
 }
 
-/// Download one site's favicon.ico in the background, validate the ICO layout
-/// and make sure Windows can load the icon before caching it under the app
-/// data folder. The window thread loads the cached file later.
+/// Browsers declare icons as PNG as often as ICO, and some sites only list
+/// them in the page head or a web app manifest (Discord, Gemini, Gmail).
+/// LoadImage reads PNG-compressed ICO entries, so a PNG is wrapped in a
+/// one-entry ICO container and cached as a normal `.ico` file.
+///
+/// (width, height) from a PNG header, or `None` when the bytes are not a
+/// complete PNG with a sane IHDR chunk.
+pub(super) fn png_size(data: &[u8]) -> Option<(u32, u32)> {
+    if data.len() < 33 || &data[..8] != b"\x89PNG\r\n\x1a\n" || &data[12..16] != b"IHDR" {
+        return None;
+    }
+    let width = u32::from_be_bytes([data[16], data[17], data[18], data[19]]);
+    let height = u32::from_be_bytes([data[20], data[21], data[22], data[23]]);
+    if width == 0 || height == 0 || width > 4096 || height > 4096 {
+        return None;
+    }
+    Some((width, height))
+}
+
+/// Wrap a PNG in a one-entry ICO container. Windows LoadImage reads
+/// PNG-compressed icon entries at every requested size, so sites that serve
+/// only PNG icons still get a real cached ICO file.
+pub(super) fn png_to_ico(png: &[u8]) -> Option<Vec<u8>> {
+    let (width, height) = png_size(png)?;
+    let dim = |value: u32| if value >= 256 { 0u8 } else { value as u8 };
+    let mut ico = Vec::with_capacity(22 + png.len());
+    ico.extend_from_slice(&[0, 0, 1, 0, 1, 0]);
+    ico.extend_from_slice(&[dim(width), dim(height), 0, 0, 1, 0, 32, 0]);
+    ico.extend_from_slice(&(png.len() as u32).to_le_bytes());
+    ico.extend_from_slice(&22u32.to_le_bytes());
+    ico.extend_from_slice(png);
+    Some(ico)
+}
+
+/// Normalize one downloaded icon body to ICO bytes: complete ICO containers
+/// pass through, PNG images are wrapped, everything else is rejected.
+pub(super) fn icon_container(data: &[u8]) -> Option<Vec<u8>> {
+    if valid_ico(data) {
+        Some(data.to_vec())
+    } else {
+        png_to_ico(data)
+    }
+}
+
+fn unescape_attr(text: &str) -> String {
+    text.replace("&amp;", "&")
+        .replace("&#38;", "&")
+        .replace("&#x26;", "&")
+        .replace("&#X26;", "&")
+        .replace("&quot;", "\"")
+        .replace("&#39;", "'")
+}
+
+/// Read one attribute from an HTML tag. `lower` is the ASCII-lowercase copy
+/// of `tag`; the value keeps its original case.
+fn tag_attr(tag: &str, lower: &str, name: &str) -> Option<String> {
+    let bytes = tag.as_bytes();
+    let lower_bytes = lower.as_bytes();
+    let needle = name.as_bytes();
+    if needle.is_empty() || needle.len() > lower_bytes.len() {
+        return None;
+    }
+    let mut from = 0usize;
+    while from + needle.len() <= lower_bytes.len() {
+        let offset = lower_bytes[from..]
+            .windows(needle.len())
+            .position(|window| window == needle)?;
+        let start = from + offset;
+        let before_ok = start == 0 || lower_bytes[start - 1].is_ascii_whitespace();
+        let mut at = start + needle.len();
+        while at < lower_bytes.len() && lower_bytes[at].is_ascii_whitespace() {
+            at += 1;
+        }
+        if before_ok && at < bytes.len() && bytes[at] == b'=' {
+            at += 1;
+            while at < bytes.len() && bytes[at].is_ascii_whitespace() {
+                at += 1;
+            }
+            if at >= bytes.len() {
+                return None;
+            }
+            let quote = bytes[at];
+            if quote == b'"' || quote == b'\'' {
+                let value_start = at + 1;
+                let mut end = value_start;
+                while end < bytes.len() && bytes[end] != quote {
+                    end += 1;
+                }
+                let raw = std::str::from_utf8(&bytes[value_start..end]).ok()?;
+                return Some(unescape_attr(raw));
+            }
+            let value_start = at;
+            let mut end = value_start;
+            while end < bytes.len() && !bytes[end].is_ascii_whitespace() {
+                end += 1;
+            }
+            let raw = std::str::from_utf8(&bytes[value_start..end]).ok()?;
+            return Some(unescape_attr(raw));
+        }
+        from = start + needle.len();
+    }
+    None
+}
+
+/// Turn an icon or manifest href into an HTTPS URL. Absolute HTTP(S) and
+/// protocol-relative URLs stay valid; relative paths resolve against `base`.
+pub(super) fn resolve_icon_url(base: &str, href: &str) -> Option<String> {
+    let href = href.trim();
+    if href.is_empty() || href.len() > 512 || href.bytes().any(|b| b.is_ascii_control()) {
+        return None;
+    }
+    let lower = href.to_ascii_lowercase();
+    if lower.starts_with("data:")
+        || lower.starts_with("javascript:")
+        || lower.starts_with("blob:")
+        || lower.starts_with('#')
+    {
+        return None;
+    }
+    let absolute = if let Some(rest) = href.strip_prefix("//") {
+        format!("https://{rest}")
+    } else if lower.starts_with("https://") {
+        href.to_string()
+    } else if lower.starts_with("http://") {
+        format!("https://{}", &href[7..])
+    } else {
+        String::new()
+    };
+    if !absolute.is_empty() {
+        if absolute.bytes().any(|b| b.is_ascii_whitespace()) || absolute.len() > 512 {
+            return None;
+        }
+        return Some(absolute);
+    }
+    if href.bytes().any(|b| b.is_ascii_whitespace()) {
+        return None;
+    }
+    let rest = base.strip_prefix("https://")?;
+    let authority_end = rest.find('/').unwrap_or(rest.len());
+    let origin = &base[..8 + authority_end];
+    if href.starts_with('/') {
+        return Some(format!("{origin}{href}"));
+    }
+    let dir = match base.rfind('/') {
+        Some(index) if index > 8 => &base[..index],
+        _ => origin,
+    };
+    let cleaned = href.strip_prefix("./").unwrap_or(href);
+    Some(format!("{dir}/{cleaned}"))
+}
+
+/// Icon candidates declared by a page head, plus the web app manifest URL.
+/// Mask icons are skipped because LoadImage cannot draw them as a chip icon.
+pub(super) fn parse_icon_links(html: &str, host: &str) -> (Vec<String>, Option<String>) {
+    let base = format!("https://{host}/");
+    let lower = html.to_ascii_lowercase();
+    let mut icons: Vec<String> = Vec::new();
+    let mut manifest: Option<String> = None;
+    let mut from = 0usize;
+    while let Some(offset) = lower[from..].find("<link") {
+        let start = from + offset;
+        let end = match lower[start..].find('>') {
+            Some(close) => start + close,
+            None => break,
+        };
+        let tag = &html[start..end];
+        let ltag = &lower[start..end];
+        if let Some(rel) = tag_attr(tag, ltag, "rel") {
+            let rel = rel.trim().to_ascii_lowercase();
+            if let Some(href) = tag_attr(tag, ltag, "href") {
+                if rel.split_whitespace().any(|word| word == "manifest") {
+                    if manifest.is_none() {
+                        manifest = resolve_icon_url(&base, &href);
+                    }
+                } else if !rel.contains("mask-icon")
+                    && rel.split_whitespace().any(|word| {
+                        word == "icon"
+                            || word == "apple-touch-icon"
+                            || word == "apple-touch-icon-precomposed"
+                            || word == "shortcut"
+                    })
+                {
+                    if let Some(url) = resolve_icon_url(&base, &href) {
+                        if !icons.contains(&url) && icons.len() < 6 {
+                            icons.push(url);
+                        }
+                    }
+                }
+            }
+        }
+        from = end + 1;
+    }
+    (icons, manifest)
+}
+
+/// Icon sources from a web app manifest, resolved against the manifest URL.
+pub(super) fn manifest_icons(json: &str, manifest_url: &str) -> Vec<String> {
+    let Some(key) = json.find("\"icons\"") else {
+        return Vec::new();
+    };
+    let bytes = json.as_bytes();
+    let mut at = key + 7;
+    while at < bytes.len() && bytes[at] != b'[' {
+        at += 1;
+    }
+    if at >= bytes.len() {
+        return Vec::new();
+    }
+    let start = at + 1;
+    let mut depth = 1i32;
+    let mut end = bytes.len();
+    let mut scan = start;
+    while scan < bytes.len() {
+        match bytes[scan] {
+            b'[' => depth += 1,
+            b']' => {
+                depth -= 1;
+                if depth == 0 {
+                    end = scan;
+                    break;
+                }
+            }
+            _ => {}
+        }
+        scan += 1;
+    }
+    let block = &json[start..end];
+    let mut out: Vec<String> = Vec::new();
+    let mut from = 0usize;
+    while let Some(offset) = block[from..].find("\"src\"") {
+        let after = from + offset + 5;
+        let Some(colon) = block[after..].find(':') else {
+            break;
+        };
+        let value = block[after + colon + 1..].trim_start();
+        let Some(quote) = value.chars().next().filter(|c| *c == '"' || *c == '\'') else {
+            from = after + colon + 1;
+            continue;
+        };
+        let Some(close) = value[1..].find(quote) else {
+            break;
+        };
+        let src = &value[1..1 + close];
+        if let Some(url) = resolve_icon_url(manifest_url, src) {
+            if !out.contains(&url) && out.len() < 4 {
+                out.push(url);
+            }
+        }
+        from = after + colon + 1;
+    }
+    out
+}
+
+/// Extra icon candidates from the site's own HTML and manifest. This is the
+/// fallback for hosts with no usable /favicon.ico (Discord and Gemini, for
+/// example, declare PNG icons in their page head).
+fn page_icon_urls(host: &str) -> Vec<String> {
+    let mut urls: Vec<String> = Vec::new();
+    let Ok(bytes) = update::http_get_prefix(&format!("https://{host}/"), 256 * 1024) else {
+        return urls;
+    };
+    let html = String::from_utf8_lossy(&bytes);
+    let (icons, manifest) = parse_icon_links(&html, host);
+    for url in icons {
+        if !urls.contains(&url) {
+            urls.push(url);
+        }
+    }
+    if let Some(manifest_url) = manifest {
+        if let Ok(bytes) = update::http_get(&manifest_url, 128 * 1024) {
+            let json = String::from_utf8_lossy(&bytes);
+            for url in manifest_icons(&json, &manifest_url) {
+                if !urls.contains(&url) {
+                    urls.push(url);
+                }
+            }
+        }
+    }
+    urls.truncate(10);
+    urls
+}
+
+/// Download candidates in order and cache the first usable icon as ICO.
+fn save_icon_from_urls(dir: &std::path::Path, host: &str, urls: &[String]) -> bool {
+    for url in urls {
+        let Some(data) = update::http_get(url, 512 * 1024)
+            .ok()
+            .and_then(|data| icon_container(&data))
+        else {
+            continue;
+        };
+        let tmp = dir.join(format!("{}.part", favicon_file_name(host)));
+        if fs::write(&tmp, &data).is_err() {
+            let _ = fs::remove_file(&tmp);
+            continue;
+        }
+        // A valid container can still hold an image LoadImage rejects. Check
+        // the sizes the window may ask for here, so the window thread never
+        // deletes and refetches the same unusable icon in a loop. A rejected
+        // candidate falls through to the next URL.
+        let usable = [16, 32].iter().all(|&size| {
+            let icon = load_icon_file(&tmp, size);
+            if icon.is_null() {
+                false
+            } else {
+                unsafe { DestroyIcon(icon) };
+                true
+            }
+        });
+        if usable && fs::rename(&tmp, favicon_cache_path(host)).is_ok() {
+            return true;
+        }
+        let _ = fs::remove_file(&tmp);
+    }
+    false
+}
+
+/// Download one site's favicon in the background, validate the icon and make
+/// sure Windows can load it before caching it under the app data folder. The
+/// root icon is tried first; page head and manifest icons cover sites that
+/// only serve PNG icons, then DuckDuckGo's icon file as a last resort. The
+/// window thread loads the cached file later.
 fn fetch_favicon_async(hwnd: HWND, host: String) {
     static PENDING: OnceLock<Mutex<HashSet<String>>> = OnceLock::new();
     {
@@ -144,37 +472,16 @@ fn fetch_favicon_async(hwnd: HWND, host: String) {
             let dir = favicon_dir();
             let mut saved = false;
             if fs::create_dir_all(&dir).is_ok() {
-                for url in favicon_urls(&host) {
-                    let Some(data) = update::http_get(&url, 512 * 1024)
-                        .ok()
-                        .filter(|data| valid_ico(data))
-                    else {
-                        continue;
-                    };
-                    let tmp = dir.join(format!("{}.part", favicon_file_name(&host)));
-                    if fs::write(&tmp, &data).is_err() {
-                        let _ = fs::remove_file(&tmp);
-                        continue;
-                    }
-                    // A valid ICO container can still hold an image LoadImage
-                    // rejects. Check the sizes the window may ask for here,
-                    // so the window thread never deletes and refetches the
-                    // same unusable icon in a loop. A rejected candidate falls
-                    // through to the next URL.
-                    let usable = [16, 32].iter().all(|&size| {
-                        let icon = load_icon_file(&tmp, size);
-                        if icon.is_null() {
-                            false
-                        } else {
-                            unsafe { DestroyIcon(icon) };
-                            true
-                        }
-                    });
-                    if usable && fs::rename(&tmp, favicon_cache_path(&host)).is_ok() {
-                        saved = true;
-                        break;
-                    }
-                    let _ = fs::remove_file(&tmp);
+                let roots = favicon_urls(&host);
+                if save_icon_from_urls(&dir, &host, &roots) {
+                    saved = true;
+                } else {
+                    let mut candidates = page_icon_urls(&host);
+                    // Last resort for sites that declare no usable icon (for
+                    // example gmail.com, whose root page redirects to a sign-in
+                    // page without icon links): DuckDuckGo's public icon file.
+                    candidates.push(format!("https://icons.duckduckgo.com/ip3/{host}.ico"));
+                    saved = save_icon_from_urls(&dir, &host, &candidates);
                 }
             }
             if saved {
@@ -269,7 +576,7 @@ pub(super) fn delete_bookmark(app: &mut App, index: usize) {
     }
 }
 
-fn copy_to_clipboard(text: &str) -> bool {
+pub(super) fn copy_to_clipboard(text: &str) -> bool {
     let units: Vec<u16> = text.encode_utf16().chain(std::iter::once(0)).collect();
     let bytes = units.len() * std::mem::size_of::<u16>();
     unsafe {
@@ -305,37 +612,39 @@ fn copy_to_clipboard(text: &str) -> bool {
 }
 
 /// Right-click menu for one bookmark chip on the always-on bookmarks bar.
+/// Uses the shared rounded context menu popup.
 pub(super) unsafe fn show_bookmark_menu(app: &mut App, index: usize, x: i32, y: i32) {
+    if index >= app.bookmarks.len() {
+        return;
+    }
+    let mut open = context_menu::item(BMENU_OPEN, "Open bookmark");
+    open.icon = Some(Icon::Globe);
+    let mut copy = context_menu::item(BMENU_COPY, "Copy link");
+    copy.icon = Some(Icon::Tag);
+    let mut edit = context_menu::item(BMENU_EDIT, "Edit bookmark\u{2026}");
+    edit.icon = Some(Icon::Edit);
+    let mut delete = context_menu::item(BMENU_DELETE, "Delete bookmark");
+    delete.icon = Some(Icon::Close);
+    delete.danger = true;
+    let rows = vec![Some(open), Some(copy), None, Some(edit), Some(delete)];
+    unsafe {
+        context_menu::show(
+            app,
+            context_menu::Target::Bookmark(index),
+            rows,
+            x,
+            y,
+        )
+    };
+}
+
+/// Run one chosen bookmark menu row.
+pub(super) unsafe fn bookmark_menu_command(app: &mut App, index: usize, command: usize) {
     let Some(bookmark) = app.bookmarks.get(index).cloned() else {
         return;
     };
     unsafe {
-        let menu = CreatePopupMenu();
-        if menu.is_null() {
-            return;
-        }
-        let add = |id: usize, label: &str| {
-            let text = wide(label);
-            AppendMenuW(menu, MF_STRING, id, text.as_ptr());
-        };
-        add(BMENU_OPEN, "Open bookmark");
-        add(BMENU_COPY, "Copy link");
-        AppendMenuW(menu, MF_SEPARATOR, 0, ptr::null());
-        add(BMENU_EDIT, "Edit bookmark…");
-        add(BMENU_DELETE, "Delete bookmark");
-        SetForegroundWindow(app.hwnd);
-        let command = TrackPopupMenu(
-            menu,
-            TPM_RETURNCMD | TPM_RIGHTBUTTON,
-            x,
-            y,
-            0,
-            app.hwnd,
-            ptr::null(),
-        );
-        DestroyMenu(menu);
-        PostMessageW(app.hwnd, WM_NULL, 0, 0);
-        match command as usize {
+        match command {
             BMENU_OPEN => {
                 if let Some(resolution) = resolve(&bookmark.url) {
                     let url = match resolution {
@@ -352,7 +661,11 @@ pub(super) unsafe fn show_bookmark_menu(app: &mut App, index: usize, x: i32, y: 
                     log("bookmark copy failed · clipboard busy");
                 }
             }
-            BMENU_EDIT => edit_bookmark_dialog(app, index, x, y),
+            BMENU_EDIT => {
+                let mut point = POINT { x: 0, y: 0 };
+                GetCursorPos(&mut point);
+                edit_bookmark_dialog(app, index, point.x, point.y);
+            }
             BMENU_DELETE => delete_bookmark(app, index),
             _ => {}
         }
@@ -551,7 +864,7 @@ pub(super) unsafe fn edit_bookmark_dialog(app: &mut App, index: usize, x: i32, y
             WS_EX_DLGMODALFRAME,
             class_name.as_ptr(),
             title.as_ptr(),
-            style | WS_VISIBLE,
+            style | WS_CLIPCHILDREN | WS_VISIBLE,
             left,
             top,
             width,
@@ -570,6 +883,7 @@ pub(super) unsafe fn edit_bookmark_dialog(app: &mut App, index: usize, x: i32, y
             index,
             title_edit: ptr::null_mut(),
             url_edit: ptr::null_mut(),
+            cancel_button: ptr::null_mut(),
             saved: false,
             result: None,
         });
@@ -596,7 +910,7 @@ pub(super) unsafe fn edit_bookmark_dialog(app: &mut App, index: usize, x: i32, y
             12,
             app.font_ui,
         );
-        create_child(
+        let cancel_button = create_child(
             "BUTTON",
             "Cancel",
             WS_CHILD | WS_VISIBLE | WS_TABSTOP | BS_OWNERDRAW,
@@ -622,6 +936,7 @@ pub(super) unsafe fn edit_bookmark_dialog(app: &mut App, index: usize, x: i32, y
         }
         (*state_ptr).title_edit = title_edit;
         (*state_ptr).url_edit = url_edit;
+        (*state_ptr).cancel_button = cancel_button;
 
         ShowWindow(dialog, SW_SHOW);
         EnableWindow(app.hwnd, 0);
@@ -635,12 +950,28 @@ pub(super) unsafe fn edit_bookmark_dialog(app: &mut App, index: usize, x: i32, y
             if msg.message == WM_KEYDOWN {
                 let key = msg.w_param as i32;
                 if key == VK_RETURN {
-                    save_dialog(dialog);
+                    // Enter in a field saves; Enter on the focused Cancel
+                    // button cancels, as the button label says.
+                    if !DIALOG.is_null() && GetFocus() == (*DIALOG).cancel_button {
+                        DestroyWindow(dialog);
+                    } else {
+                        save_dialog(dialog);
+                    }
                     continue;
                 }
                 if key == VK_ESCAPE {
                     DestroyWindow(dialog);
                     continue;
+                }
+                // The plain single-line EDIT control does not select all on
+                // Ctrl+A by itself; make it behave like the address bar.
+                if key == KEY_A && GetKeyState(VK_CONTROL) < 0 && !DIALOG.is_null() {
+                    let state = &*DIALOG;
+                    let focus = GetFocus();
+                    if focus == state.title_edit || focus == state.url_edit {
+                        SendMessageW(focus, EM_SETSEL, 0, -1);
+                        continue;
+                    }
                 }
             }
             if IsDialogMessageW(dialog, &mut msg) == 0 {
@@ -654,8 +985,6 @@ pub(super) unsafe fn edit_bookmark_dialog(app: &mut App, index: usize, x: i32, y
         if IsWindow(dialog) != 0 {
             DestroyWindow(dialog);
         }
-        EnableWindow(app.hwnd, 1);
-        SetForegroundWindow(app.hwnd);
         if state.saved {
             if let Some((title, url)) = state.result {
                 if let Some(slot) = app.bookmarks.get_mut(state.index) {
@@ -670,6 +999,10 @@ pub(super) unsafe fn edit_bookmark_dialog(app: &mut App, index: usize, x: i32, y
                 }
             }
         }
+        // Re-enable the main window only after the edited bookmark is saved,
+        // so a caller that waits for the dialog to close sees the new file.
+        EnableWindow(app.hwnd, 1);
+        SetForegroundWindow(app.hwnd);
     }
 }
 
@@ -688,15 +1021,67 @@ unsafe fn save_dialog(dialog: HWND) {
             SendMessageW(state.url_edit, EM_SETSEL, 0, -1);
             return;
         };
-        let raw_title = get_text(state.title_edit);
-        let title = if raw_title.trim().is_empty() {
-            url.clone()
-        } else {
-            raw_title.trim().to_string()
-        };
+        // An empty title is valid: the chip becomes a compact icon-only
+        // bookmark, as in Chromium and Helium, and the bookmarks page shows
+        // the host name in its place.
+        let title = get_text(state.title_edit).trim().to_string();
         state.result = Some((title, url));
         state.saved = true;
         DestroyWindow(dialog);
+    }
+}
+
+unsafe fn paint_dialog(app: &App, hwnd: HWND, dc: HDC) {
+    unsafe {
+        let mut client: RECT = std::mem::zeroed();
+        GetClientRect(hwnd, &mut client);
+        FillRect(dc, &client, app.brush_bg);
+        let layout = dialog_layout(app.dpi.max(96), client.right, client.bottom);
+        let pad = scaled(app, 24);
+        let ring = scaled(app, 1) as f32;
+        for field in [&layout.title, &layout.url] {
+            if !icons::pill(dc, field, FIELD_BG, FIELD_LINE, ring) {
+                fill_round(
+                    dc,
+                    field,
+                    app.brush_field,
+                    (field.bottom - field.top) / 2,
+                );
+            }
+        }
+        let old = SelectObject(dc, app.font_ui as *mut c_void);
+        SetBkMode(dc, 1);
+        SetTextColor(dc, TEXT_DIM);
+        let title_label = wide("Title (optional)");
+        let url_label = wide("Address");
+        let field_h = scaled(app, 18);
+        let mut title_rect = RECT {
+            left: pad,
+            top: scaled(app, 18),
+            right: client.right - pad,
+            bottom: scaled(app, 18) + field_h,
+        };
+        let mut url_rect = RECT {
+            left: pad,
+            top: layout.url.top - field_h - scaled(app, 8),
+            right: client.right - pad,
+            bottom: layout.url.top - scaled(app, 8),
+        };
+        DrawTextW(
+            dc,
+            title_label.as_ptr(),
+            -1,
+            &mut title_rect,
+            DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX,
+        );
+        DrawTextW(
+            dc,
+            url_label.as_ptr(),
+            -1,
+            &mut url_rect,
+            DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX,
+        );
+        SelectObject(dc, old);
     }
 }
 
@@ -713,57 +1098,13 @@ unsafe extern "system" fn dialog_proc(
                 let dc = BeginPaint(hwnd, &mut paint);
                 if !dc.is_null() && !APP.is_null() {
                     let app = app();
-                    let mut client: RECT = std::mem::zeroed();
-                    GetClientRect(hwnd, &mut client);
-                    FillRect(dc, &client, app.brush_bg);
-                    let layout = dialog_layout(app.dpi.max(96), client.right, client.bottom);
-                    let pad = scaled(app, 24);
-                    let ring = scaled(app, 1) as f32;
-                    for field in [&layout.title, &layout.url] {
-                        if !icons::pill(dc, field, FIELD_BG, FIELD_LINE, ring) {
-                            fill_round(
-                                dc,
-                                field,
-                                app.brush_field,
-                                (field.bottom - field.top) / 2,
-                            );
-                        }
+                    if !buffered_paint(hwnd, &paint, |memory| {
+                        paint_dialog(app, hwnd, memory);
+                    }) {
+                        paint_dialog(app, hwnd, dc);
                     }
-                    let old = SelectObject(dc, app.font_ui as *mut c_void);
-                    SetBkMode(dc, 1);
-                    SetTextColor(dc, TEXT_DIM);
-                    let title_label = wide("Title");
-                    let url_label = wide("Address");
-                    let field_h = scaled(app, 18);
-                    let mut title_rect = RECT {
-                        left: pad,
-                        top: scaled(app, 18),
-                        right: client.right - pad,
-                        bottom: scaled(app, 18) + field_h,
-                    };
-                    let mut url_rect = RECT {
-                        left: pad,
-                        top: layout.url.top - field_h - scaled(app, 8),
-                        right: client.right - pad,
-                        bottom: layout.url.top - scaled(app, 8),
-                    };
-                    DrawTextW(
-                        dc,
-                        title_label.as_ptr(),
-                        -1,
-                        &mut title_rect,
-                        DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX,
-                    );
-                    DrawTextW(
-                        dc,
-                        url_label.as_ptr(),
-                        -1,
-                        &mut url_rect,
-                        DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX,
-                    );
-                    SelectObject(dc, old);
-                    EndPaint(hwnd, &paint);
                 }
+                EndPaint(hwnd, &paint);
                 0
             }
             WM_ERASEBKGND => 1,
@@ -829,8 +1170,7 @@ unsafe extern "system" fn dialog_proc(
                 1
             }
             WM_COMMAND => {
-                let id = (w & 0xffff) as usize;
-                let code = ((l >> 16) & 0xffff) as u16;
+                let (id, code) = command_parts(w);
                 if code == BN_CLICKED {
                     if id == ID_BOOKMARK_SAVE {
                         save_dialog(hwnd);

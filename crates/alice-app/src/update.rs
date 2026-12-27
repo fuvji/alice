@@ -40,9 +40,9 @@ pub enum CheckResult {
 impl CheckResult {
     pub fn summary(&self) -> String {
         match self {
-            CheckResult::UpToDate(version) => format!("Alice Browser {version} is up to date."),
+            CheckResult::UpToDate(version) => format!("Alice {version} is up to date."),
             CheckResult::Available(info) => format!(
-                "Alice Browser {} is available. Downloading in the background.",
+                "Alice {} is available. Downloading in the background.",
                 info.tag.trim_start_matches(['v', 'V'])
             ),
             CheckResult::Error(message) => format!("Update check failed: {message}"),
@@ -139,13 +139,153 @@ impl Drop for Handle {
 
 /// Fetch one HTTPS URL with a size cap. Redirects are followed by WinHTTP.
 pub fn http_get(url: &str, limit: usize) -> Result<Vec<u8>, String> {
-    if !url.starts_with("https://") {
-        return Err("only https URLs are allowed".to_string());
+    http_fetch(
+        url,
+        limit,
+        &GetOptions {
+            https_only: true,
+            accept: None,
+            referer: "",
+            truncate: false,
+        },
+    )
+    .map(|(body, _)| body)
+}
+
+/// Fetch the first `limit` bytes of an HTTPS URL. Used to read a page head
+/// for icon links without downloading the whole document.
+pub fn http_get_prefix(url: &str, limit: usize) -> Result<Vec<u8>, String> {
+    http_fetch(
+        url,
+        limit,
+        &GetOptions {
+            https_only: true,
+            accept: None,
+            referer: "",
+            truncate: true,
+        },
+    )
+    .map(|(body, _)| body)
+}
+
+/// Options for the one WinHTTP GET helper that serves updates, favicon probes
+/// and the page menu's **Save image** command.
+struct GetOptions<'a> {
+    /// `true` allows only `https://`; `false` also allows plain `http://`.
+    https_only: bool,
+    /// `None` picks the JSON accept type for api.github.com and `*/*`
+    /// otherwise.
+    accept: Option<&'a str>,
+    /// Origin-only referrer; empty or invalid means no Referer header.
+    referer: &'a str,
+    /// Stop at `limit` bytes instead of failing when the body is larger.
+    truncate: bool,
+}
+
+/// Parts of an `http://` or `https://` URL for a plain GET request.
+struct Target {
+    https: bool,
+    host: String,
+    port: u16,
+    path: String,
+}
+
+/// Split an `http://` or `https://` URL into host, port and request target.
+/// User info, IPv6 literals and non-numeric ports are rejected; with
+/// `https_only` a plain `http://` URL is refused too.
+fn parse_target(url: &str, https_only: bool) -> Result<Target, String> {
+    let (rest, https) = if let Some(rest) = url.strip_prefix("https://") {
+        (rest, true)
+    } else if let Some(rest) = url.strip_prefix("http://") {
+        if https_only {
+            return Err("unsupported URL".to_string());
+        }
+        (rest, false)
+    } else {
+        return Err("unsupported URL".to_string());
+    };
+    let end = rest.find(['/', '?', '#']).unwrap_or(rest.len());
+    let (authority, tail) = rest.split_at(end);
+    let default_port = if https { 443 } else { 80 };
+    let (host, port) = match authority.rsplit_once(':') {
+        Some((host, port)) => {
+            let port = port
+                .parse::<u16>()
+                .ok()
+                .filter(|port| *port > 0)
+                .ok_or_else(|| "unsupported host".to_string())?;
+            (host, port)
+        }
+        None => (authority, default_port),
+    };
+    if host.is_empty()
+        || host.contains('@')
+        || host.contains(':')
+        || host.contains(' ')
+        || !host
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b == b'.' || b == b'-')
+    {
+        return Err("unsupported host".to_string());
     }
-    let (host, path) = split_https(url)?;
-    let agent = wide(&format!("AliceBrowser/{} (Windows)", VERSION));
-    let session = unsafe { WinHttpOpen(agent.as_ptr(), 4, std::ptr::null(), std::ptr::null(), 0) };
-    let session = if session.is_null() {
+    let path = if tail.is_empty() {
+        "/".to_string()
+    } else if tail.starts_with('?') {
+        format!("/{tail}")
+    } else {
+        tail.to_string()
+    };
+    // A fragment is never sent to a server.
+    let path = match path.find('#') {
+        Some(at) => path[..at].to_string(),
+        None => path,
+    };
+    Ok(Target {
+        https,
+        host: host.to_string(),
+        port,
+        path,
+    })
+}
+
+/// Fetch any `http://` or `https://` URL with a size cap and return the body
+/// and its Content-Type header. Used by the page menu to save an image; the
+/// referrer must be a bare origin or empty.
+pub fn http_get_any(url: &str, referer: &str, limit: usize) -> Result<(Vec<u8>, String), String> {
+    http_fetch(
+        url,
+        limit,
+        &GetOptions {
+            https_only: false,
+            accept: Some("image/avif,image/webp,image/apng,image/*,*/*;q=0.8"),
+            referer,
+            truncate: false,
+        },
+    )
+}
+
+/// One WinHTTP GET for every caller: updates, favicon probes and Save image.
+/// A loopback host skips any proxy; other hosts use the system proxy when
+/// there is one and fall back to direct access. Only status 200 is accepted,
+/// and an HTTPS request never downgrades to HTTP on a redirect.
+fn http_fetch(
+    url: &str,
+    limit: usize,
+    options: &GetOptions<'_>,
+) -> Result<(Vec<u8>, String), String> {
+    let target = parse_target(url, options.https_only)?;
+    let loopback = target.host == "localhost" || target.host.starts_with("127.");
+    let agent = wide(&format!("Alice/{} (Windows)", VERSION));
+    let session = unsafe {
+        WinHttpOpen(
+            agent.as_ptr(),
+            if loopback { 1 } else { 4 },
+            std::ptr::null(),
+            std::ptr::null(),
+            0,
+        )
+    };
+    let session = if session.is_null() && !loopback {
         unsafe { WinHttpOpen(agent.as_ptr(), 0, std::ptr::null(), std::ptr::null(), 0) }
     } else {
         session
@@ -155,10 +295,8 @@ pub fn http_get(url: &str, limit: usize) -> Result<Vec<u8>, String> {
     }
     let session = Handle(session);
     unsafe {
-        WinHttpSetTimeouts(session.0, 5000, 8000, 15000, 20000);
-        // WINHTTP_OPTION_REDIRECT_POLICY / WINHTTP_OPTION_REDIRECT_POLICY_DISALLOW_HTTPS_TO_HTTP = 1.
-        // GitHub release downloads redirect to objects.githubusercontent.com over HTTPS;
-        // an HTTPS-to-HTTP downgrade is refused.
+        WinHttpSetTimeouts(session.0, 5000, 8000, 15000, 30000);
+        // Refuse an HTTPS-to-HTTP downgrade on a redirect.
         let mut policy: u32 = 1;
         WinHttpSetOption(
             session.0,
@@ -167,36 +305,45 @@ pub fn http_get(url: &str, limit: usize) -> Result<Vec<u8>, String> {
             std::mem::size_of::<u32>() as u32,
         );
     }
-    let host_w = wide(&host);
-    let connect = Handle(unsafe { WinHttpConnect(session.0, host_w.as_ptr(), 443, 0) });
+    let host_w = wide(&target.host);
+    let connect = Handle(unsafe { WinHttpConnect(session.0, host_w.as_ptr(), target.port, 0) });
     if connect.0.is_null() {
         return Err("could not connect".to_string());
     }
     let verb = wide("GET");
-    let target = wide(&path);
+    let target_w = wide(&target.path);
+    let flags = if target.https {
+        0x0080_0000 | 0x0000_0100
+    } else {
+        0x0000_0100
+    };
     let request = Handle(unsafe {
-        // WINHTTP_FLAG_SECURE | WINHTTP_FLAG_REFRESH
         WinHttpOpenRequest(
             connect.0,
             verb.as_ptr(),
-            target.as_ptr(),
+            target_w.as_ptr(),
             std::ptr::null(),
             std::ptr::null(),
             std::ptr::null(),
-            0x0080_0000 | 0x0000_0100,
+            flags,
         )
     });
     if request.0.is_null() {
         return Err("could not create the request".to_string());
     }
-    let accept = if host == "api.github.com" {
-        "application/vnd.github+json"
-    } else {
-        "*/*"
+    let accept = match options.accept {
+        Some(accept) => accept,
+        None if target.host == "api.github.com" => "application/vnd.github+json",
+        None => "*/*",
     };
-    let headers = wide(&format!(
-        "Accept: {accept}\r\nUser-Agent: AliceBrowser/{VERSION}\r\n"
-    ));
+    let mut headers = format!("Accept: {accept}\r\nUser-Agent: Alice/{VERSION}\r\n");
+    if options.referer.len() <= 4096
+        && (options.referer.starts_with("http://") || options.referer.starts_with("https://"))
+        && !options.referer.contains(['\r', '\n'])
+    {
+        headers.push_str(&format!("Referer: {}\r\n", options.referer));
+    }
+    let headers = wide(&headers);
     unsafe {
         WinHttpAddRequestHeaders(request.0, headers.as_ptr(), u32::MAX, 0x2000_0000);
         if WinHttpSendRequest(
@@ -227,8 +374,29 @@ pub fn http_get(url: &str, limit: usize) -> Result<Vec<u8>, String> {
             std::ptr::null_mut(),
         )
     };
-    if ok == 0 || status != 200 {
+    if ok == 0 {
+        return Err("HTTP status unavailable".to_string());
+    }
+    if status != 200 {
         return Err(format!("HTTP {status}"));
+    }
+    // Content-Type, when the server sends one (WINHTTP_QUERY_CONTENT_TYPE = 1).
+    let mut kind = String::new();
+    let mut buffer = [0u16; 128];
+    let mut size = (buffer.len() * 2) as u32;
+    let got = unsafe {
+        WinHttpQueryHeaders(
+            request.0,
+            1,
+            std::ptr::null(),
+            buffer.as_mut_ptr() as *mut c_void,
+            &mut size,
+            std::ptr::null_mut(),
+        )
+    };
+    if got != 0 {
+        let units = (size as usize / 2).min(buffer.len());
+        kind = String::from_utf16_lossy(&buffer[..units]).trim().to_string();
     }
     let mut body: Vec<u8> = Vec::new();
     loop {
@@ -256,32 +424,16 @@ pub fn http_get(url: &str, limit: usize) -> Result<Vec<u8>, String> {
             break;
         }
         if body.len() + read as usize > limit {
+            if options.truncate {
+                let take = limit.saturating_sub(body.len()).min(read as usize);
+                body.extend_from_slice(&chunk[..take]);
+                break;
+            }
             return Err("response is too large".to_string());
         }
         body.extend_from_slice(&chunk[..read as usize]);
     }
-    Ok(body)
-}
-
-fn split_https(url: &str) -> Result<(String, String), String> {
-    let rest = url
-        .strip_prefix("https://")
-        .ok_or_else(|| "unsupported URL".to_string())?;
-    let (authority, path) = match rest.find('/') {
-        Some(index) => (&rest[..index], &rest[index..]),
-        None => (rest, "/"),
-    };
-    if authority.is_empty()
-        || authority.contains('@')
-        || authority.contains(':')
-        || authority.contains(' ')
-        || !authority
-            .bytes()
-            .all(|b| b.is_ascii_alphanumeric() || b == b'.' || b == b'-')
-    {
-        return Err("unsupported host".to_string());
-    }
-    Ok((authority.to_string(), path.to_string()))
+    Ok((body, kind))
 }
 
 /// Parse `v1.2.3` into a comparable tuple. Pre-release or build suffixes are
@@ -727,13 +879,39 @@ mod tests {
     }
 
     #[test]
-    fn only_https_urls_are_split() {
+    fn update_targets_must_be_https() {
+        let api = parse_target("https://api.github.com/repos/fuvji/alice", true).unwrap();
+        assert!(api.https);
+        assert_eq!(api.host, "api.github.com");
+        assert_eq!(api.port, 443);
+        assert_eq!(api.path, "/repos/fuvji/alice");
+        assert!(parse_target("http://example.com/x", true).is_err());
+        assert!(parse_target("https://user@example.com/x", true).is_err());
         assert_eq!(
-            split_https("https://api.github.com/repos/fuvji/alice").unwrap(),
-            ("api.github.com".to_string(), "/repos/fuvji/alice".to_string())
+            parse_target("https://example.com:8443/x", true).unwrap().port,
+            8443
         );
-        assert!(split_https("http://example.com/x").is_err());
-        assert!(split_https("https://user@example.com/x").is_err());
-        assert!(split_https("https://example.com:8443/x").is_err());
+    }
+
+    #[test]
+    fn targets_accept_http_and_https_but_keep_https_only_for_updates() {
+        let plain = parse_target("http://127.0.0.1:8787/art/pixel.png?size=2#top", false).unwrap();
+        assert!(!plain.https);
+        assert_eq!(plain.host, "127.0.0.1");
+        assert_eq!(plain.port, 8787);
+        assert_eq!(plain.path, "/art/pixel.png?size=2");
+        let secure = parse_target("https://cdn.example.com", false).unwrap();
+        assert!(secure.https);
+        assert_eq!(secure.port, 443);
+        assert_eq!(secure.path, "/");
+        let query = parse_target("http://example.com?a=1", false).unwrap();
+        assert_eq!(query.port, 80);
+        assert_eq!(query.path, "/?a=1");
+        assert!(parse_target("http://example.com/x", true).is_err());
+        assert!(parse_target("ftp://example.com/x", false).is_err());
+        assert!(parse_target("https://user@example.com/x", true).is_err());
+        assert!(parse_target("https://example.com:0/x", false).is_err());
+        assert!(parse_target("https://example.com:99999/x", false).is_err());
+        assert!(parse_target("https://[::1]/x", false).is_err());
     }
 }

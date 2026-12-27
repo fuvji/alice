@@ -1,8 +1,8 @@
-# Create "Alice Browser.lnk" beside the launcher.
+# Create "Alice.lnk" beside the launcher.
 $ErrorActionPreference = "Stop"
 
 $root = Split-Path -Parent $PSScriptRoot
-$target = Join-Path $root "Alice Browser.vbs"
+$target = Join-Path $root "Alice.vbs"
 $icon = Join-Path $root "runtime\alice.ico"
 $wscript = Join-Path $env:WINDIR "System32\wscript.exe"
 
@@ -11,7 +11,7 @@ if (-not (Test-Path $target)) {
 }
 
 $shell = New-Object -ComObject WScript.Shell
-$shortcut = $shell.CreateShortcut((Join-Path $root "Alice Browser.lnk"))
+$shortcut = $shell.CreateShortcut((Join-Path $root "Alice.lnk"))
 if (Test-Path $wscript) {
     $shortcut.TargetPath = $wscript
     $shortcut.Arguments = '"' + $target + '"'
@@ -23,4 +23,4 @@ $shortcut.Description = "Run Alice"
 if (Test-Path $icon) { $shortcut.IconLocation = $icon }
 $shortcut.Save()
 
-Write-Output "created $root\Alice Browser.lnk"
+Write-Output "created $root\Alice.lnk"

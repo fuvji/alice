@@ -1,0 +1,40 @@
+name: pages
+
+# Publish site/ to the gh-pages branch whenever the site changes on main, so
+# https://fuvji.github.io/alice/ stays in step with the repository. The site is
+# static: no build step, no external assets.
+on:
+  push:
+    branches: [main]
+    paths:
+      - "site/**"
+      - ".github/workflows/pages.yml"
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  publish:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Check site assets
+        run: bash scripts/check-site.sh
+
+      - name: Publish site to gh-pages
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          stage="$(mktemp -d)"
+          cp -R site/. "$stage/"
+          touch "$stage/.nojekyll"
+          cd "$stage"
+          git init -q -b gh-pages
+          git config user.name "alice-publisher"
+          git config user.email "alice-publisher@users.noreply.github.com"
+          git add -A
+          git commit -q -m "Publish Alice website (${GITHUB_SHA::7})"
+          git push --force "https://x-access-token:${GH_TOKEN}@github.com/${GITHUB_REPOSITORY}.git" gh-pages

@@ -24,7 +24,6 @@ pub enum Icon {
     Plus,
     Search,
     Zoom,
-    History,
     Bookmark,
     Shield,
     Lock,
@@ -35,6 +34,11 @@ pub enum Icon {
     Volume,
     Mute,
     Globe,
+    Edit,
+    Cut,
+    Copy,
+    Paste,
+    SelectAll,
 }
 
 #[repr(C)]
@@ -561,23 +565,6 @@ unsafe fn paint_shape(
             line(cx, cy - 2.8, cx, cy + 2.8);
             line(cx - 2.8, cy, cx + 2.8, cy);
         }
-        Icon::History => {
-            let radius = 8.0;
-            unsafe {
-                (api.draw_arc)(
-                    graphics,
-                    pen,
-                    x(12.0 - radius),
-                    y(12.0 - radius),
-                    radius * 2.0 * unit,
-                    radius * 2.0 * unit,
-                    0.0,
-                    360.0,
-                );
-            }
-            line(12.0, 7.4, 12.0, 12.2);
-            line(12.0, 12.2, 15.4, 14.2);
-        }
         Icon::Bookmark => {
             lines(&[
                 point(x(7.0), y(4.2)),
@@ -641,6 +628,82 @@ unsafe fn paint_shape(
                 point(x(4.0), y(12.0)),
             ]);
             dot(15.9, 8.1, 1.25);
+        }
+        Icon::Edit => {
+            lines(&[
+                point(x(4.6), y(19.4)),
+                point(x(5.6), y(15.2)),
+                point(x(15.6), y(5.2)),
+                point(x(18.8), y(8.4)),
+                point(x(8.8), y(18.4)),
+                point(x(4.6), y(19.4)),
+            ]);
+            line(13.5, 7.3, 16.7, 10.5);
+        }
+        Icon::Cut => {
+            for cy in [8.2f32, 15.8] {
+                let radius = 2.4;
+                unsafe {
+                    (api.draw_arc)(
+                        graphics,
+                        pen,
+                        x(6.4 - radius),
+                        y(cy - radius),
+                        radius * 2.0 * unit,
+                        radius * 2.0 * unit,
+                        0.0,
+                        360.0,
+                    );
+                }
+            }
+            line(8.6, 9.0, 19.4, 17.4);
+            line(8.6, 15.0, 19.4, 6.6);
+        }
+        Icon::Copy => {
+            lines(&[
+                point(x(14.6), y(5.4)),
+                point(x(5.4), y(5.4)),
+                point(x(5.4), y(14.6)),
+            ]);
+            lines(&[
+                point(x(9.2), y(9.2)),
+                point(x(18.8), y(9.2)),
+                point(x(18.8), y(18.8)),
+                point(x(9.2), y(18.8)),
+                point(x(9.2), y(9.2)),
+            ]);
+        }
+        Icon::Paste => {
+            lines(&[
+                point(x(5.6), y(6.4)),
+                point(x(18.4), y(6.4)),
+                point(x(18.4), y(19.6)),
+                point(x(5.6), y(19.6)),
+                point(x(5.6), y(6.4)),
+            ]);
+            lines(&[
+                point(x(9.2), y(6.4)),
+                point(x(9.2), y(4.2)),
+                point(x(14.8), y(4.2)),
+                point(x(14.8), y(6.4)),
+            ]);
+            line(9.2, 11.0, 14.8, 11.0);
+            line(9.2, 14.8, 13.2, 14.8);
+        }
+        Icon::SelectAll => {
+            for bracket in [
+                [point(x(4.8), y(8.4)), point(x(4.8), y(4.8)), point(x(8.4), y(4.8))],
+                [point(x(15.6), y(4.8)), point(x(19.2), y(4.8)), point(x(19.2), y(8.4))],
+                [point(x(19.2), y(15.6)), point(x(19.2), y(19.2)), point(x(15.6), y(19.2))],
+                [point(x(8.4), y(19.2)), point(x(4.8), y(19.2)), point(x(4.8), y(15.6))],
+            ] {
+                lines(&bracket);
+            }
+            lines(&[
+                point(x(7.8), y(12.3)),
+                point(x(10.6), y(15.1)),
+                point(x(16.2), y(9.4)),
+            ]);
         }
         Icon::Settings => {
             line(4.4, 7.4, 19.6, 7.4);

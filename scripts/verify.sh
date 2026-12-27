@@ -63,6 +63,89 @@ else
 fi
 
 echo
+echo "== background video and WebRTC hold proof =="
+if command -v powershell.exe >/dev/null 2>&1; then
+  powershell.exe -NoProfile -ExecutionPolicy Bypass -File scripts/test-media-background.ps1
+else
+  echo "skipped: Windows PowerShell and an interactive desktop are required"
+fi
+
+echo
+echo "== cross-origin frame capture proof =="
+if command -v powershell.exe >/dev/null 2>&1; then
+  powershell.exe -NoProfile -ExecutionPolicy Bypass -File scripts/test-frame-capture.ps1
+else
+  echo "skipped: Windows PowerShell and an interactive desktop are required"
+fi
+
+echo
+echo "== late capture hold proof =="
+if command -v powershell.exe >/dev/null 2>&1; then
+  powershell.exe -NoProfile -ExecutionPolicy Bypass -File scripts/test-late-capture.ps1
+else
+  echo "skipped: Windows PowerShell and an interactive desktop are required"
+fi
+
+echo
+echo "== bookmark edit proof =="
+if command -v powershell.exe >/dev/null 2>&1; then
+  powershell.exe -NoProfile -ExecutionPolicy Bypass -File scripts/test-bookmark-edit.ps1
+else
+  echo "skipped: Windows PowerShell and an interactive desktop are required"
+fi
+
+echo
+echo "== bookmark drag proof =="
+if command -v powershell.exe >/dev/null 2>&1; then
+  powershell.exe -NoProfile -ExecutionPolicy Bypass -File scripts/test-bookmark-drag.ps1
+else
+  echo "skipped: Windows PowerShell and an interactive desktop are required"
+fi
+
+echo
+echo "== download save proof =="
+if command -v powershell.exe >/dev/null 2>&1; then
+  powershell.exe -NoProfile -ExecutionPolicy Bypass -File scripts/test-downloads.ps1
+else
+  echo "skipped: Windows PowerShell and an interactive desktop are required"
+fi
+
+echo
+echo "== image save proof =="
+if command -v powershell.exe >/dev/null 2>&1; then
+  powershell.exe -NoProfile -ExecutionPolicy Bypass -File scripts/test-image-save.ps1
+else
+  echo "skipped: Windows PowerShell and an interactive desktop are required"
+fi
+
+echo
+echo "== chat moderate idle proof =="
+if command -v powershell.exe >/dev/null 2>&1; then
+  powershell.exe -NoProfile -ExecutionPolicy Bypass -File scripts/test-chat-idle.ps1
+else
+  echo "skipped: Windows PowerShell and an interactive desktop are required"
+fi
+
+echo
+echo "== Unix desktop compile checks =="
+if command -v rustc >/dev/null 2>&1; then
+  for target in x86_64-unknown-linux-gnu x86_64-apple-darwin; do
+    libdir="$(rustc --print target-libdir --target "$target" 2>/dev/null || true)"
+    if [ -n "$libdir" ] && [ -d "$libdir" ] && ls "$libdir"/libstd-*.rlib >/dev/null 2>&1; then
+      echo "check $target"
+      cargo check -p alice --target "$target"
+    else
+      echo "skipped: $target standard library is not installed"
+    fi
+  done
+fi
+bash -n scripts/package-unix.sh
+
+echo
+echo "== site assets =="
+bash scripts/check-site.sh
+
+echo
 echo "== live site =="
 if command -v curl >/dev/null 2>&1; then
   code="$(curl -s -o /dev/null -w '%{http_code}' --max-time 20 https://fuvji.github.io/alice/)"

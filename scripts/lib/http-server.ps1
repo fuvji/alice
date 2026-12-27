@@ -18,9 +18,26 @@
 # names), and replies through Send-AliceHttpResponse.
 
 function Start-AliceHttpServer {
-    # Any loopback address (127.0.0.1, 127.0.0.2, ...) must reach the fixture.
-    $listener = New-Object System.Net.Sockets.TcpListener([System.Net.IPAddress]::Any, 0)
-    $listener.Start()
+    param([int]$Port = 0)
+    # Any loopback address (127.0.0.1, 127.0.0.2, ::1, ...) must reach the
+    # fixture, because clients resolve localhost to both families. Prefer the
+    # IPv6 wildcard in dual-stack mode and fall back to the IPv4 wildcard when
+    # the system refuses it. Port 0 picks a free ephemeral port; a fixed port
+    # (for example 80, for clean captures on http://localhost/...) throws when
+    # it is already taken.
+    $listener = $null
+    try {
+        $candidate = New-Object System.Net.Sockets.TcpListener([System.Net.IPAddress]::IPv6Any, $Port)
+        $candidate.Server.DualMode = $true
+        $candidate.Start()
+        $listener = $candidate
+    } catch {
+        $listener = $null
+    }
+    if ($null -eq $listener) {
+        $listener = New-Object System.Net.Sockets.TcpListener([System.Net.IPAddress]::Any, $Port)
+        $listener.Start()
+    }
     [pscustomobject]@{
         Listener = $listener
         Port = $listener.LocalEndpoint.Port
@@ -91,6 +108,7 @@ function Receive-AliceHttpRequest {
         if ($null -eq $text) { return }
         $lines = $text -split "`r`n"
         $parts = $lines[0] -split " "
+        $method = if ($parts.Length -ge 1 -and $parts[0]) { $parts[0] } else { "GET" }
         $path = if ($parts.Length -ge 2) { $parts[1] } else { "/" }
         $headers = @{}
         for ($i = 1; $i -lt $lines.Length; $i++) {
@@ -103,6 +121,7 @@ function Receive-AliceHttpRequest {
             }
         }
         $request = [pscustomobject]@{
+            Method = $method
             Path = $path
             Headers = $headers
             Stream = $stream

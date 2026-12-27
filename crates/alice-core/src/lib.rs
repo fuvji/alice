@@ -49,6 +49,15 @@ pub fn site_origin() -> &'static str {
     include_str!("../../../origin.txt").trim()
 }
 
+/// Raw bundled filter text for engines that block with a WebKit content
+/// blocker rule list instead of the per-request host lookup (Linux and macOS).
+/// The compact hashed table cannot rebuild host names, so those targets carry
+/// the rule text once and turn it into rule lists at start-up.
+#[cfg(any(not(windows), test))]
+pub fn blocker_source() -> &'static str {
+    include_str!("../assets/blocklist.txt")
+}
+
 #[cfg(test)]
 mod tests {
     #[test]
@@ -57,5 +66,19 @@ mod tests {
         assert!(origin.starts_with("https://"));
         assert!(!origin.ends_with('/'));
         assert!(!origin.chars().any(char::is_whitespace));
+    }
+
+    #[cfg(any(not(windows), test))]
+    #[test]
+    fn blocker_source_lists_the_bundled_hosts() {
+        let source = super::blocker_source();
+        let hosts = source
+            .lines()
+            .filter(|line| {
+                let line = line.trim();
+                line.starts_with("||") && line.ends_with('^')
+            })
+            .count();
+        assert!(hosts > 100_000, "only {hosts} host rules in the filter source");
     }
 }

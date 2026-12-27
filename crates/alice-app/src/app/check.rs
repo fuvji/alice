@@ -16,6 +16,9 @@ pub(super) enum Check {
     Find,
     Cosmetic,
     Idle,
+    /// Real window with the single-instance guard skipped, for proof scripts
+    /// that drive the page right-click menu (image save) and the captures.
+    Menu,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -111,6 +114,7 @@ pub(super) fn parse_flags(args: &[String]) -> (Check, Vec<String>) {
             "--find-check" => check = Check::Find,
             "--cosmetic-check" => check = Check::Cosmetic,
             "--idle-check" => check = Check::Idle,
+            "--menu-check" => check = Check::Menu,
             _ if arg.starts_with('-') => {}
             _ => targets.push(arg.clone()),
         }

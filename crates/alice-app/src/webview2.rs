@@ -32,6 +32,7 @@ pub const ENGINE_ARGUMENTS: &str = "--disable-background-networking \
 --disable-default-apps --disable-breakpad --disable-crash-reporter \
 --disable-component-extensions-with-background-pages --no-pings \
 --no-first-run --no-default-browser-check --disable-field-trial-config --disable-notifications \
+--disable-background-mode \
 --accept-lang=en-US,en --lang=en-US --autoplay-policy=no-user-gesture-required \
 --disable-background-timer-throttling --disable-backgrounding-occluded-windows \
 --disable-renderer-backgrounding \
@@ -57,6 +58,9 @@ const IID_CORE_3: GUID = guid(0xa0d6df20, 0x3b92, 0x416d, [0xaa, 0x0c, 0x43, 0x7
 const IID_CORE_13: GUID = guid(0xf75f09a8, 0x667e, 0x4983, [0x88, 0xd6, 0xc8, 0x77, 0x3f, 0x31, 0x5e, 0x84]);
 const IID_PROFILE: GUID = guid(0x79110ad3, 0xcd5d, 0x4373, [0x8b, 0xc3, 0xc6, 0x06, 0x58, 0xf1, 0x7a, 0x5f]);
 const IID_CONTROLLER2: GUID = guid(0xc979903e, 0xd4ca, 0x4228, [0x92, 0xeb, 0x47, 0xee, 0x3f, 0xa9, 0x6e, 0xab]);
+const IID_CORE_4: GUID = guid(0x20d02d59, 0x6df2, 0x42dc, [0xbd, 0x06, 0xf9, 0x8a, 0x69, 0x4b, 0x13, 0x02]);
+const IID_FRAME2: GUID = guid(0x7a6a5834, 0xd185, 0x4dbf, [0xb6, 0x3f, 0x4a, 0x9b, 0xc4, 0x31, 0x07, 0xd4]);
+const IID_FRAME3: GUID = guid(0xb50d82cc, 0xcc28, 0x481d, [0x96, 0x14, 0xcb, 0x04, 0x88, 0x95, 0xe6, 0xa0]);
 
 pub type CreateEnvironment = unsafe extern "system" fn(
     browser_folder: *const u16,
@@ -92,6 +96,11 @@ pub const EVENT_WEB_RESOURCE: u32 = 7;
 pub const EVENT_PERMISSION_REQUESTED: u32 = 8;
 pub const EVENT_AUDIO: u32 = 9;
 pub const EVENT_ZOOM_CHANGED: u32 = 10;
+pub const EVENT_FRAME_CREATED: u32 = 11;
+pub const EVENT_FRAME_DESTROYED: u32 = 12;
+pub const EVENT_DOWNLOAD_STARTING: u32 = 13;
+pub const EVENT_DOWNLOAD_STATE: u32 = 14;
+pub const EVENT_WEB_MESSAGE: u32 = 15;
 
 /// WebView2 permission kinds (COREWEBVIEW2_PERMISSION_KIND).
 pub const PERMISSION_MICROPHONE: i32 = 1;
@@ -230,6 +239,17 @@ pub struct PermissionArgsVtbl {
 }
 
 #[repr(C)]
+pub struct WebMessageArgsVtbl {
+    pub query_interface:
+        unsafe extern "system" fn(*mut c_void, *const c_void, *mut *mut c_void) -> Hr,
+    pub add_ref: unsafe extern "system" fn(*mut c_void) -> u32,
+    pub release: unsafe extern "system" fn(*mut c_void) -> u32,
+    pub _get_source: *const c_void,
+    pub _get_web_message_as_json: *const c_void,
+    pub try_get_web_message_as_string: unsafe extern "system" fn(*mut c_void, *mut *mut u16) -> Hr,
+}
+
+#[repr(C)]
 pub struct SettingsVtbl {
     pub query_interface:
         unsafe extern "system" fn(*mut c_void, *const c_void, *mut *mut c_void) -> Hr,
@@ -299,7 +319,8 @@ pub struct CoreVtbl {
     pub reload: unsafe extern "system" fn(*mut c_void) -> Hr,
     pub _post_web_message_as_json: *const c_void,
     pub _post_web_message_as_string: *const c_void,
-    pub _add_web_message_received: *const c_void,
+    pub add_web_message_received:
+        unsafe extern "system" fn(*mut c_void, *mut EventHandler, *mut Token) -> Hr,
     pub _remove_web_message_received: *const c_void,
     pub _call_devtools_protocol_method: *const c_void,
     pub _get_browser_process_id: *const c_void,
@@ -351,9 +372,20 @@ pub struct NewWindowArgsVtbl {
     pub add_ref: *const c_void,
     pub release: *const c_void,
     pub get_uri: unsafe extern "system" fn(*mut c_void, *mut *mut u16) -> Hr,
-    pub _unused_1: *const c_void,
-    pub _unused_2: *const c_void,
+    pub put_new_window: unsafe extern "system" fn(*mut c_void, *mut c_void) -> Hr,
+    pub _get_new_window: *const c_void,
     pub put_handled: unsafe extern "system" fn(*mut c_void, i32) -> Hr,
+    pub _get_handled: *const c_void,
+    pub _get_is_user_initiated: *const c_void,
+    pub get_deferral: unsafe extern "system" fn(*mut c_void, *mut *mut c_void) -> Hr,
+}
+
+#[repr(C)]
+pub struct DeferralVtbl {
+    pub query_interface: *const c_void,
+    pub add_ref: *const c_void,
+    pub release: *const c_void,
+    pub complete: unsafe extern "system" fn(*mut c_void) -> Hr,
 }
 
 #[repr(C)]
@@ -1097,13 +1129,16 @@ pub unsafe fn core_get_settings(core: *mut c_void) -> *mut c_void {
 pub unsafe fn settings_harden(settings: *mut c_void) {
     let vt = unsafe { vtbl::<SettingsVtbl>(settings) };
     unsafe {
-        // No host bridge, no alert/confirm popups, no status bar, no devtools,
-        // no host objects. Context menus stay on for copy/paste and links.
-        (vt.put_web_message)(settings, 0);
+        // Web messages stay on for internal page links (alice: actions); the
+        // host ignores every message from a tab that is not an internal page.
+        // No alert/confirm popups, no status bar, no devtools, no host objects.
+        // The engine context menu is off: pages send the right click to the
+        // host, which draws Alice's rounded menu instead.
+        (vt.put_web_message)(settings, 1);
         (vt.put_script_dialogs)(settings, 0);
         (vt.put_status_bar)(settings, 0);
         (vt.put_devtools)(settings, 0);
-        (vt.put_context_menus)(settings, 1);
+        (vt.put_context_menus)(settings, 0);
         (vt.put_host_objects)(settings, 0);
     }
     // ICoreWebView2Settings4: no form autofill and no password autosave.
@@ -1140,6 +1175,32 @@ pub unsafe fn core_add_web_resource_requested(core: *mut c_void, handler: *mut E
 pub unsafe fn core_add_permission_requested(core: *mut c_void, handler: *mut EventHandler) -> Hr {
     let mut token: Token = 0;
     unsafe { (vtbl::<CoreVtbl>(core).add_permission_requested)(core, handler, &mut token) }
+}
+
+/// Subscribe to WebMessageReceived on ICoreWebView2 (slot 34). Internal pages
+/// post their alice: action links through window.chrome.webview.postMessage.
+pub unsafe fn core_add_web_message_received(
+    core: *mut c_void,
+    app: *mut c_void,
+    tag: usize,
+    callback: EventCallback,
+) -> Hr {
+    let handler = unsafe { event_handler(app, tag, EVENT_WEB_MESSAGE, callback) };
+    let mut token: Token = 0;
+    unsafe { (vtbl::<CoreVtbl>(core).add_web_message_received)(core, handler, &mut token) }
+}
+
+/// String posted by the page, or an empty string when the message is not a
+/// plain string.
+pub unsafe fn web_message_string(args: *mut c_void) -> String {
+    let mut message = std::ptr::null_mut();
+    let hr = unsafe {
+        (vtbl::<WebMessageArgsVtbl>(args).try_get_web_message_as_string)(args, &mut message)
+    };
+    if hr < 0 || message.is_null() {
+        return String::new();
+    }
+    unsafe { crate::win32::take_com_string(message) }
 }
 
 /// Permission kind a page is asking for, or 0 when unknown.
@@ -1509,6 +1570,40 @@ pub unsafe fn new_window_handled(args: *mut c_void, handled: bool) {
     }
 }
 
+/// Take a deferral (slot 9) on NewWindowRequested so the host can create the
+/// new tab's view and hand it to the engine before the request completes.
+pub unsafe fn new_window_deferral(args: *mut c_void) -> *mut c_void {
+    let mut deferral = std::ptr::null_mut();
+    if args.is_null() {
+        return deferral;
+    }
+    let hr = unsafe { (vtbl::<NewWindowArgsVtbl>(args).get_deferral)(args, &mut deferral) };
+    if hr < 0 {
+        std::ptr::null_mut()
+    } else {
+        deferral
+    }
+}
+
+/// Host the new window in `core` (put_NewWindow, slot 4). The engine then runs
+/// the original navigation there, including a form POST body.
+pub unsafe fn new_window_set(args: *mut c_void, core: *mut c_void) -> bool {
+    if args.is_null() || core.is_null() {
+        return false;
+    }
+    unsafe { (vtbl::<NewWindowArgsVtbl>(args).put_new_window)(args, core) >= 0 }
+}
+
+/// Complete a deferral taken with `new_window_deferral` (slot 3).
+pub unsafe fn deferral_complete(deferral: *mut c_void) {
+    if deferral.is_null() {
+        return;
+    }
+    unsafe {
+        (vtbl::<DeferralVtbl>(deferral).complete)(deferral);
+    }
+}
+
 pub unsafe fn accelerator_key(args: *mut c_void) -> u32 {
     let mut key = 0u32;
     unsafe {
@@ -1699,6 +1794,239 @@ pub unsafe fn core_set_dark_scheme(core: *mut c_void) -> bool {
     }
     unsafe { com_release(object) };
     ok
+}
+
+/// Subscribe to iframe creation events on ICoreWebView2_4 (slot 73).
+pub unsafe fn core_add_frame_created(
+    core: *mut c_void,
+    app: *mut c_void,
+    tag: usize,
+    callback: EventCallback,
+) -> Hr {
+    let (object, entry) = unsafe { interface_entry(core, &IID_CORE_4, 73) };
+    if object.is_null() {
+        return 0x8000_4002u32 as i32;
+    }
+    let handler = unsafe { event_handler(app, tag, EVENT_FRAME_CREATED, callback) };
+    let add: unsafe extern "system" fn(*mut c_void, *mut EventHandler, *mut Token) -> Hr =
+        unsafe { std::mem::transmute(entry) };
+    let mut token: Token = 0;
+    let hr = unsafe { add(object, handler, &mut token) };
+    unsafe { com_release(object) };
+    hr
+}
+
+/// Subscribe to DownloadStarting on ICoreWebView2_4 (slot 75). Args carry the
+/// download operation (slot 3), ResultFilePath (slots 6/7) and Handled (8/9).
+pub unsafe fn core_add_download_starting(
+    core: *mut c_void,
+    app: *mut c_void,
+    tag: usize,
+    callback: EventCallback,
+) -> Hr {
+    let (object, entry) = unsafe { interface_entry(core, &IID_CORE_4, 75) };
+    if object.is_null() {
+        return 0x8000_4002u32 as i32;
+    }
+    let handler = unsafe { event_handler(app, tag, EVENT_DOWNLOAD_STARTING, callback) };
+    let add: unsafe extern "system" fn(*mut c_void, *mut EventHandler, *mut Token) -> Hr =
+        unsafe { std::mem::transmute(entry) };
+    let mut token: Token = 0;
+    let hr = unsafe { add(object, handler, &mut token) };
+    unsafe { com_release(object) };
+    hr
+}
+
+/// Suggested file path of a DownloadStarting event args object (slot 6).
+pub unsafe fn download_starting_path(args: *mut c_void) -> String {
+    if args.is_null() {
+        return String::new();
+    }
+    let table = unsafe { *(args as *mut *const *const c_void) };
+    let get: unsafe extern "system" fn(*mut c_void, *mut *mut u16) -> Hr =
+        unsafe { std::mem::transmute(*table.add(6)) };
+    let mut path = std::ptr::null_mut();
+    if unsafe { get(args, &mut path) } < 0 {
+        return String::new();
+    }
+    unsafe { crate::win32::take_com_string(path) }
+}
+
+/// Put_ResultFilePath (slot 7). True when the engine accepted the path.
+pub unsafe fn download_start_path(args: *mut c_void, path: &str) -> bool {
+    if args.is_null() {
+        return false;
+    }
+    let table = unsafe { *(args as *mut *const *const c_void) };
+    let put: unsafe extern "system" fn(*mut c_void, *const u16) -> Hr =
+        unsafe { std::mem::transmute(*table.add(7)) };
+    let wide = crate::win32::wide(path);
+    unsafe { put(args, wide.as_ptr()) >= 0 }
+}
+
+/// Put_Handled (slot 9). True suppresses the engine download dialog.
+pub unsafe fn download_start_handled(args: *mut c_void, handled: bool) {
+    if args.is_null() {
+        return;
+    }
+    let table = unsafe { *(args as *mut *const *const c_void) };
+    let put: unsafe extern "system" fn(*mut c_void, i32) -> Hr =
+        unsafe { std::mem::transmute(*table.add(9)) };
+    unsafe {
+        let _ = put(args, if handled { 1 } else { 0 });
+    }
+}
+
+/// Download operation carried by DownloadStarting event args (slot 3).
+pub unsafe fn download_starting_operation(args: *mut c_void) -> *mut c_void {
+    if args.is_null() {
+        return std::ptr::null_mut();
+    }
+    let table = unsafe { *(args as *mut *const *const c_void) };
+    let get: unsafe extern "system" fn(*mut c_void, *mut *mut c_void) -> Hr =
+        unsafe { std::mem::transmute(*table.add(3)) };
+    let mut operation = std::ptr::null_mut();
+    if unsafe { get(args, &mut operation) } < 0 {
+        return std::ptr::null_mut();
+    }
+    operation
+}
+
+/// Subscribe to StateChanged on an ICoreWebView2DownloadOperation (slot 7).
+pub unsafe fn download_add_state_changed(
+    operation: *mut c_void,
+    app: *mut c_void,
+    tag: usize,
+    callback: EventCallback,
+) -> Hr {
+    if operation.is_null() {
+        return 0x8000_4002u32 as i32;
+    }
+    let table = unsafe { *(operation as *mut *const *const c_void) };
+    let handler = unsafe { event_handler(app, tag, EVENT_DOWNLOAD_STATE, callback) };
+    let add: unsafe extern "system" fn(*mut c_void, *mut EventHandler, *mut Token) -> Hr =
+        unsafe { std::mem::transmute(*table.add(7)) };
+    let mut token: Token = 0;
+    unsafe { add(operation, handler, &mut token) }
+}
+
+/// Current COREWEBVIEW2_DOWNLOAD_STATE of an operation (slot 16):
+/// 0 = in progress, 1 = interrupted, 2 = completed.
+pub unsafe fn download_state(operation: *mut c_void) -> i32 {
+    if operation.is_null() {
+        return 1;
+    }
+    let table = unsafe { *(operation as *mut *const *const c_void) };
+    let get: unsafe extern "system" fn(*mut c_void, *mut i32) -> Hr =
+        unsafe { std::mem::transmute(*table.add(16)) };
+    let mut state = 0i32;
+    if unsafe { get(operation, &mut state) } < 0 {
+        return 1;
+    }
+    state
+}
+
+/// Frame carried by a FrameCreated event args object (slot 3, owned ref).
+pub unsafe fn frame_created_frame(args: *mut c_void) -> *mut c_void {
+    if args.is_null() {
+        return std::ptr::null_mut();
+    }
+    let table = unsafe { *(args as *mut *const *const c_void) };
+    let get: unsafe extern "system" fn(*mut c_void, *mut *mut c_void) -> Hr =
+        unsafe { std::mem::transmute(*table.add(3)) };
+    let mut frame = std::ptr::null_mut();
+    if unsafe { get(args, &mut frame) } < 0 {
+        return std::ptr::null_mut();
+    }
+    frame
+}
+
+pub unsafe fn frame_query_frame2(frame: *mut c_void) -> *mut c_void {
+    unsafe { query_interface(frame, &IID_FRAME2) }
+}
+
+pub unsafe fn frame_query_frame3(frame: *mut c_void) -> *mut c_void {
+    unsafe { query_interface(frame, &IID_FRAME3) }
+}
+
+/// Subscribe to this iframe's Destroyed event (ICoreWebView2Frame slot 8).
+pub unsafe fn frame_add_destroyed(
+    frame: *mut c_void,
+    app: *mut c_void,
+    tag: usize,
+    callback: EventCallback,
+) -> bool {
+    if frame.is_null() {
+        return false;
+    }
+    let handler = unsafe { event_handler(app, tag, EVENT_FRAME_DESTROYED, callback) };
+    let table = unsafe { *(frame as *mut *const *const c_void) };
+    let add: unsafe extern "system" fn(*mut c_void, *mut EventHandler, *mut Token) -> Hr =
+        unsafe { std::mem::transmute(*table.add(8)) };
+    let mut token: Token = 0;
+    unsafe { add(frame, handler, &mut token) >= 0 }
+}
+
+/// Route iframe microphone/camera requests through the same gesture policy.
+/// ICoreWebView2Frame3 adds PermissionRequested at slot 24.
+pub unsafe fn frame_add_permission_requested(
+    frame3: *mut c_void,
+    app: *mut c_void,
+    tag: usize,
+    callback: EventCallback,
+) -> Hr {
+    if frame3.is_null() {
+        return 0x8000_4003u32 as i32;
+    }
+    let handler = unsafe { event_handler(app, tag, EVENT_PERMISSION_REQUESTED, callback) };
+    let table = unsafe { *(frame3 as *mut *const *const c_void) };
+    let add: unsafe extern "system" fn(*mut c_void, *mut EventHandler, *mut Token) -> Hr =
+        unsafe { std::mem::transmute(*table.add(24)) };
+    let mut token: Token = 0;
+    unsafe { add(frame3, handler, &mut token) }
+}
+
+/// Run the probe inside one iframe (ICoreWebView2Frame2 slot 19).
+pub unsafe fn frame_execute_script_result(
+    frame2: *mut c_void,
+    script: &str,
+    app: *mut c_void,
+    tag: usize,
+    generation: u64,
+    callback: ScriptResultCallback,
+) -> Hr {
+    if frame2.is_null() {
+        return 0x8000_4003u32 as i32;
+    }
+    let script = crate::win32::wide(script);
+    let handler = Box::into_raw(Box::new(ExecuteHandler {
+        vtbl: &EXECUTE_VTBL,
+        refs: 1,
+        app,
+        tag,
+        generation,
+        callback,
+    }));
+    let table = unsafe { *(frame2 as *mut *const *const c_void) };
+    let run: unsafe extern "system" fn(*mut c_void, *const u16, *mut c_void) -> Hr =
+        unsafe { std::mem::transmute(*table.add(19)) };
+    let hr = unsafe { run(frame2, script.as_ptr(), handler as *mut c_void) };
+    unsafe {
+        execute_release(handler);
+    }
+    hr
+}
+
+/// Safe to call after destruction: reports whether the iframe is gone.
+pub unsafe fn frame_is_destroyed(frame: *mut c_void) -> bool {
+    if frame.is_null() {
+        return true;
+    }
+    let table = unsafe { *(frame as *mut *const *const c_void) };
+    let get: unsafe extern "system" fn(*mut c_void, *mut i32) -> Hr =
+        unsafe { std::mem::transmute(*table.add(10)) };
+    let mut value = 0i32;
+    unsafe { get(frame, &mut value) >= 0 && value != 0 }
 }
 
 /// Run an expression in the page and hand its JSON result back to `callback`.

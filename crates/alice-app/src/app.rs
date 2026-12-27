@@ -12,7 +12,7 @@ use std::path::PathBuf;
 use std::ptr;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Mutex, OnceLock};
-use std::time::{Instant, SystemTime, UNIX_EPOCH};
+use std::time::Instant;
 
 use alice_core::{
     engine, resolve, BlockReason, FilterEngine, HeaderPlan, Resolution, ResourceType, Session,
@@ -27,6 +27,9 @@ use crate::win32::*;
 mod check;
 use check::Check;
 mod bookmark_ui;
+mod context_menu;
+mod downloads_panel;
+mod image_save;
 mod menu;
 mod pages;
 use pages::{
@@ -65,11 +68,13 @@ const GLYPH: i32 = 20;
 const FIELD_RADIUS: i32 = 14;
 const TAB_RADIUS: i32 = 14;
 const CLOSE: i32 = 20;
-/// Combined `− 100% +` zoom control in the toolbar.
+/// Combined `− value% +` zoom control in the toolbar.
 const ZOOM_MINUS: i32 = 26;
 const ZOOM_VALUE: i32 = 46;
 const ZOOM_PLUS: i32 = 26;
 const ZOOM_PAD: i32 = 3;
+/// New tabs start at 90% zoom; a click on the zoom percentage returns here.
+const DEFAULT_ZOOM: f64 = 0.9;
 /// Standard browser zoom levels; stepping always lands on one of these.
 const ZOOM_STEPS: [f64; 13] = [
     0.5, 0.67, 0.75, 0.8, 0.9, 1.0, 1.1, 1.25, 1.5, 1.75, 2.0, 2.5, 3.0,
@@ -95,14 +100,21 @@ const SLEEP_BACKGROUND_MS: u64 = 0;
 /// renderer process. The tab keeps its title and address; selecting it builds
 /// a fresh view and loads the page again.
 const RELEASE_AFTER_MS: u64 = 30_000;
-/// While a tab is audible or holds a microphone/camera/screen track, the
-/// governor polls one page counter at this interval to learn when the call
-/// or stream ends. No timer, audio or renderer state is touched.
+/// While a tab is audible, holds a capture track or call, plays media in
+/// the active tab, or has a live chat socket, the governor polls the page
+/// counters at this interval to learn when they end. No page state is touched.
 const MEDIA_PROBE_MS: u64 = 1_500;
+/// How long the toolbar zoom pill stays after a zoom change.
+const ZOOM_SHOW_MS: u64 = 1_600;
 /// A probe with no callback after this long is ignored so a stalled renderer
 /// can never block rest forever.
 const MEDIA_PROBE_STALE_MS: u64 = 1_000;
-const MEDIA_PROBE_SCRIPT: &str = "(() => { try { return (typeof window.__aliceCaptureActive === 'function') ? window.__aliceCaptureActive() : 0; } catch (_) { return 0; } })()";
+/// Minimum background time before rest, with probes at each tick, so capture
+/// that resolves just after minimize is seen before any tab is suspended.
+const MEDIA_PROBE_SETTLE_MS: u64 = 750;
+const MEDIA_PROBE_SCRIPT: &str = "(() => { try { const c = (typeof window.__aliceCaptureActive === 'function') ? window.__aliceCaptureActive() : 0; const p = (typeof window.__aliceMediaPlaying === 'function') ? window.__aliceMediaPlaying() : 0; const l = (typeof window.__aliceLiveSockets === 'function') ? window.__aliceLiveSockets() : 0; return (c * 65536) + (p * 256) + l; } catch (_) { return 0; } })()";
+/// Largest probe answer the native side accepts: 64 of each counter.
+const MEDIA_PROBE_MAX: u32 = (64 << 16) + (64 << 8) + 64;
 const SIZE_MINIMIZED: usize = 1;
 
 const ADDRESS_HINT: &str = "Search or enter address";
@@ -132,6 +144,8 @@ const TEXT_DIM: u32 = rgb(0xa4, 0xa8, 0xb6);
 const TEXT_OFF: u32 = rgb(0x55, 0x59, 0x64);
 const ICON_TEXT: u32 = rgb(0xc8, 0xcd, 0xda);
 const ACCENT: u32 = rgb(0x7c, 0x8c, 0xff);
+/// Soft accent wash behind the download button while a download is active.
+const ACCENT_SOFT: u32 = rgb(0x25, 0x29, 0x4b);
 const LINE: u32 = rgb(0x23, 0x25, 0x2c);
 const FIELD_LINE: u32 = rgb(0x31, 0x34, 0x3f);
 const ACTIVE_TAB: u32 = rgb(0x25, 0x28, 0x31);
@@ -140,7 +154,6 @@ const WM_APP_NEW_TAB: u32 = 0x8001;
 const WM_APP_CLOSE_TAB: u32 = 0x8002;
 const WM_APP_CYCLE_TAB: u32 = 0x8003;
 const WM_APP_BOOKMARKS: u32 = 0x8004;
-const WM_APP_HISTORY: u32 = 0x8005;
 const WM_APP_REOPEN_TAB: u32 = 0x8006;
 const WM_APP_EDIT_BOOKMARK: u32 = 0x8007;
 const WM_APP_UPDATE: u32 = 0x8008;
@@ -148,6 +161,16 @@ const WM_APP_MENU: u32 = 0x8009;
 const WM_APP_ICONS: u32 = 0x800A;
 const WM_APP_SELECT_TAB: u32 = 0x800B;
 const WM_APP_ZOOM: u32 = 0x800C;
+const WM_APP_BOOKMARKS_BAR: u32 = 0x800D;
+const WM_APP_DOWNLOADS: u32 = 0x800E;
+const WM_APP_DOWNLOADS_PANEL: u32 = 0x800F;
+const WM_APP_CONTEXT_MENU: u32 = 0x8010;
+const WM_APP_IMAGE_SAVED: u32 = 0x8011;
+/// Downloads panel actions posted from its popup window.
+const DL_PANEL_SHOW_ALL: usize = 1;
+const DL_PANEL_FOLDER: usize = 2;
+const DL_PANEL_CLEAR: usize = 3;
+const DL_PANEL_OPEN: usize = 4;
 const UPDATE_RECHECK_MS: u64 = 6 * 60 * 60 * 1_000;
 const UPDATE_INSTALL_REST_MS: u64 = 4_000;
 const MB_ICONINFORMATION: u32 = 0x0000_0040;
@@ -155,7 +178,7 @@ const MB_ICONINFORMATION: u32 = 0x0000_0040;
 const MENU_NEW_TAB: usize = 101;
 const MENU_BOOKMARK: usize = 102;
 const MENU_BOOKMARKS: usize = 103;
-const MENU_HISTORY: usize = 104;
+const MENU_DOWNLOADS: usize = 104;
 const MENU_ZOOM: usize = 105;
 const MENU_TOGGLE_ADS: usize = 108;
 const MENU_TOGGLE_HTTPS: usize = 109;
@@ -170,10 +193,38 @@ const fn rgb(r: u8, g: u8, b: u8) -> u32 {
     ((b as u32) << 16) | ((g as u32) << 8) | (r as u32)
 }
 
+/// One live iframe of the tab's current top-level document. Both COM
+/// references are owned by the tab and released when the frame ends or the
+/// top-level document changes.
+struct FrameEntry {
+    frame: *mut c_void,
+    frame2: *mut c_void,
+}
+
+/// A NewWindowRequested request held open while the new tab's view is created.
+/// The engine navigates that view itself through put_NewWindow, so a form POST
+/// body (for example the OBS Studio download redirect) is kept.
+struct PendingWindow {
+    args: *mut c_void,
+    deferral: *mut c_void,
+    uri: String,
+}
+
+/// What the open right-click menu acts on. The selection, link and image
+/// values are read from the page when the menu opens.
+#[derive(Default)]
+struct PageMenuContext {
+    selection: String,
+    link: String,
+    image: String,
+}
+
 struct Tab {
     id: usize,
     controller: *mut c_void,
     core: *mut c_void,
+    /// Open NewWindowRequested request that waits for this tab's first view.
+    pending_window: Option<PendingWindow>,
     title: String,
     url: String,
     /// Lowercase host of `url`, kept in step with it so every subresource
@@ -199,14 +250,37 @@ struct Tab {
     audible: bool,
     /// The whole view is muted (ICoreWebView2_8 IsMuted).
     muted: bool,
-    /// The page holds a live microphone, camera or screen-capture track.
+    /// The page holds a live microphone, camera or screen-capture track, or
+    /// a connected WebRTC peer with a live track.
     media_capture: bool,
+    /// The page is playing audio or video (including muted video). This holds
+    /// the session only while the tab is active, so hidden media tabs rest.
+    media_playing: bool,
+    /// The page holds an open WebSocket. Chat and team web apps use this so
+    /// the session stays in moderate idle and never drops the connection.
+    websocket_live: bool,
     /// A capture probe is waiting for its script result.
     media_probe_pending: bool,
     /// Tick when the last capture probe was sent.
     media_probe_at: u64,
     /// Increments for every probe so stale results are dropped.
     media_probe_gen: u64,
+    /// Iframes of the current top-level document, probed with the top-level
+    /// page so capture inside cross-origin frames is seen too.
+    frames: Vec<FrameEntry>,
+    /// Probe answers received so far for the current probe generation.
+    media_probe_results: u32,
+    /// Probe answers expected for the current probe generation: top-level
+    /// page plus every tracked iframe.
+    media_probe_expected: u32,
+    /// Summed live capture tracks and active peers reported by all answers of
+    /// this probe.
+    media_probe_count: u32,
+    /// Summed playing audio/video elements reported by all answers of this
+    /// probe.
+    media_probe_playing: u32,
+    /// Summed open WebSockets reported by all answers of this probe.
+    media_probe_live: u32,
     /// Zoom factor remembered across tab switches and view rebuilds.
     zoom: f64,
     /// WebView2 id of the registered YouTube ad script, empty when none.
@@ -216,6 +290,12 @@ struct Tab {
     ad_script_gen: u64,
     /// Reload the tab once a pending script registration completes.
     ad_reload_pending: bool,
+    /// Initial navigation is waiting for document-start scripts to register.
+    navigate_pending: bool,
+    /// The capture guard registration callback has not arrived yet.
+    media_script_pending: bool,
+    /// The ad script registration callback has not arrived yet.
+    ad_script_pending: bool,
 }
 
 impl Tab {
@@ -233,11 +313,19 @@ struct Bookmark {
     url: String,
 }
 
+/// One file saved through the engine this session. Downloads are not written
+/// to disk as a list, so nothing about past browsing is kept.
 #[derive(Clone, Debug, PartialEq, Eq)]
-struct HistoryEntry {
-    title: String,
-    url: String,
-    visited: u64,
+struct DownloadEntry {
+    id: usize,
+    name: String,
+    path: String,
+    /// The engine is still writing the file.
+    active: bool,
+    /// The engine reported a failed or interrupted transfer.
+    interrupted: bool,
+    /// The user opened the file from the Downloads page or panel.
+    checked: bool,
 }
 
 struct App {
@@ -251,8 +339,12 @@ struct App {
     hover_close: Option<usize>,
     hover_mute: Option<usize>,
     hover_bookmark: Option<usize>,
+    /// Chip pressed or dragged on the bookmarks bar.
+    drag_bookmark: Option<BookmarkDrag>,
     hover_new_tab: bool,
     font_ui: HFONT,
+    /// 11 px font for status lines and footer buttons in the downloads panel.
+    font_small: HFONT,
     brush_bg: HBRUSH,
     brush_bar: HBRUSH,
     brush_button: HBRUSH,
@@ -269,8 +361,12 @@ struct App {
     env: *mut c_void,
     session: Session,
     settings: Settings,
+    /// Show bookmarks under the toolbar; toggled in Settings or with
+    /// Ctrl+Shift+B, like Chromium's bookmark bar switch.
+    bookmarks_bar: bool,
     bookmarks: Vec<Bookmark>,
-    history: Vec<HistoryEntry>,
+    downloads: Vec<DownloadEntry>,
+    next_download: usize,
     dpi: u32,
     initial: String,
     edit_focused: bool,
@@ -278,6 +374,12 @@ struct App {
     /// All controllers are hidden and suspended while Alice is in the
     /// background or the user is idle. The active tab wakes on input.
     resting: bool,
+    /// Moderate idle: a chat tab holds a live socket, so the session stays
+    /// awake at 1 Hz and never suspends that tab. Returning wakes at once.
+    moderate: bool,
+    /// Tick until which the toolbar zoom pill is visible. A zoom change sets
+    /// it; the pill hides again when it passes.
+    zoom_until: u64,
     /// Tick when Alice last became background or idle.
     background_since: Option<u64>,
     /// Tick when full rest began, used by the background updater.
@@ -296,6 +398,16 @@ struct App {
     update_status: String,
     /// Open Helium-style main menu popup, if any.
     menu: Option<menu::Menu>,
+    /// Open Chromium-style downloads panel popup, if any.
+    downloads_panel: Option<downloads_panel::DownloadsPanel>,
+    /// Open rounded right-click menu popup, if any.
+    context_menu: Option<context_menu::ContextMenu>,
+    /// What the open page context menu acts on (selection, link, image).
+    page_menu: PageMenuContext,
+    /// Target of the open right-click menu (page, bookmark or address bar).
+    menu_target: context_menu::Target,
+    /// Zoom that new tabs start at; saved from the zoom controls only.
+    default_zoom: f64,
     /// Loaded bookmark favicons keyed by host.
     favicons: HashMap<String, HICON>,
     check: check::Runtime,
@@ -305,6 +417,14 @@ struct UpdateMessage {
     result: update::CheckResult,
     prepared: Option<Result<PathBuf, String>>,
     manual: bool,
+}
+
+/// Result posted from the image-save worker thread. `fallback` is the file
+/// name used for an Interrupted entry when the download fails.
+struct ImageSaveMessage {
+    url: String,
+    fallback: String,
+    result: Result<(PathBuf, u64), String>,
 }
 
 struct TabHit {
@@ -319,12 +439,24 @@ struct BookHit {
     rect: RECT,
 }
 
+/// A press on a bookmark chip that becomes a drag reorder once the pointer
+/// moves past a small threshold.
+#[derive(Clone, Copy)]
+struct BookmarkDrag {
+    index: usize,
+    start_x: i32,
+    start_y: i32,
+    x: i32,
+    dragging: bool,
+}
+
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Tool {
     Back,
     Forward,
     Reload,
     Star,
+    Download,
     Menu,
 }
 
@@ -367,6 +499,7 @@ struct Toolbar {
     zoom_minus: RECT,
     zoom_value: RECT,
     zoom_plus: RECT,
+    download: RECT,
     menu: RECT,
 }
 
@@ -394,6 +527,7 @@ impl Toolbar {
             Tool::Forward => self.forward,
             Tool::Reload => self.reload,
             Tool::Star => self.star,
+            Tool::Download => self.download,
             Tool::Menu => self.menu,
         }
     }
@@ -404,6 +538,7 @@ impl Toolbar {
             Tool::Forward,
             Tool::Reload,
             Tool::Star,
+            Tool::Download,
             Tool::Menu,
         ] {
             let rect = self.rect(tool);
@@ -504,7 +639,10 @@ pub fn run() {
         .spawn(FilterEngine::bundled);
     let (check, targets) = check::parse_flags(&args);
     let target = check::target(check, &targets);
-    let mut prefs = load_preferences();
+            let mut prefs = load_preferences();
+        // Alice keeps no browsing history. Delete any file left by an older
+        // build so no past visits stay on disk.
+        let _ = fs::remove_file(app_dir().join("history.tsv"));
     check::apply_preferences(check, &mut prefs);
     let initial = initial_url(&target);
     let runtime = check::Runtime::new(check, &targets, &initial);
@@ -532,6 +670,7 @@ pub fn run() {
                         forward_url(existing, &initial);
                     }
                     ShowWindow(existing, SW_RESTORE);
+                    ShowWindow(existing, SW_SHOWMAXIMIZED);
                     SetForegroundWindow(existing);
                 }
                 return;
@@ -568,11 +707,11 @@ pub fn run() {
             lpsz_class_name: class_name.as_ptr(),
         };
         if RegisterClassW(&class) == 0 {
-            fatal("Alice Browser could not register its window class.");
+            fatal("Alice could not register its window class.");
             return;
         }
 
-        let title = wide("Alice Browser");
+        let title = wide("Alice");
         let hwnd = CreateWindowExW(
             0,
             class_name.as_ptr(),
@@ -588,7 +727,7 @@ pub fn run() {
             ptr::null_mut(),
         );
         if hwnd.is_null() {
-            fatal("Alice Browser could not create its window.");
+            fatal("Alice could not create its window.");
             return;
         }
         dark_frame(hwnd);
@@ -607,10 +746,10 @@ pub fn run() {
         boot_mark("window_created");
         let face_ui = wide("Segoe UI");
         let settings = prefs.settings;
+        let bookmarks_bar = prefs.bookmarks_bar;
         let session = Session::new_lazy(settings);
         boot_mark("session_ready");
         let bookmarks = load_bookmarks();
-        let history = load_history();
         let mut app = Box::new(App {
             hwnd,
             edit: ptr::null_mut(),
@@ -622,10 +761,27 @@ pub fn run() {
             hover_close: None,
             hover_mute: None,
             hover_bookmark: None,
+            drag_bookmark: None,
             hover_new_tab: false,
             // Compact browser type: 13 px Segoe UI at thin weight (100).
             font_ui: CreateFontW(
                 -(13 * dpi as i32 / 96),
+                0,
+                0,
+                0,
+                UI_FONT_WEIGHT,
+                0,
+                0,
+                0,
+                DEFAULT_CHARSET,
+                0,
+                0,
+                CLEARTYPE_QUALITY,
+                DEFAULT_PITCH | FF_DONTCARE,
+                face_ui.as_ptr(),
+            ),
+            font_small: CreateFontW(
+                -(11 * dpi as i32 / 96),
                 0,
                 0,
                 0,
@@ -656,13 +812,17 @@ pub fn run() {
             env: ptr::null_mut(),
             session,
             settings,
+            bookmarks_bar,
             bookmarks,
-            history,
+            downloads: Vec::new(),
+            next_download: 1,
             dpi,
             initial,
             edit_focused: false,
             closed: Vec::new(),
             resting: false,
+            moderate: false,
+            zoom_until: 0,
             background_since: None,
             resting_since: None,
             rest_trimmed: false,
@@ -672,8 +832,13 @@ pub fn run() {
             last_update_check: 0,
             update_retry_after: 0,
             update_ready: None,
-            update_status: "Update check has not run yet.".to_string(),
+            update_status: String::new(),
             menu: None,
+            downloads_panel: None,
+            context_menu: None,
+            page_menu: PageMenuContext::default(),
+            menu_target: context_menu::Target::Page,
+            default_zoom: prefs.zoom,
             favicons: HashMap::new(),
             check: runtime,
         });
@@ -694,7 +859,8 @@ pub fn run() {
         }
 
         boot_mark("chrome_ready");
-        ShowWindow(hwnd, SW_SHOW);
+        // Alice opens filling the screen (maximized), never minimized.
+        ShowWindow(hwnd, SW_SHOWMAXIMIZED);
         UpdateWindow(hwnd);
         boot_mark("window_shown");
         if app.settings.ephemeral && check == Check::None {
@@ -810,11 +976,11 @@ fn register_default_browser() -> bool {
     let icon = format!("\"{exe}\",0");
     let caps = r"Software\Clients\StartMenuInternet\Alice\Capabilities";
     let mut ok = true;
-    ok &= reg_string(caps, Some("ApplicationName"), "Alice Browser");
+    ok &= reg_string(caps, Some("ApplicationName"), "Alice");
     ok &= reg_string(
         caps,
         Some("ApplicationDescription"),
-        "Alice Browser - fast, quiet, private",
+        "Alice - fast, quiet, private",
     );
     ok &= reg_string(caps, Some("ApplicationIcon"), &icon);
     let urls = format!(r"{caps}\URLAssociations");
@@ -835,13 +1001,13 @@ fn register_default_browser() -> bool {
     ok &= reg_string(
         r"Software\Classes\AliceHTML",
         None,
-        "Alice Browser HTML Document",
+        "Alice HTML Document",
     );
     ok &= reg_string(r"Software\Classes\AliceHTML\DefaultIcon", None, &icon);
     ok &= reg_string(
         r"Software\Classes\AliceHTML\Application",
         Some("ApplicationName"),
-        "Alice Browser",
+        "Alice",
     );
     ok &= reg_string(
         r"Software\Classes\AliceHTML\Application",
@@ -923,7 +1089,7 @@ unsafe fn forward_url(hwnd: HWND, url: &str) {
 
 /// Delete the previous session's WebView2 profile. Called before the engine
 /// starts so cookies, cache, storage and GPU shader caches never survive a
-/// restart; settings, bookmarks and history live outside this folder.
+/// restart; settings and bookmarks live outside this folder.
 fn purge_profile() {
     let dir = app_dir().join("WebView2");
     if dir.exists() {
@@ -995,7 +1161,6 @@ fn boot_flush() {
     BOOT_FLUSHED.store(true, Ordering::Relaxed);
 }
 
-static DARK_SCHEME_SETTLED: AtomicBool = AtomicBool::new(false);
 static BOOT_START: OnceLock<Instant> = OnceLock::new();
 static BOOT_MARKS: OnceLock<Mutex<Vec<(&'static str, f64)>>> = OnceLock::new();
 static BOOT_FLUSHED: AtomicBool = AtomicBool::new(false);
@@ -1016,17 +1181,74 @@ fn bookmarks_path() -> PathBuf {
     app_dir().join("bookmarks.tsv")
 }
 
-fn history_path() -> PathBuf {
-    app_dir().join("history.tsv")
+/// Folder where engine downloads are saved. `ALICE_DOWNLOAD_DIR` overrides
+/// the user's Downloads folder for isolated proof runs.
+fn download_dir() -> PathBuf {
+    if let Some(dir) = std::env::var_os("ALICE_DOWNLOAD_DIR") {
+        return PathBuf::from(dir);
+    }
+    if let Some(profile) = std::env::var_os("USERPROFILE") {
+        let downloads = PathBuf::from(profile).join("Downloads");
+        if downloads.is_dir() {
+            return downloads;
+        }
+    }
+    app_dir().join("Downloads")
+}
+
+/// Pick a free file path in `dir` for a suggested file name: `name.ext`,
+/// then `name (1).ext`, `name (2).ext`, and so on. A path outside `dir` is
+/// reduced to its file name so a page can never choose where Alice writes.
+fn unique_download_path(dir: &std::path::Path, suggested: &str) -> PathBuf {
+    let raw = suggested.rsplit(['\\', '/']).next().unwrap_or("");
+    let cleaned: String = raw
+        .chars()
+        .filter(|ch| !ch.is_control() && !matches!(ch, '<' | '>' | ':' | '"' | '|' | '?' | '*'))
+        .collect();
+    let name = if cleaned.trim().is_empty() {
+        "download".to_string()
+    } else {
+        cleaned.trim().to_string()
+    };
+    let (stem, extension) = match name.rfind('.') {
+        Some(at) if at > 0 => (&name[..at], &name[at..]),
+        _ => (name.as_str(), ""),
+    };
+    let first = dir.join(&name);
+    if !first.exists() {
+        return first;
+    }
+    for number in 1..10_000u32 {
+        let candidate = dir.join(format!("{stem} ({number}){extension}"));
+        if !candidate.exists() {
+            return candidate;
+        }
+    }
+    dir.join(format!("{stem}-{}", std::process::id()))
 }
 
 struct Preferences {
     settings: Settings,
+    bookmarks_bar: bool,
+    /// Zoom remembered from the menu bar zoom controls; new tabs start here.
+    zoom: f64,
+}
+
+/// Keep a remembered zoom inside the range the browser can show; anything
+/// else (missing, corrupt, out of range) falls back to the 90% default.
+fn sanitize_zoom(zoom: f64) -> f64 {
+    if zoom.is_finite() && (0.25..=5.0).contains(&zoom) {
+        zoom
+    } else {
+        DEFAULT_ZOOM
+    }
 }
 
 fn parse_preferences(text: &str) -> Preferences {
     let mut prefs = Preferences {
         settings: Settings::strict(),
+        bookmarks_bar: true,
+        zoom: DEFAULT_ZOOM,
     };
     let mut version = 1u32;
     for line in text.lines() {
@@ -1043,6 +1265,8 @@ fn parse_preferences(text: &str) -> Preferences {
             "strict_referrer" => prefs.settings.strict_referrer = on,
             "ephemeral" => prefs.settings.ephemeral = on,
             "cosmetic_css" => prefs.settings.cosmetic_css = on,
+            "bookmarks_bar" => prefs.bookmarks_bar = on,
+            "zoom" => prefs.zoom = sanitize_zoom(value.parse().unwrap_or(DEFAULT_ZOOM)),
             _ => {}
         }
     }
@@ -1059,16 +1283,18 @@ fn load_preferences() -> Preferences {
         Ok(text) => parse_preferences(&text),
         Err(_) => Preferences {
             settings: Settings::strict(),
+            bookmarks_bar: true,
+            zoom: DEFAULT_ZOOM,
         },
     }
 }
 
-fn save_preferences(settings: Settings) {
+fn save_preferences(settings: Settings, bookmarks_bar: bool, zoom: f64) {
     let _ = fs::create_dir_all(app_dir());
     let _ = fs::write(
         settings_path(),
         format!(
-            "settings_version={}\nblock_ads={}\nstrip_trackers={}\nhttps_upgrade={}\nstrict_referrer={}\nephemeral={}\ncosmetic_css={}\n",
+            "settings_version={}\nblock_ads={}\nstrip_trackers={}\nhttps_upgrade={}\nstrict_referrer={}\nephemeral={}\ncosmetic_css={}\nbookmarks_bar={}\nzoom={:.4}\n",
             SETTINGS_VERSION,
             settings.block_ads as u8,
             settings.strip_trackers as u8,
@@ -1076,6 +1302,8 @@ fn save_preferences(settings: Settings) {
             settings.strict_referrer as u8,
             settings.ephemeral as u8,
             settings.cosmetic_css as u8,
+            bookmarks_bar as u8,
+            sanitize_zoom(zoom),
         ),
     );
 }
@@ -1088,10 +1316,9 @@ fn clean_field(text: &str) -> String {
         .to_string()
 }
 
-fn load_bookmarks() -> Vec<Bookmark> {
-    let Ok(text) = fs::read_to_string(bookmarks_path()) else {
-        return Vec::new();
-    };
+/// Parse `bookmarks.tsv`: one `url<TAB>title` line per bookmark. An empty
+/// title is valid and means an icon-only bookmark.
+fn parse_bookmarks(text: &str) -> Vec<Bookmark> {
     text.lines()
         .filter_map(|line| {
             let (url, title) = line.split_once('\t')?;
@@ -1100,19 +1327,14 @@ fn load_bookmarks() -> Vec<Bookmark> {
             }
             Some(Bookmark {
                 url: url.to_string(),
-                title: if title.is_empty() {
-                    url.to_string()
-                } else {
-                    title.to_string()
-                },
+                title: clean_field(title),
             })
         })
         .take(500)
         .collect()
 }
 
-fn save_bookmarks(bookmarks: &[Bookmark]) {
-    let _ = fs::create_dir_all(app_dir());
+fn format_bookmarks(bookmarks: &[Bookmark]) -> String {
     let mut output = String::new();
     for bookmark in bookmarks {
         output.push_str(&clean_field(&bookmark.url));
@@ -1120,51 +1342,23 @@ fn save_bookmarks(bookmarks: &[Bookmark]) {
         output.push_str(&clean_field(&bookmark.title));
         output.push('\n');
     }
-    let _ = fs::write(bookmarks_path(), output);
+    output
 }
 
-fn load_history() -> Vec<HistoryEntry> {
-    let Ok(text) = fs::read_to_string(history_path()) else {
-        return Vec::new();
-    };
-    text.lines()
-        .filter_map(|line| {
-            let mut fields = line.splitn(3, '\t');
-            let url = fields.next()?;
-            let title = fields.next().unwrap_or(url);
-            let visited = fields
-                .next()
-                .and_then(|value| value.parse().ok())
-                .unwrap_or(0);
-            if url.is_empty() {
-                return None;
-            }
-            Some(HistoryEntry {
-                url: url.to_string(),
-                title: if title.is_empty() {
-                    url.to_string()
-                } else {
-                    title.to_string()
-                },
-                visited,
-            })
-        })
-        .take(500)
-        .collect()
-}
-
-fn save_history(history: &[HistoryEntry]) {
-    let _ = fs::create_dir_all(app_dir());
-    let mut output = String::new();
-    for entry in history.iter().take(500) {
-        output.push_str(&clean_field(&entry.url));
-        output.push('\t');
-        output.push_str(&clean_field(&entry.title));
-        output.push('\t');
-        output.push_str(&entry.visited.to_string());
-        output.push('\n');
+fn load_bookmarks() -> Vec<Bookmark> {
+    match fs::read_to_string(bookmarks_path()) {
+        Ok(text) => parse_bookmarks(&text),
+        Err(_) => Vec::new(),
     }
-    let _ = fs::write(history_path(), output);
+}
+
+fn save_bookmarks(bookmarks: &[Bookmark]) {
+    let _ = fs::create_dir_all(app_dir());
+    let _ = fs::write(bookmarks_path(), format_bookmarks(bookmarks));
+}
+
+fn add_bookmark(bookmarks: &mut Vec<Bookmark>, url: String, title: String) {
+    bookmarks.push(Bookmark { title, url });
 }
 
 fn active_page(app: &App) -> Option<(String, String)> {
@@ -1202,12 +1396,10 @@ unsafe fn toggle_bookmark(app: &mut App) {
         app.bookmarks.remove(position);
         log(&format!("bookmark removed · {url}"));
     } else {
-        app.bookmarks.insert(
-            0,
-            Bookmark {
-                title: if title.is_empty() { url.clone() } else { title },
-                url: url.clone(),
-            },
+        add_bookmark(
+            &mut app.bookmarks,
+            url.clone(),
+            if title.is_empty() { url.clone() } else { title },
         );
         log(&format!("bookmark added · {url}"));
     }
@@ -1219,48 +1411,32 @@ unsafe fn toggle_bookmark(app: &mut App) {
     layout(app);
 }
 
-fn record_history(app: &mut App, index: usize) {
-    let tab = &app.tabs[index];
-    let Some(url) = Url::parse(&tab.url) else {
+/// Show or hide the bookmarks bar. The choice is saved with the other
+/// preferences and takes effect at once, moving the page bounds with it.
+unsafe fn toggle_bookmarks_bar(app: &mut App) {
+    app.bookmarks_bar = !app.bookmarks_bar;
+    save_preferences(app.settings, app.bookmarks_bar, app.default_zoom);
+    layout(app);
+    InvalidateRect(app.hwnd, ptr::null(), 1);
+}
+
+/// Re-render an open Settings tab so its Bookmarks bar row matches the real
+/// bar state after a toggle that did not come from a click on that row.
+unsafe fn refresh_settings_if_open(app: &mut App) {
+    let Some(index) = active_index(app) else {
         return;
     };
-    if url.scheme != "http" && url.scheme != "https" {
-        return;
+    if app.tabs[index].url.starts_with("alice:settings") {
+        refresh_internal_page(app, index, "alice:settings");
     }
-    let title = if tab.title.is_empty() || tab.title == "New Tab" {
-        tab.url.clone()
-    } else {
-        tab.title.clone()
-    };
-    if let Some(first) = app.history.first_mut() {
-        if first.url == tab.url {
-            first.title = title;
-            save_history(&app.history);
-            return;
-        }
-    }
-    let visited = SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map(|duration| duration.as_secs())
-        .unwrap_or(0);
-    app.history.insert(
-        0,
-        HistoryEntry {
-            title,
-            url: tab.url.clone(),
-            visited,
-        },
-    );
-    app.history.truncate(500);
-    save_history(&app.history);
 }
 
 fn internal_title(page: &str) -> &'static str {
     match page {
         "alice:bookmarks" => "Bookmarks",
-        "alice:history" => "History",
+        "alice:downloads" => "Downloads",
         "alice:settings" => "Settings",
-        _ => "Alice Browser",
+        _ => "Alice",
     }
 }
 
@@ -1312,12 +1488,16 @@ unsafe extern "system" fn on_ad_script(
             "ad script registration failed for tab {tag} (0x{:08X})",
             hr as u32
         ));
+        let app = unsafe { &mut *(app_ptr as *mut App) };
+        if let Some(index) = tab_index(app, tag) {
+            if app.tabs[index].ad_script_gen == generation {
+                app.tabs[index].ad_script_pending = false;
+                unsafe { start_tab_navigation_if_ready(app, tag) };
+            }
+        }
         return;
     }
     let id = unsafe { copy_wide(id) };
-    if id.is_empty() {
-        return;
-    }
     let app = unsafe { &mut *(app_ptr as *mut App) };
     let Some(index) = tab_index(app, tag) else {
         return;
@@ -1326,10 +1506,16 @@ unsafe extern "system" fn on_ad_script(
     if core.is_null() || app.tabs[index].ad_script_gen != generation {
         return;
     }
+    if id.is_empty() {
+        app.tabs[index].ad_script_pending = false;
+        unsafe { start_tab_navigation_if_ready(app, tag) };
+        return;
+    }
     if !app.settings.block_ads {
         // The toggle changed while registration was in flight.
         app.tabs[index].ad_script_id.clear();
         app.tabs[index].ad_reload_pending = false;
+        app.tabs[index].ad_script_pending = false;
         let removed = unsafe { webview2::core_remove_document_script(core, &id) };
         if removed < 0 {
             log(&format!(
@@ -1337,6 +1523,7 @@ unsafe extern "system" fn on_ad_script(
                 removed as u32
             ));
         }
+        unsafe { start_tab_navigation_if_ready(app, tag) };
         return;
     }
     if app.tabs[index].ad_script_id.is_empty() {
@@ -1353,6 +1540,8 @@ unsafe extern "system" fn on_ad_script(
             ));
         }
     }
+    app.tabs[index].ad_script_pending = false;
+    unsafe { start_tab_navigation_if_ready(app, tag) };
     if app.tabs[index].ad_reload_pending {
         app.tabs[index].ad_reload_pending = false;
         unsafe {
@@ -1426,6 +1615,11 @@ unsafe fn apply_settings_command(app: &mut App, index: usize, uri: &str) {
         return;
     };
     let (action, value) = query.split_once('=').unwrap_or((query, ""));
+    if action == "toggle" && value == "bookmarks_bar" {
+        toggle_bookmarks_bar(app);
+        refresh_internal_page(app, index, "alice:settings");
+        return;
+    }
     let ads_toggled = action == "toggle" && value == "block_ads";
     if action == "action" {
         match value {
@@ -1458,14 +1652,10 @@ unsafe fn apply_settings_command(app: &mut App, index: usize, uri: &str) {
         }
         ("toggle", "ephemeral") => app.settings.ephemeral = !app.settings.ephemeral,
         ("toggle", "cosmetic_css") => app.settings.cosmetic_css = !app.settings.cosmetic_css,
-        ("clear", "history") => {
-            app.history.clear();
-            save_history(&app.history);
-        }
         ("clear", "cache") => app.session.wipe(),
         _ => return,
     }
-    save_preferences(app.settings);
+    save_preferences(app.settings, app.bookmarks_bar, app.default_zoom);
     app.session = Session::new(app.settings);
     if let Some(active) = active_index(app) {
         if let Some(url) = Url::parse(&app.tabs[active].url) {
@@ -1527,7 +1717,204 @@ unsafe fn apply_bookmarks_command(app: &mut App, index: usize, uri: &str) {
     }
 }
 
+fn downloads_active_in(downloads: &[DownloadEntry]) -> bool {
+    downloads.iter().any(|entry| entry.active)
+}
+
+fn downloads_visible_in(downloads: &[DownloadEntry]) -> bool {
+    downloads.iter().any(|entry| entry.active || !entry.checked)
+}
+
+fn downloads_active(app: &App) -> bool {
+    downloads_active_in(&app.downloads)
+}
+
+fn downloads_visible(app: &App) -> bool {
+    downloads_visible_in(&app.downloads)
+}
+
+/// Record the toolbar download button state in the trace log so live proofs
+/// can check icon visibility and color state without reading pixels.
+fn log_download_icon(app: &App, reason: &str) {
+    let state = if downloads_active(app) {
+        "active"
+    } else if downloads_visible(app) {
+        "unseen"
+    } else {
+        "hidden"
+    };
+    log(&format!("download icon · {state} · {reason}"));
+}
+
+unsafe fn refresh_downloads_tabs(app: &mut App) {
+    for at in 0..app.tabs.len() {
+        if app.tabs[at].url.starts_with("alice:downloads") {
+            refresh_internal_page(app, at, "alice:downloads");
+        }
+    }
+}
+
+/// Download state callback (`state`: 0 in progress, 1 interrupted,
+/// 2 completed, -1 tracking unavailable): update the entry and repaint the
+/// toolbar so the icon turns neutral when the transfer ends.
+unsafe fn on_download_state(app: &mut App, id: usize, state: i32) {
+    let mut changed = false;
+    let mut name = String::new();
+    let mut active = false;
+    if let Some(entry) = app.downloads.iter_mut().find(|entry| entry.id == id) {
+        let was_active = entry.active;
+        let was_interrupted = entry.interrupted;
+        entry.active = state == 0;
+        // Only state 1 is interrupted; progress (0), completion (2) and an
+        // untracked transfer (-1) clear it, so a later completion never stays
+        // marked Interrupted.
+        entry.interrupted = state == 1;
+        active = entry.active;
+        changed = was_active != active || was_interrupted != entry.interrupted;
+        if changed {
+            name = entry.name.clone();
+        }
+    }
+    if !changed {
+        return;
+    }
+    let reason = if active {
+        "download"
+    } else if state == 2 {
+        "complete"
+    } else if state == 1 {
+        "interrupted"
+    } else {
+        "untracked"
+    };
+    if active {
+        log(&format!("download resumed · {name}"));
+    } else if state == 2 {
+        log(&format!("download complete · {name}"));
+    } else if state == 1 {
+        log(&format!("download interrupted · {name}"));
+    } else {
+        log(&format!("download state unknown · {name}"));
+    }
+    log_download_icon(app, reason);
+    refresh_downloads_tabs(app);
+    downloads_panel::refresh(app);
+    InvalidateRect(app.hwnd, ptr::null(), 0);
+}
+
+/// Open a folder or file with the system handler.
+fn shell_open(path: &str) {
+    let verb = wide("open");
+    let target = wide(path);
+    unsafe {
+        ShellExecuteW(
+            ptr::null_mut(),
+            verb.as_ptr(),
+            target.as_ptr(),
+            ptr::null(),
+            ptr::null(),
+            SW_SHOWNORMAL,
+        );
+    }
+}
+
+/// Parse a Downloads page or panel query. Page links use `action=folder` and
+/// `action=clear`; `open=<id>` and the short typed forms (`folder`, `clear`)
+/// work the same way.
+fn download_query(query: &str) -> (&str, &str) {
+    let (key, value) = query.split_once('=').unwrap_or((query, ""));
+    if key == "action" {
+        (value.split('&').next().unwrap_or(""), "")
+    } else {
+        (key, value)
+    }
+}
+
+/// Open the Downloads folder in the system file manager and log it.
+fn open_download_folder() {
+    let dir = download_dir();
+    let _ = fs::create_dir_all(&dir);
+    log(&format!("download folder opened · {}", dir.to_string_lossy()));
+    shell_open(&dir.to_string_lossy());
+}
+
+/// Clear the in-memory download list, hide the button when nothing is pending
+/// and close an open, now empty panel. Files on disk stay untouched.
+unsafe fn clear_downloads(app: &mut App) {
+    app.downloads.clear();
+    log("downloads cleared");
+    log_download_icon(app, "clear");
+    downloads_panel::refresh(app);
+}
+
+/// Open a finished download with the system handler, mark it checked and log
+/// it. An active transfer is never opened or checked, so a partial file cannot
+/// hide the button before it is complete; unknown ids are ignored.
+unsafe fn open_download_entry(app: &mut App, id: usize) {
+    let found = app
+        .downloads
+        .iter_mut()
+        .find(|entry| entry.id == id && !entry.active)
+        .map(|entry| {
+            let first_check = !entry.checked;
+            entry.checked = true;
+            (first_check, entry.name.clone(), entry.path.clone())
+        });
+    if let Some((first_check, name, path)) = found {
+        shell_open(&path);
+        log(&format!("download checked · {name} · {path}"));
+        if first_check {
+            log_download_icon(app, "checked");
+        }
+    }
+}
+
+/// Repaint the toolbar and refresh every open downloads view.
+unsafe fn refresh_downloads_views(app: &mut App) {
+    refresh_downloads_tabs(app);
+    InvalidateRect(app.hwnd, ptr::null(), 0);
+}
+
+/// Apply an action from the downloads page: open the download folder in the
+/// system file manager, open (and so check) a finished download, or clear the
+/// session list.
+unsafe fn apply_downloads_command(app: &mut App, uri: &str) {
+    let Some(query) = uri.strip_prefix("alice:downloads?") else {
+        return;
+    };
+    let (action, value) = download_query(query);
+    match action {
+        "folder" => open_download_folder(),
+        "clear" => clear_downloads(app),
+        "open" => {
+            if let Ok(id) = value.parse::<usize>() {
+                open_download_entry(app, id);
+            }
+        }
+        _ => return,
+    }
+    refresh_downloads_views(app);
+}
+
+/// Run an action chosen in the downloads panel after the popup closed.
+unsafe fn handle_downloads_panel_command(app: &mut App, code: usize, id: usize) {
+    match code {
+        DL_PANEL_SHOW_ALL => open_internal(app, "alice:downloads"),
+        DL_PANEL_FOLDER => open_download_folder(),
+        DL_PANEL_CLEAR => {
+            clear_downloads(app);
+            refresh_downloads_views(app);
+        }
+        DL_PANEL_OPEN => {
+            open_download_entry(app, id);
+            refresh_downloads_views(app);
+        }
+        _ => {}
+    }
+}
+
 unsafe fn open_internal(app: &mut App, page: &str) {
+    downloads_panel::close(app, false);
     let id = new_tab(app, page.to_string(), true);
     if id == 0 {
         log(&format!("could not open internal page {page}"));
@@ -1535,7 +1922,7 @@ unsafe fn open_internal(app: &mut App, page: &str) {
 }
 
 fn save_settings_action(app: &mut App) {
-    save_preferences(app.settings);
+    save_preferences(app.settings, app.bookmarks_bar, app.default_zoom);
     app.session = Session::new(app.settings);
     if let Some(index) = active_index(app) {
         if let Some(url) = Url::parse(&app.tabs[index].url) {
@@ -1551,7 +1938,7 @@ unsafe fn handle_menu_command(app: &mut App, command: usize) {
         }
         MENU_BOOKMARK => toggle_bookmark(app),
         MENU_BOOKMARKS => open_internal(app, "alice:bookmarks"),
-        MENU_HISTORY => open_internal(app, "alice:history"),
+        MENU_DOWNLOADS => open_internal(app, "alice:downloads"),
         MENU_UPDATE => {
             if let Some(path) = app.update_ready.clone() {
                 if update::install_and_restart(&path) {
@@ -1562,7 +1949,7 @@ unsafe fn handle_menu_command(app: &mut App, command: usize) {
             }
             spawn_update_check(app, true);
         }
-        MENU_ZOOM => zoom_active(app, 0),
+        MENU_ZOOM => zoom_control(app, 0),
         MENU_TOGGLE_ADS => {
             app.settings.block_ads = !app.settings.block_ads;
             save_settings_action(app);
@@ -1590,10 +1977,65 @@ unsafe fn handle_menu_command(app: &mut App, command: usize) {
 /// The bookmarks strip only takes space when there is a bookmark to show.
 /// An empty browser gets the full content area with no placeholder row.
 fn books_height(app: &App) -> i32 {
-    if app.bookmarks.is_empty() {
+    if !app.bookmarks_bar || app.bookmarks.is_empty() {
         0
     } else {
         scaled(app, BOOKS)
+    }
+}
+
+/// One chip layout shared by width math, hit tests and paint, so the pill
+/// never grows apart from the icon and label it draws.
+struct ChipMetrics {
+    icon_left: i32,
+    text_left: i32,
+    text_right: i32,
+}
+
+fn chip_metrics(has_icon: bool, dpi: u32) -> ChipMetrics {
+    ChipMetrics {
+        icon_left: sc(dpi, if has_icon { 8 } else { 10 }),
+        text_left: sc(dpi, if has_icon { 30 } else { 21 }),
+        text_right: sc(dpi, 9),
+    }
+}
+
+/// Chip width from the measured label width. A named chip is only as wide as
+/// its icon, text and padding need, up to the 208 px cap; an unnamed chip is
+/// a compact round icon-only chip.
+fn bookmark_chip_width_for(label_width: i32, has_icon: bool, dpi: u32) -> i32 {
+    if label_width <= 0 {
+        return sc(dpi, 30);
+    }
+    let metrics = chip_metrics(has_icon, dpi);
+    // 1 px slack keeps GDI ellipsis from clipping a label that fits exactly.
+    (metrics.text_left + label_width + metrics.text_right + sc(dpi, 1)).min(sc(dpi, 208))
+}
+
+/// Measured pixel width of a bookmark label with the chrome font.
+unsafe fn bookmark_text_width(app: &App, label: &str) -> i32 {
+    if label.is_empty() {
+        return 0;
+    }
+    unsafe {
+        let dc = GetDC(app.hwnd);
+        if dc.is_null() {
+            return label.chars().count() as i32 * scaled(app, 7);
+        }
+        let old = SelectObject(dc, app.font_ui as *mut c_void);
+        let text = wide(label);
+        let mut size = SIZE { cx: 0, cy: 0 };
+        let length = label.encode_utf16().count() as i32;
+        let measured = GetTextExtentPoint32W(dc, text.as_ptr(), length, &mut size);
+        if !old.is_null() {
+            SelectObject(dc, old);
+        }
+        ReleaseDC(app.hwnd, dc);
+        if measured != 0 {
+            size.cx.max(1)
+        } else {
+            label.chars().count() as i32 * scaled(app, 7)
+        }
     }
 }
 
@@ -1605,13 +2047,14 @@ fn book_hits(app: &App, width: i32) -> Vec<BookHit> {
     let mut hits = Vec::with_capacity(app.bookmarks.len());
     let mut x = pad;
     for (index, bookmark) in app.bookmarks.iter().take(24).enumerate() {
-        let label = if bookmark.title.is_empty() {
-            &bookmark.url
-        } else {
-            &bookmark.title
-        };
-        let text_width = label.chars().count() as i32 * scaled(app, 7);
-        let item_width = (text_width + scaled(app, 46)).clamp(scaled(app, 80), scaled(app, 208));
+        let label = bookmark.title.trim();
+        let text_width = unsafe { bookmark_text_width(app, label) };
+        let host = bookmark_ui::url_host(&bookmark.url);
+        let has_icon = app
+            .favicons
+            .get(&host)
+            .map_or(false, |icon| !icon.is_null());
+        let item_width = bookmark_chip_width_for(text_width, has_icon, app.dpi);
         if x + item_width > width - pad {
             break;
         }
@@ -1629,11 +2072,8 @@ fn book_hits(app: &App, width: i32) -> Vec<BookHit> {
     hits
 }
 
-unsafe fn bookmark_click(app: &mut App, x: i32, y: i32, width: i32) {
-    let Some(hit) = book_hits(app, width).into_iter().find(|hit| inside(&hit.rect, x, y)) else {
-        return;
-    };
-    let Some(bookmark) = app.bookmarks.get(hit.index) else {
+unsafe fn open_bookmark(app: &mut App, index: usize) {
+    let Some(bookmark) = app.bookmarks.get(index) else {
         return;
     };
     let Some(resolution) = resolve(&bookmark.url) else {
@@ -1644,6 +2084,32 @@ unsafe fn bookmark_click(app: &mut App, x: i32, y: i32, width: i32) {
         Resolution::Search { url, .. } => url,
     };
     navigate_url(app, &url);
+}
+
+/// Insertion slot for a drag pointer at `x`, measured against visible chip
+/// midpoints: 0 before the first chip, `hits.len()` after the last.
+fn bookmark_drop_slot(hits: &[BookHit], x: i32) -> usize {
+    for hit in hits {
+        if x < (hit.rect.left + hit.rect.right) / 2 {
+            return hit.index;
+        }
+    }
+    hits.last().map_or(0, |hit| hit.index + 1)
+}
+
+/// Move bookmark `from` into drop `slot` (a position in the pre-move list).
+/// Returns the new index, or `None` when the move would not change order.
+fn reorder_bookmarks(bookmarks: &mut Vec<Bookmark>, from: usize, slot: usize) -> Option<usize> {
+    if from >= bookmarks.len() {
+        return None;
+    }
+    let target = (if slot > from { slot - 1 } else { slot }).min(bookmarks.len() - 1);
+    if target == from {
+        return None;
+    }
+    let bookmark = bookmarks.remove(from);
+    bookmarks.insert(target, bookmark);
+    Some(target)
 }
 
 unsafe fn find_in_page(app: &App) {
@@ -1661,7 +2127,26 @@ unsafe fn find_in_page(app: &App) {
     }
 }
 
-/// Change the active tab zoom: +1 zooms in, -1 zooms out, 0 resets to 100%.
+/// Zoom from a menu bar control (the toolbar zoom pill or the main menu
+/// stepper). The level becomes the default for new tabs and is saved to
+/// settings.conf. Zoom from keyboard shortcuts or inside the page
+/// (Ctrl+wheel) stays per-tab and is not remembered.
+unsafe fn zoom_control(app: &mut App, direction: i32) {
+    let Some(index) = active_index(app) else {
+        return;
+    };
+    let before = app.tabs[index].zoom;
+    unsafe { zoom_active(app, direction) };
+    let after = app.tabs[index].zoom;
+    if (after - before).abs() > 0.0001 {
+        app.default_zoom = after;
+        save_preferences(app.settings, app.bookmarks_bar, after);
+        log(&format!("zoom remembered {}%", zoom_percent(after)));
+    }
+}
+
+/// Change the active tab zoom: +1 zooms in, -1 zooms out, 0 resets to the
+/// 90% default.
 /// The new factor is stored on the tab only when the controller accepts it,
 /// so a rebuilt view keeps it, and the toolbar is laid out again because the
 /// zoom pill can appear or disappear.
@@ -1680,6 +2165,7 @@ unsafe fn zoom_active(app: &mut App, direction: i32) {
         return;
     }
     app.tabs[index].zoom = target;
+    app.zoom_until = unsafe { GetTickCount64() } + ZOOM_SHOW_MS;
     log(&format!(
         "tab {} zoom {}%",
         app.tabs[index].id,
@@ -1706,6 +2192,7 @@ unsafe fn sync_zoom(app: &mut App, tag: usize) {
     }
     app.tabs[index].zoom = live;
     if active_index(app) == Some(index) {
+        app.zoom_until = unsafe { GetTickCount64() } + ZOOM_SHOW_MS;
         log(&format!(
             "tab {} zoom {}% (page)",
             app.tabs[index].id,
@@ -1718,7 +2205,7 @@ unsafe fn sync_zoom(app: &mut App, tag: usize) {
 fn fatal(message: &str) {
     log(&format!("fatal: {message}"));
     let text = wide(message);
-    let title = wide("Alice Browser");
+    let title = wide("Alice");
     unsafe {
         MessageBoxW(
             ptr::null_mut(),
@@ -1831,7 +2318,8 @@ fn chrome_geometry<I>(
     dpi: u32,
     ids: I,
     active: Option<usize>,
-    zoom_pct: i32,
+    show_zoom: bool,
+    show_download: bool,
 ) -> ChromeLayout
 where
     I: ExactSizeIterator<Item = usize>,
@@ -1858,9 +2346,21 @@ where
         bottom,
     };
     let mut right_end = menu.left - gap;
-    // A non-default zoom shows one compact `− 100% +` pill before the menu.
-    // It is hidden at 100% and when the bar is too narrow to keep the field
-    // usable, so it never overlaps tabs or eats the whole toolbar.
+    // The download button sits directly left of the menu and only takes space
+    // while a download is active or an unchecked finished download exists.
+    let mut download = RECT {
+        left: 0,
+        top: 0,
+        right: 0,
+        bottom: 0,
+    };
+    if show_download {
+        download = tab_rect(menu.left - gap - button, button, top, bottom);
+        right_end = download.left - gap;
+    }
+    // A zoom change briefly shows one compact `− value% +` pill before the
+    // menu. The pill hides when the timer passes and when the bar is too
+    // narrow to keep the field usable, so it never overlaps tabs.
     let mut zoom = RECT {
         left: 0,
         top: 0,
@@ -1870,7 +2370,7 @@ where
     let mut zoom_minus = zoom;
     let mut zoom_value = zoom;
     let mut zoom_plus = zoom;
-    if zoom_pct != 100 {
+    if show_zoom {
         let zpad = sc(dpi, ZOOM_PAD);
         let minus_w = sc(dpi, ZOOM_MINUS);
         let value_w = sc(dpi, ZOOM_VALUE);
@@ -2028,6 +2528,7 @@ where
             zoom_minus,
             zoom_value,
             zoom_plus,
+            download,
             menu,
         },
         tabs: hits,
@@ -2039,6 +2540,11 @@ where
 /// Zoom factor as a rounded percentage, for labels and the toolbar pill.
 fn zoom_percent(zoom: f64) -> i32 {
     (zoom * 100.0).round() as i32
+}
+
+/// True while the transient toolbar zoom pill is visible.
+fn zoom_indicator(now: u64, until: u64) -> bool {
+    now < until
 }
 
 /// Split a `− value% +` stepper into its three side-by-side segment rects.
@@ -2133,13 +2639,13 @@ unsafe fn paint_zoom_stepper(
 }
 
 /// Next zoom level in `direction`: +1 zooms in, -1 zooms out and 0 resets to
-/// 100%. Off-step values (for example from Ctrl+wheel) snap to the next
-/// standard level above or below, so repeated steps always feel the same. At
-/// the ends of the range (25% or 500% from the web view) a step that would
+/// the 90% default. Off-step values (for example from Ctrl+wheel) snap to the
+/// next standard level above or below, so repeated steps always feel the same.
+/// At the ends of the range (25% or 500% from the web view) a step that would
 /// reverse direction leaves the zoom unchanged.
 fn zoom_step(current: f64, direction: i32) -> f64 {
     if direction == 0 {
-        return 1.0;
+        return DEFAULT_ZOOM;
     }
     if direction > 0 {
         ZOOM_STEPS
@@ -2162,7 +2668,7 @@ fn zoom_step(current: f64, direction: i32) -> f64 {
 /// released tab has no controller and falls back to its stored factor.
 unsafe fn active_zoom(app: &App) -> f64 {
     let Some(index) = active_index(app) else {
-        return 1.0;
+        return DEFAULT_ZOOM;
     };
     let tab = &app.tabs[index];
     if tab.controller.is_null() {
@@ -2173,15 +2679,16 @@ unsafe fn active_zoom(app: &App) -> f64 {
 }
 
 /// One geometry source for the compact bar, shared by layout, paint and hit
-/// tests.
+/// tests. The zoom pill is visible only for a short time after a change.
 unsafe fn chrome_layout(app: &App, width: i32) -> ChromeLayout {
-    let zoom = zoom_percent(active_zoom(app));
+    let show_zoom = zoom_indicator(GetTickCount64(), app.zoom_until);
     chrome_geometry(
         width,
         app.dpi,
         app.tabs.iter().map(|tab| tab.id),
         active_index(app),
-        zoom,
+        show_zoom,
+        downloads_visible(app),
     )
 }
 
@@ -2280,17 +2787,183 @@ fn centered_rect(rect: &RECT, size: i32) -> RECT {
     }
 }
 
+/// Paint into an off-screen bitmap, then copy only the dirty rect to the
+/// window in one BitBlt. Drawing background, rounded shapes, icons and text
+/// straight to the window flickers on hover and resize; one blit keeps every
+/// edge clean. Returns false when GDI cannot create the bitmap, so the caller
+/// paints straight to the window DC. Used by the short-lived menu and dialog;
+/// the main window keeps a cached `BackBuffer` instead.
+unsafe fn buffered_paint(hwnd: HWND, paint: &PAINTSTRUCT, draw: impl FnOnce(HDC)) -> bool {
+    unsafe {
+        let mut client: RECT = std::mem::zeroed();
+        if GetClientRect(hwnd, &mut client) == 0 || client.right <= 0 || client.bottom <= 0 {
+            return false;
+        }
+        let memory = CreateCompatibleDC(paint.hdc);
+        if memory.is_null() {
+            return false;
+        }
+        let bitmap = CreateCompatibleBitmap(paint.hdc, client.right, client.bottom);
+        if bitmap.is_null() {
+            DeleteDC(memory);
+            return false;
+        }
+        let old = SelectObject(memory, bitmap);
+        if old.is_null() {
+            DeleteObject(bitmap);
+            DeleteDC(memory);
+            return false;
+        }
+        draw(memory);
+        let dirty = paint.rc_paint;
+        let width = (dirty.right - dirty.left).max(0);
+        let height = (dirty.bottom - dirty.top).max(0);
+        if width > 0 && height > 0 {
+            BitBlt(
+                paint.hdc,
+                dirty.left,
+                dirty.top,
+                width,
+                height,
+                memory,
+                dirty.left,
+                dirty.top,
+                SRCCOPY,
+            );
+        }
+        SelectObject(memory, old);
+        DeleteObject(bitmap);
+        DeleteDC(memory);
+        true
+    }
+}
+
+/// Reusable off-screen surface for the main window. The toolbar repaints on
+/// every hover change; keeping one memory DC and bitmap avoids creating a
+/// multi-megabyte bitmap per frame and only rebuilds it when the client size
+/// changes. Touched only on the UI thread.
+struct BackBuffer {
+    memory: HDC,
+    bitmap: *mut c_void,
+    old: *mut c_void,
+    width: i32,
+    height: i32,
+}
+
+impl BackBuffer {
+    const fn new() -> Self {
+        Self {
+            memory: ptr::null_mut(),
+            bitmap: ptr::null_mut(),
+            old: ptr::null_mut(),
+            width: 0,
+            height: 0,
+        }
+    }
+
+    unsafe fn release(&mut self) {
+        if !self.memory.is_null() {
+            if !self.old.is_null() {
+                SelectObject(self.memory, self.old);
+            }
+            if !self.bitmap.is_null() {
+                DeleteObject(self.bitmap);
+            }
+            DeleteDC(self.memory);
+        }
+        self.memory = ptr::null_mut();
+        self.bitmap = ptr::null_mut();
+        self.old = ptr::null_mut();
+        self.width = 0;
+        self.height = 0;
+    }
+
+    unsafe fn paint(
+        &mut self,
+        hwnd: HWND,
+        paint: &PAINTSTRUCT,
+        draw: impl FnOnce(HDC),
+    ) -> bool {
+        unsafe {
+            let mut client: RECT = std::mem::zeroed();
+            if GetClientRect(hwnd, &mut client) == 0 || client.right <= 0 || client.bottom <= 0 {
+                return false;
+            }
+            if self.memory.is_null() || self.width != client.right || self.height != client.bottom {
+                self.release();
+                let memory = CreateCompatibleDC(paint.hdc);
+                if memory.is_null() {
+                    return false;
+                }
+                let bitmap = CreateCompatibleBitmap(paint.hdc, client.right, client.bottom);
+                if bitmap.is_null() {
+                    DeleteDC(memory);
+                    return false;
+                }
+                let old = SelectObject(memory, bitmap);
+                if old.is_null() {
+                    DeleteObject(bitmap);
+                    DeleteDC(memory);
+                    return false;
+                }
+                self.memory = memory;
+                self.bitmap = bitmap;
+                self.old = old;
+                self.width = client.right;
+                self.height = client.bottom;
+            }
+            draw(self.memory);
+            let dirty = paint.rc_paint;
+            let width = (dirty.right - dirty.left).max(0).min(self.width);
+            let height = (dirty.bottom - dirty.top).max(0).min(self.height);
+            if width > 0 && height > 0 {
+                BitBlt(
+                    paint.hdc,
+                    dirty.left,
+                    dirty.top,
+                    width,
+                    height,
+                    self.memory,
+                    dirty.left,
+                    dirty.top,
+                    SRCCOPY,
+                );
+            }
+            true
+        }
+    }
+}
+
+impl Drop for BackBuffer {
+    fn drop(&mut self) {
+        unsafe { self.release() }
+    }
+}
+
+static mut MAIN_BUFFER: BackBuffer = BackBuffer::new();
+
 unsafe fn paint(hwnd: HWND) {
     let mut paint: PAINTSTRUCT = std::mem::zeroed();
     let dc = BeginPaint(hwnd, &mut paint);
     if dc.is_null() {
         return;
     }
-    let app = app();
-    let mut client: RECT = std::mem::zeroed();
-    GetClientRect(hwnd, &mut client);
-    if client.right <= 0 || client.bottom <= 0 {
+    if APP.is_null() {
         EndPaint(hwnd, &paint);
+        return;
+    }
+    let app: &App = &*APP;
+    let buffer = &mut *std::ptr::addr_of_mut!(MAIN_BUFFER);
+    if !buffer.paint(hwnd, &paint, |memory| paint_chrome(app, memory)) {
+        paint_chrome(app, dc);
+    }
+    EndPaint(hwnd, &paint);
+}
+
+unsafe fn paint_chrome(app: &App, dc: HDC) {
+    let mut client: RECT = std::mem::zeroed();
+    GetClientRect(app.hwnd, &mut client);
+    if client.right <= 0 || client.bottom <= 0 {
         return;
     }
     FillRect(dc, &client, app.brush_bg);
@@ -2338,6 +3011,8 @@ unsafe fn paint(hwnd: HWND) {
             fill_round(dc, &bar.edit, app.brush_field, scaled(app, FIELD_RADIUS));
         }
     }
+    let show_download = downloads_visible(app);
+    let download_active = downloads_active(app);
     for (tool, icon) in [
         (Tool::Back, Icon::Back),
         (Tool::Forward, Icon::Forward),
@@ -2350,27 +3025,36 @@ unsafe fn paint(hwnd: HWND) {
                 Icon::Star
             },
         ),
+        (Tool::Download, Icon::Download),
         (Tool::Menu, Icon::More),
     ] {
+        if tool == Tool::Download && !show_download {
+            continue;
+        }
         let rect = bar.rect(tool);
         let enabled = tool_enabled(app, tool);
         let pressed = app.pressed == Some(tool);
         let hot = enabled && (app.hover == Some(tool) || pressed);
-        if hot {
-            let fill = if pressed { BUTTON_PRESS } else { BUTTON_HOT };
-            if !icons::fill_round_aa(dc, &rect, fill, scaled(app, BUTTON) as f32 / 2.0) {
-                fill_round(
-                    dc,
-                    &rect,
-                    app.brush_hot,
-                    scaled(app, BUTTON) / 2,
-                );
+        let accent = tool == Tool::Download && download_active;
+        let fill = if hot {
+            Some(if pressed { BUTTON_PRESS } else { BUTTON_HOT })
+        } else if accent {
+            // Active downloads get a soft accent wash plus the accent glyph, so
+            // the button reads as "working" without hiding when the pointer leaves.
+            Some(ACCENT_SOFT)
+        } else {
+            None
+        };
+        if let Some(fill) = fill {
+            let radius = scaled(app, BUTTON) as f32 / 2.0;
+            if !icons::fill_round_aa(dc, &rect, fill, radius) {
+                fill_round(dc, &rect, app.brush_hot, radius as i32);
             }
         }
         let bookmarked = tool == Tool::Star && page_is_bookmarked(app);
         let color = if !enabled {
             TEXT_OFF
-        } else if bookmarked {
+        } else if bookmarked || accent {
             ACCENT
         } else if hot {
             TEXT
@@ -2384,8 +3068,8 @@ unsafe fn paint(hwnd: HWND) {
     let old_font = SelectObject(dc, app.font_ui as *mut c_void);
     SetBkMode(dc, 1);
 
-    // Combined zoom control: one pill with `−`, the live percentage and `+`.
-    // Clicking the percentage resets to 100%.
+    // Transient zoom control: one pill with `−`, the live percentage and `+`.
+    // It appears only after a zoom change; the percentage resets to 90%.
     if bar.zoom.right > bar.zoom.left {
         paint_zoom_stepper(
             app,
@@ -2556,19 +3240,24 @@ unsafe fn paint(hwnd: HWND) {
             let Some(bookmark) = app.bookmarks.get(hit.index) else {
                 continue;
             };
-            let label = if bookmark.title.is_empty() {
-                &bookmark.url
-            } else {
-                &bookmark.title
-            };
+            let label = bookmark.title.trim();
             let host = bookmark_ui::url_host(&bookmark.url);
             let book_hot = app.hover_bookmark == Some(hit.index);
-            let fill = if book_hot { BUTTON_HOT } else { BUTTON_BG };
+            let book_drag = app
+                .drag_bookmark
+                .is_some_and(|drag| drag.dragging && drag.index == hit.index);
+            let fill = if book_drag {
+                BUTTON_PRESS
+            } else if book_hot {
+                BUTTON_HOT
+            } else {
+                BUTTON_BG
+            };
             if !icons::fill_round_aa(dc, &hit.rect, fill, scaled(app, BOOKS) as f32 / 2.0) {
                 fill_round(
                     dc,
                     &hit.rect,
-                    if book_hot {
+                    if book_drag || book_hot {
                         app.brush_hot
                     } else {
                         app.brush_button
@@ -2582,12 +3271,19 @@ unsafe fn paint(hwnd: HWND) {
                 .get(&host)
                 .copied()
                 .filter(|icon| !icon.is_null());
+            let chip_width = hit.rect.right - hit.rect.left;
+            let metrics = chip_metrics(icon.is_some(), app.dpi);
             let text_left = if let Some(icon) = icon {
                 let size = scaled(app, FAVICON);
+                let icon_left = if label.is_empty() {
+                    hit.rect.left + (chip_width - size).max(0) / 2
+                } else {
+                    hit.rect.left + metrics.icon_left
+                };
                 unsafe {
                     DrawIconEx(
                         dc,
-                        hit.rect.left + scaled(app, 8),
+                        icon_left,
                         middle - size / 2,
                         icon,
                         size,
@@ -2597,39 +3293,70 @@ unsafe fn paint(hwnd: HWND) {
                         DI_NORMAL,
                     );
                 }
-                hit.rect.left + scaled(app, 30)
+                hit.rect.left + metrics.text_left
             } else {
                 let dot = scaled(app, 4);
+                let dot_left = if label.is_empty() {
+                    hit.rect.left + (chip_width - dot).max(0) / 2
+                } else {
+                    hit.rect.left + metrics.icon_left
+                };
                 let dot_rect = RECT {
-                    left: hit.rect.left + scaled(app, 10),
+                    left: dot_left,
                     top: middle - dot / 2,
-                    right: hit.rect.left + scaled(app, 10) + dot,
+                    right: dot_left + dot,
                     bottom: middle - dot / 2 + dot,
                 };
                 if !icons::fill_round_aa(dc, &dot_rect, ACCENT, dot as f32 / 2.0) {
                     fill_round(dc, &dot_rect, app.brush_accent, dot / 2);
                 }
-                hit.rect.left + scaled(app, 21)
+                hit.rect.left + metrics.text_left
             };
-            let text = wide(label);
-            let mut text_rect = RECT {
-                left: text_left,
-                top: hit.rect.top,
-                right: hit.rect.right - scaled(app, 9),
-                bottom: hit.rect.bottom,
+            if !label.is_empty() {
+                let text = wide(label);
+                let mut text_rect = RECT {
+                    left: text_left,
+                    top: hit.rect.top,
+                    right: hit.rect.right - metrics.text_right,
+                    bottom: hit.rect.bottom,
+                };
+                SetTextColor(dc, TEXT);
+                DrawTextW(
+                    dc,
+                    text.as_ptr(),
+                    -1,
+                    &mut text_rect,
+                    DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS | DT_NOPREFIX,
+                );
+            }
+        }
+        if let Some(drag) = app.drag_bookmark.filter(|drag| drag.dragging) {
+            let slot = bookmark_drop_slot(&books, drag.x);
+            let gap = scaled(app, 4);
+            let marker_x = if books.is_empty() {
+                scaled(app, PAD + 2)
+            } else if slot == 0 {
+                books[0].rect.left - gap / 2
+            } else if let Some(hit) = books.iter().find(|hit| hit.index == slot) {
+                hit.rect.left - gap / 2
+            } else {
+                books.last().map_or(scaled(app, PAD), |hit| hit.rect.right + gap / 2)
             };
-            SetTextColor(dc, TEXT);
-            DrawTextW(
-                dc,
-                text.as_ptr(),
-                -1,
-                &mut text_rect,
-                DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS | DT_NOPREFIX,
-            );
+            let width = scaled(app, 3).max(2);
+            let top = scaled(app, BAR_H + 5);
+            let bottom = top + scaled(app, BOOKS - 10);
+            let marker = RECT {
+                left: marker_x - width / 2,
+                top,
+                right: marker_x - width / 2 + width,
+                bottom,
+            };
+            if !icons::fill_round_aa(dc, &marker, ACCENT, width as f32 / 2.0) {
+                fill_round(dc, &marker, app.brush_accent, width / 2);
+            }
         }
         SelectObject(dc, old_font);
     }
-    EndPaint(hwnd, &paint);
 }
 
 fn inside(rect: &RECT, x: i32, y: i32) -> bool {
@@ -2653,8 +3380,8 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, w: WPARAM, l: LPARAM) ->
             WM_SIZE => {
                 if !APP.is_null() {
                     let app = app();
-                    if w != SIZE_MINIMIZED && app.resting {
-                        wake_rest(app);
+                    if w != SIZE_MINIMIZED && (app.resting || app.moderate) {
+                        idle_tick(app);
                     }
                     layout(app);
                     if w == SIZE_MINIMIZED {
@@ -2694,6 +3421,9 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, w: WPARAM, l: LPARAM) ->
                 paint(hwnd);
                 0
             }
+            // The buffered paint covers the whole client; skipping the class
+            // brush erase removes a full-window flash before every repaint.
+            WM_ERASEBKGND => 1,
             WM_CTLCOLOREDIT => {
                 if APP.is_null() {
                     return DefWindowProcW(hwnd, msg, w, l);
@@ -2726,7 +3456,25 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, w: WPARAM, l: LPARAM) ->
                     } else {
                         app.pressed = None;
                         app.pressed_zoom = None;
-                        tab_click(x, y);
+                        if let Some(index) =
+                            bookmark_ui::bookmark_index_at(app, x, y, client.right)
+                        {
+                            app.drag_bookmark = Some(BookmarkDrag {
+                                index,
+                                start_x: x,
+                                start_y: y,
+                                x,
+                                dragging: false,
+                            });
+                            // Keyboard focus must sit on the window so Escape
+                            // reaches the drag handler even when the address
+                            // bar or the page had focus.
+                            SetFocus(app.hwnd);
+                            SetCapture(app.hwnd);
+                            InvalidateRect(app.hwnd, ptr::null(), 0);
+                        } else {
+                            tab_click(x, y);
+                        }
                     }
                 }
                 0
@@ -2736,6 +3484,36 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, w: WPARAM, l: LPARAM) ->
                     let x = (l as u32 & 0xffff) as i16 as i32;
                     let y = ((l as u32 >> 16) & 0xffff) as i16 as i32;
                     let app = app();
+                    if let Some(drag) = app.drag_bookmark.take() {
+                        ReleaseCapture();
+                        let mut client: RECT = std::mem::zeroed();
+                        GetClientRect(app.hwnd, &mut client);
+                        if drag.dragging {
+                            let hits = book_hits(app, client.right);
+                            let slot = bookmark_drop_slot(&hits, x);
+                            let moved = reorder_bookmarks(&mut app.bookmarks, drag.index, slot);
+                            if let Some(target) = moved {
+                                save_bookmarks(&app.bookmarks);
+                                log(&format!(
+                                    "bookmark moved · {} · position {}",
+                                    app.bookmarks[target].url,
+                                    target + 1
+                                ));
+                                for index in 0..app.tabs.len() {
+                                    if app.tabs[index].url.starts_with("alice:bookmarks") {
+                                        refresh_internal_page(app, index, "alice:bookmarks");
+                                    }
+                                }
+                            }
+                        } else if bookmark_ui::bookmark_index_at(app, x, y, client.right)
+                            == Some(drag.index)
+                        {
+                            open_bookmark(app, drag.index);
+                        }
+                        app.hover_bookmark = None;
+                        InvalidateRect(app.hwnd, ptr::null(), 0);
+                        return 0;
+                    }
                     if let Some(tool) = app.pressed.take() {
                         let mut client: RECT = std::mem::zeroed();
                         GetClientRect(app.hwnd, &mut client);
@@ -2748,9 +3526,9 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, w: WPARAM, l: LPARAM) ->
                         GetClientRect(app.hwnd, &mut client);
                         if chrome_layout(app, client.right).bar.zoom_at(x, y) == Some(part) {
                             match part {
-                                ZoomPart::Minus => zoom_active(app, -1),
-                                ZoomPart::Value => zoom_active(app, 0),
-                                ZoomPart::Plus => zoom_active(app, 1),
+                                ZoomPart::Minus => zoom_control(app, -1),
+                                ZoomPart::Value => zoom_control(app, 0),
+                                ZoomPart::Plus => zoom_control(app, 1),
                             }
                         }
                         InvalidateRect(app.hwnd, ptr::null(), 0);
@@ -2765,6 +3543,26 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, w: WPARAM, l: LPARAM) ->
                     let app = app();
                     let mut client: RECT = std::mem::zeroed();
                     GetClientRect(app.hwnd, &mut client);
+                    if let Some(mut drag) = app.drag_bookmark {
+                        // Only moves with the left button held belong to the
+                        // press; stray moves after capture changes are ignored.
+                        if w as u32 & MK_LBUTTON != 0 {
+                            drag.x = x;
+                            if !drag.dragging
+                                && ((x - drag.start_x).abs() >= scaled(app, 5)
+                                    || (y - drag.start_y).abs() >= scaled(app, 5))
+                            {
+                                drag.dragging = true;
+                            }
+                            let dragging = drag.dragging;
+                            app.drag_bookmark = Some(drag);
+                            if dragging {
+                                app.hover_bookmark = None;
+                                InvalidateRect(app.hwnd, ptr::null(), 0);
+                                return 0;
+                            }
+                        }
+                    }
                     let bar_h = scaled(app, BAR_H);
                     let chrome = chrome_layout(app, client.right);
                     let tool = if y < bar_h {
@@ -2876,6 +3674,9 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, w: WPARAM, l: LPARAM) ->
                     if app.resting {
                         wake_rest(app);
                     }
+                    if app.drag_bookmark.is_some() {
+                        return 0;
+                    }
                     let mut client: RECT = std::mem::zeroed();
                     GetClientRect(app.hwnd, &mut client);
                     if let Some(index) = bookmark_ui::bookmark_index_at(app, x, y, client.right) {
@@ -2889,10 +3690,18 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, w: WPARAM, l: LPARAM) ->
             WM_KEYDOWN => {
                 if !APP.is_null() {
                     let app = app();
-                    if app.resting {
-                        wake_rest(app);
+                    if !(w as i32 == VK_ESCAPE && cancel_bookmark_drag(app)) {
+                        if app.resting {
+                            wake_rest(app);
+                        }
+                        handle_shortcut(app, w as i32, false);
                     }
-                    handle_shortcut(app, w as i32, false);
+                }
+                0
+            }
+            WM_CAPTURECHANGED => {
+                if !APP.is_null() && app().drag_bookmark.take().is_some() {
+                    InvalidateRect(app().hwnd, ptr::null(), 0);
                 }
                 0
             }
@@ -2941,6 +3750,14 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, w: WPARAM, l: LPARAM) ->
                 }
                 0
             }
+            WM_APP_BOOKMARKS_BAR => {
+                if !APP.is_null() {
+                    let app = app();
+                    toggle_bookmarks_bar(app);
+                    refresh_settings_if_open(app);
+                }
+                0
+            }
             WM_APP_SELECT_TAB => {
                 if !APP.is_null() {
                     select_tab_shortcut(app(), w);
@@ -2967,9 +3784,27 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, w: WPARAM, l: LPARAM) ->
                 }
                 0
             }
-            WM_APP_HISTORY => {
+            WM_APP_DOWNLOADS => {
                 if !APP.is_null() {
-                    open_internal(app(), "alice:history");
+                    open_internal(app(), "alice:downloads");
+                }
+                0
+            }
+            WM_APP_DOWNLOADS_PANEL => {
+                if !APP.is_null() {
+                    handle_downloads_panel_command(app(), w, l as usize);
+                }
+                0
+            }
+            WM_APP_CONTEXT_MENU => {
+                if !APP.is_null() && w != 0 {
+                    handle_context_menu_command(app(), w);
+                }
+                0
+            }
+            WM_APP_IMAGE_SAVED => {
+                if !APP.is_null() && w != 0 {
+                    handle_image_saved(app(), w);
                 }
                 0
             }
@@ -3026,11 +3861,7 @@ unsafe fn tab_click(x: i32, y: i32) {
     let mut client: RECT = std::mem::zeroed();
     GetClientRect(app.hwnd, &mut client);
     let bar_h = scaled(app, BAR_H);
-    let books_h = books_height(app);
     if y >= bar_h {
-        if books_h > 0 && y < bar_h + books_h {
-            bookmark_click(app, x, y, client.right);
-        }
         return;
     }
     let chrome = chrome_layout(app, client.right);
@@ -3116,16 +3947,39 @@ unsafe fn select_tab_shortcut(app: &mut App, index: usize) {
 }
 
 unsafe fn new_tab(app: &mut App, url: String, activate: bool) -> usize {
+    new_tab_ex(app, url, activate, None)
+}
+
+/// Close a pending NewWindowRequested request without hosting it (the view
+/// could not be created or the tab closed first).
+unsafe fn finish_pending_window(pending: PendingWindow) {
+    webview2::new_window_handled(pending.args, true);
+    webview2::deferral_complete(pending.deferral);
+    webview2::com_release(pending.deferral);
+    webview2::com_release(pending.args);
+}
+
+unsafe fn new_tab_ex(
+    app: &mut App,
+    url: String,
+    activate: bool,
+    pending_window: Option<PendingWindow>,
+) -> usize {
     if app.env.is_null() {
+        if let Some(pending) = pending_window {
+            finish_pending_window(pending);
+        }
         return 0;
     }
     let id = app.next_tab;
     app.next_tab += 1;
     let host = host_of(&url);
+    let new_window = pending_window.is_some();
     app.tabs.push(Tab {
         id,
         controller: ptr::null_mut(),
         core: ptr::null_mut(),
+        pending_window,
         title: "New Tab".to_string(),
         url,
         host,
@@ -3140,18 +3994,32 @@ unsafe fn new_tab(app: &mut App, url: String, activate: bool) -> usize {
         audible: false,
         muted: false,
         media_capture: false,
+        media_playing: false,
+        websocket_live: false,
         media_probe_pending: false,
         media_probe_at: 0,
         media_probe_gen: 0,
-        zoom: 1.0,
+        frames: Vec::new(),
+        media_probe_results: 0,
+        media_probe_expected: 0,
+        media_probe_count: 0,
+        media_probe_playing: 0,
+        media_probe_live: 0,
+        zoom: app.default_zoom,
         ad_script_id: String::new(),
         ad_script_gen: 0,
         ad_reload_pending: false,
+        navigate_pending: false,
+        media_script_pending: false,
+        ad_script_pending: false,
     });
     if id == 1 {
         boot_mark("tab_opened");
     }
-    log(&format!("tab {id} opened"));
+    log(&format!(
+        "tab {id} opened{}",
+        if new_window { " · new window" } else { "" }
+    ));
     let index = app.tabs.len() - 1;
     if activate || active_index(app).is_none() {
         app.active = index;
@@ -3168,7 +4036,12 @@ unsafe fn new_tab(app: &mut App, url: String, activate: bool) -> usize {
             hr as u32
         ));
         if app.tabs.len() > 1 {
-            app.tabs.remove(index);
+            let mut removed = app.tabs.remove(index);
+            if let Some(pending) = removed.pending_window.take() {
+                finish_pending_window(pending);
+            }
+        } else if let Some(pending) = app.tabs[index].pending_window.take() {
+            finish_pending_window(pending);
         }
         return 0;
     }
@@ -3195,9 +4068,9 @@ unsafe fn set_tab_memory_low(tab: &mut Tab, low: bool) {
 }
 
 unsafe extern "system" fn on_media_script(
-    _app_ptr: *mut c_void,
+    app_ptr: *mut c_void,
     tag: usize,
-    _generation: u64,
+    generation: u64,
     hr: i32,
     _id: *const u16,
 ) {
@@ -3207,11 +4080,259 @@ unsafe extern "system" fn on_media_script(
             hr as u32
         ));
     }
+    if app_ptr.is_null() {
+        return;
+    }
+    let app = unsafe { &mut *(app_ptr as *mut App) };
+    let Some(index) = tab_index(app, tag) else {
+        return;
+    };
+    if app.tabs[index].ad_script_gen != generation {
+        return;
+    }
+    app.tabs[index].media_script_pending = false;
+    unsafe { start_tab_navigation_if_ready(app, tag) };
 }
 
-/// Result of the capture probe: 0 means no live microphone, camera or screen
-/// track; any positive number keeps the idle governor from resting the
-/// session and from lowering this tab's memory target.
+/// Start the initial navigation of a fresh controller once its document-start
+/// scripts are registered. Registration is asynchronous in WebView2; a fast
+/// commit (for example Discord) can finish before it completes, which would
+/// leave the media guard out of that document. Called from the script
+/// registration callbacks and at the end of controller setup.
+unsafe fn start_tab_navigation_if_ready(app: &mut App, tag: usize) {
+    let Some(index) = tab_index(app, tag) else {
+        return;
+    };
+    {
+        let tab = &app.tabs[index];
+        if !tab.navigate_pending
+            || tab.media_script_pending
+            || tab.ad_script_pending
+            || tab.controller.is_null()
+            || tab.core.is_null()
+        {
+            return;
+        }
+    }
+    app.tabs[index].navigate_pending = false;
+    let core = app.tabs[index].core;
+    let is_active = active_id(app) == Some(tag);
+    let url = app.tabs[index].url.clone();
+    if url.starts_with("alice:") {
+        let html = internal_page_html(app, &url);
+        app.tabs[index].title = internal_title(&url).to_string();
+        app.tabs[index].pending_document.clear();
+        webview2::core_navigate_to_string(core, &html);
+        if is_active {
+            show_address(app, &url);
+            update_star(app);
+            update_window_title(app);
+        }
+    } else if url.is_empty() {
+        let html = new_tab_html(engine("ddg"));
+        webview2::core_navigate_to_string(core, &html);
+        if is_active {
+            show_address(app, "");
+            update_star(app);
+            update_window_title(app);
+            // Opening Alice or a new tab lands the caret in the compact
+            // top search bar, so typing searches without a click.
+            focus_address(app);
+        }
+    } else {
+        app.tabs[index].pending_document = url.clone();
+        webview2::core_navigate(core, &url);
+        if is_active {
+            show_address(app, &url);
+            update_star(app);
+            update_window_title(app);
+        }
+    }
+    if tag == 1 {
+        boot_mark("navigated");
+        boot_flush();
+    }
+    log(&format!("tab {tag} ready · {url}"));
+}
+
+/// Set a tab's capture state and log only real changes.
+fn set_media_capture(tab: &mut Tab, active: bool) {
+    if tab.media_capture != active {
+        tab.media_capture = active;
+        let id = tab.id;
+        log(&format!(
+            "tab {id} capture {}",
+            if active { "active" } else { "stopped" }
+        ));
+    }
+}
+
+/// Cancel a bookmark drag in progress: clear the state, release mouse capture
+/// and repaint the bar without the dragged chip or drop marker. Returns true
+/// when a drag was active.
+fn cancel_bookmark_drag(app: &mut App) -> bool {
+    if app.drag_bookmark.take().is_some() {
+        unsafe {
+            ReleaseCapture();
+            InvalidateRect(app.hwnd, ptr::null(), 0);
+        }
+        true
+    } else {
+        false
+    }
+}
+
+/// True when a tab's media state should hold the session awake: audible,
+/// live capture or a connected call from any tab, or playing media in the
+/// active tab only, so hidden muted video tabs sleep and rest.
+fn tab_holds_media(tab: &Tab, is_active: bool) -> bool {
+    !tab.controller.is_null()
+        && (tab.audible || tab.media_capture || (tab.media_playing && is_active))
+}
+
+/// Set a tab's playing-media state and log only real changes.
+fn set_media_playing(tab: &mut Tab, playing: bool) {
+    if tab.media_playing != playing {
+        tab.media_playing = playing;
+        let id = tab.id;
+        log(&format!(
+            "tab {id} media {}",
+            if playing { "playing" } else { "stopped" }
+        ));
+    }
+}
+
+/// Set a tab's live-socket state and log only real changes.
+fn set_websocket_live(tab: &mut Tab, live: bool) {
+    if tab.websocket_live != live {
+        tab.websocket_live = live;
+        let id = tab.id;
+        log(&format!(
+            "tab {id} socket {}",
+            if live { "live" } else { "closed" }
+        ));
+    }
+}
+
+/// Hosts of chat and team web apps. A tab on one of these hosts uses moderate
+/// idle even before its socket probe reports, so it never restarts.
+fn is_chat_host(host: &str) -> bool {
+    const SUFFIXES: &[&str] = &[
+        "discord.com",
+        "whatsapp.com",
+        "whatsapp.net",
+        "telegram.org",
+        "web.telegram.org",
+        "messenger.com",
+        "slack.com",
+        "teams.microsoft.com",
+        "teams.live.com",
+        "element.io",
+        "matrix.org",
+        "zulipchat.com",
+        "rocket.chat",
+        "mattermost.com",
+    ];
+    SUFFIXES
+        .iter()
+        .any(|suffix| host == *suffix || host.ends_with(&format!(".{suffix}")))
+}
+
+/// True when a tab needs the session in moderate idle: it holds an open
+/// WebSocket or it is a chat app. The session stays awake at 1 Hz and this
+/// tab is never hidden, suspended or released.
+fn tab_keeps_moderate(tab: &Tab) -> bool {
+    !tab.controller.is_null() && (tab.websocket_live || is_chat_host(&tab.host))
+}
+
+/// True when the tab has a live document the probe can inspect.
+fn tab_is_probeable(tab: &Tab) -> bool {
+    !tab.controller.is_null()
+        && !tab.core.is_null()
+        && !tab.suspended
+        && !tab.suspend_pending
+        && !tab.url.is_empty()
+        && !tab.url.starts_with("alice:")
+}
+
+/// True when this tab needs another probe before rest: no probe has started
+/// after the short settle window that follows the background transition.
+fn tab_needs_fresh_background_probe(tab: &Tab, since: u64) -> bool {
+    tab_is_probeable(tab) && tab.media_probe_at <= since.saturating_add(MEDIA_PROBE_SETTLE_MS)
+}
+
+/// True when some probeable tab has not been probed since the background
+/// transition. A second probe before rest closes the gap where capture starts
+/// right after the transition probe has answered.
+fn needs_fresh_background_probe(app: &App, since: u64) -> bool {
+    app.tabs
+        .iter()
+        .any(|tab| tab_needs_fresh_background_probe(tab, since))
+}
+
+/// Finish a probe that outlived the stale limit using the answers received so
+/// far. A stalled or destroyed frame must not keep a probe open forever.
+fn finalize_stale_media_probe(tab: &mut Tab, now: u64) {
+    if !tab.media_probe_pending || now.saturating_sub(tab.media_probe_at) < MEDIA_PROBE_STALE_MS {
+        return;
+    }
+    tab.media_probe_pending = false;
+    set_media_capture(tab, tab.media_probe_count > 0);
+    set_media_playing(tab, tab.media_probe_playing > 0);
+    set_websocket_live(tab, tab.media_probe_live > 0);
+}
+
+/// Record one answer to the media probe. The value packs three counts: live
+/// capture tracks plus active peers (`__aliceCaptureActive`) in bits 16 and
+/// up, playing audio/video elements (`__aliceMediaPlaying`) in bits 8–15 and
+/// open WebSockets (`__aliceLiveSockets`) in the low byte. A positive count
+/// sets its flag at once, so a later stalled frame cannot hide live media.
+/// Clearing waits for the top-level page and every tracked iframe.
+unsafe fn complete_media_probe_unit(
+    app: &mut App,
+    tag: usize,
+    generation: u64,
+    count: u32,
+) {
+    let Some(index) = tab_index(app, tag) else {
+        return;
+    };
+    let tab = &mut app.tabs[index];
+    if tab.media_probe_gen != generation || !tab.media_probe_pending {
+        return;
+    }
+    if tab.media_probe_results >= tab.media_probe_expected {
+        return;
+    }
+    let captures = (count >> 16).min(64);
+    let playing = ((count >> 8) & 0xff).min(64);
+    let live = (count & 0xff).min(64);
+    tab.media_probe_results += 1;
+    tab.media_probe_count = tab.media_probe_count.saturating_add(captures);
+    tab.media_probe_playing = tab.media_probe_playing.saturating_add(playing);
+    tab.media_probe_live = tab.media_probe_live.saturating_add(live);
+    if captures > 0 {
+        set_media_capture(tab, true);
+    }
+    if playing > 0 {
+        set_media_playing(tab, true);
+    }
+    if live > 0 {
+        set_websocket_live(tab, true);
+    }
+    if tab.media_probe_results < tab.media_probe_expected {
+        return;
+    }
+    tab.media_probe_pending = false;
+    set_media_capture(tab, tab.media_probe_count > 0);
+    set_media_playing(tab, tab.media_probe_playing > 0);
+    set_websocket_live(tab, tab.media_probe_live > 0);
+}
+
+/// Result of one media probe answer, packed as
+/// `captures * 65536 + playing * 256 + sockets` (see `MEDIA_PROBE_SCRIPT`):
+/// the high part counts live microphone, camera and screen tracks plus
+/// connected calls, then playing audio/video elements, then open WebSockets.
 unsafe extern "system" fn on_media_result(
     app_ptr: *mut c_void,
     tag: usize,
@@ -3224,58 +4345,71 @@ unsafe extern "system" fn on_media_result(
     }
     unsafe {
         let app = &mut *(app_ptr as *mut App);
-        let Some(index) = tab_index(app, tag) else {
-            return;
-        };
-        let tab = &mut app.tabs[index];
-        if tab.media_probe_gen != generation {
-            return;
-        }
-        tab.media_probe_pending = false;
-        let active = hr >= 0 && {
+        let count = if hr >= 0 {
             let text = webview2::read_wide(result);
-            text.trim().trim_matches('"').parse::<u32>().unwrap_or(0) > 0
+            text.trim()
+                .trim_matches('"')
+                .parse::<u32>()
+                .unwrap_or(0)
+                .min(MEDIA_PROBE_MAX)
+        } else {
+            0
         };
-        if tab.media_capture != active {
-            tab.media_capture = active;
-            let id = tab.id;
-            log(&format!(
-                "tab {id} capture {}",
-                if active { "active" } else { "stopped" }
-            ));
-        }
+        complete_media_probe_unit(app, tag, generation, count);
     }
 }
 
-/// Ask every live tab how many capture tracks it holds. Cheap: one tiny
-/// expression per tab, at most once per grace interval or media poll. Tabs
-/// without a document, internal pages and suspended views are skipped.
+/// Ask the top-level page and every tracked top-level iframe how many
+/// capture tracks they hold. Cheap: one tiny expression per frame, at most
+/// once per grace interval or media poll. Nested cross-origin frames are not
+/// exposed by the WebView2 Frame API and are not probed. Tabs without a
+/// document, internal pages and suspended views are skipped.
 unsafe fn probe_all_tabs(app: &mut App, now: u64) {
     app.media_probe_last = now;
     let app_ptr = app as *mut App as *mut c_void;
     for index in 0..app.tabs.len() {
-        let tab = &mut app.tabs[index];
-        if tab.controller.is_null() || tab.core.is_null() || tab.suspended || tab.suspend_pending {
-            continue;
+        let (tag, generation, frame2s, top_hr) = {
+            let tab = &mut app.tabs[index];
+            if !tab_is_probeable(tab) {
+                continue;
+            }
+            tab.media_probe_gen = tab.media_probe_gen.wrapping_add(1);
+            let generation = tab.media_probe_gen;
+            tab.media_probe_pending = true;
+            tab.media_probe_at = now;
+            tab.media_probe_results = 0;
+            tab.media_probe_count = 0;
+            tab.media_probe_playing = 0;
+            tab.media_probe_live = 0;
+            let frame2s: Vec<*mut c_void> =
+                tab.frames.iter().map(|entry| entry.frame2).collect();
+            tab.media_probe_expected = 1 + frame2s.len() as u32;
+            let tag = tab.id;
+            let top_hr = webview2::core_execute_script_result(
+                tab.core,
+                MEDIA_PROBE_SCRIPT,
+                app_ptr,
+                tag,
+                generation,
+                on_media_result,
+            );
+            (tag, generation, frame2s, top_hr)
+        };
+        if top_hr < 0 {
+            complete_media_probe_unit(app, tag, generation, 0);
         }
-        if tab.url.is_empty() || tab.url.starts_with("alice:") {
-            continue;
-        }
-        tab.media_probe_gen = tab.media_probe_gen.wrapping_add(1);
-        let generation = tab.media_probe_gen;
-        tab.media_probe_pending = true;
-        tab.media_probe_at = now;
-        let tag = tab.id;
-        let hr = webview2::core_execute_script_result(
-            tab.core,
-            MEDIA_PROBE_SCRIPT,
-            app_ptr,
-            tag,
-            generation,
-            on_media_result,
-        );
-        if hr < 0 {
-            tab.media_probe_pending = false;
+        for frame2 in frame2s {
+            let hr = webview2::frame_execute_script_result(
+                frame2,
+                MEDIA_PROBE_SCRIPT,
+                app_ptr,
+                tag,
+                generation,
+                on_media_result,
+            );
+            if hr < 0 {
+                complete_media_probe_unit(app, tag, generation, 0);
+            }
         }
     }
 }
@@ -3365,12 +4499,26 @@ unsafe fn rebuild_tab(app: &mut App, index: usize) {
     app.tabs[index].rebuilding = true;
 }
 
+/// Release owned probe references for every tracked iframe of one tab.
+unsafe fn clear_tab_frames(tab: &mut Tab) {
+    for entry in tab.frames.drain(..) {
+        if !entry.frame2.is_null() {
+            webview2::com_release(entry.frame2);
+        }
+        if !entry.frame.is_null() {
+            webview2::com_release(entry.frame);
+        }
+    }
+}
+
 /// Close the WebView2 view of a long-hidden tab and keep only its address and
 /// title. Its renderer process exits, which is the largest per-tab memory cost.
 unsafe fn release_tab_view(tab: &mut Tab) {
     if tab.controller.is_null() && tab.core.is_null() {
+        clear_tab_frames(tab);
         return;
     }
+    clear_tab_frames(tab);
     if !tab.controller.is_null() {
         // Keep the live zoom (including Ctrl+wheel changes) for the rebuild.
         tab.zoom = webview2::controller_zoom(tab.controller);
@@ -3384,6 +4532,9 @@ unsafe fn release_tab_view(tab: &mut Tab) {
         webview2::com_release(tab.controller);
         tab.controller = ptr::null_mut();
     }
+    if let Some(pending) = tab.pending_window.take() {
+        finish_pending_window(pending);
+    }
     tab.suspended = false;
     tab.suspend_pending = false;
     tab.memory_low = false;
@@ -3393,8 +4544,15 @@ unsafe fn release_tab_view(tab: &mut Tab) {
     tab.ad_script_id.clear();
     tab.ad_script_gen = tab.ad_script_gen.wrapping_add(1);
     tab.ad_reload_pending = false;
+    tab.navigate_pending = false;
+    tab.media_script_pending = false;
+    tab.ad_script_pending = false;
     tab.audible = false;
     tab.media_capture = false;
+    tab.media_playing = false;
+    tab.websocket_live = false;
+    tab.media_probe_playing = 0;
+    tab.media_probe_live = 0;
     tab.media_probe_pending = false;
     tab.media_probe_gen = tab.media_probe_gen.wrapping_add(1);
     // Keep tab.muted so a muted tab stays muted after its view is rebuilt.
@@ -3437,8 +4595,12 @@ unsafe fn close_tab(app: &mut App, id: usize) {
         return;
     };
     let was_active = active_index(app) == Some(index);
-    let tab = app.tabs.remove(index);
+    let mut tab = app.tabs.remove(index);
     log(&format!("tab {id} closed"));
+    if let Some(pending) = tab.pending_window.take() {
+        finish_pending_window(pending);
+    }
+    clear_tab_frames(&mut tab);
 
     if !tab.controller.is_null() {
         webview2::controller_close(tab.controller);
@@ -3585,6 +4747,28 @@ unsafe fn wake_rest(app: &mut App) {
     InvalidateRect(app.hwnd, ptr::null(), 1);
 }
 
+/// Enter moderate idle: a chat tab holds a live socket, so Alice stays awake
+/// at 1 Hz and never suspends that tab. Returning to the window leaves this
+/// state at once, so the chat never reloads or freezes.
+unsafe fn enter_moderate(app: &mut App) {
+    if app.moderate || app.resting {
+        return;
+    }
+    app.moderate = true;
+    SetTimer(app.hwnd, TIMER_IDLE, REST_TICK_MS, ptr::null_mut());
+    log("session moderate");
+}
+
+/// Leave moderate idle and return the governor to its normal awake pace.
+unsafe fn leave_moderate(app: &mut App) {
+    if !app.moderate {
+        return;
+    }
+    app.moderate = false;
+    SetTimer(app.hwnd, TIMER_IDLE, IDLE_TICK_MS, ptr::null_mut());
+    log("session awake");
+}
+
 /// The idle governor. Every tick it:
 /// - keeps hidden tabs on the low memory target and suspends them after the
 ///   grace period (8 s foreground, at once in the background),
@@ -3604,7 +4788,10 @@ unsafe fn idle_tick(app: &mut App) {
     // devices. Owned foreground windows therefore keep Alice awake.
     let fg = GetForegroundWindow();
     let owned_dialog = !fg.is_null() && GetWindow(fg, GW_OWNER) == app.hwnd;
-    let foreground = fg == app.hwnd || owned_dialog || app.menu.is_some();
+    let foreground = fg == app.hwnd
+        || owned_dialog
+        || app.menu.is_some()
+        || app.downloads_panel.is_some();
     // Isolated check runs and unattended proof scripts hold a foreground-like
     // state so an unfocused test window does not enter full rest before the
     // check can observe its fixtures.
@@ -3618,15 +4805,27 @@ unsafe fn idle_tick(app: &mut App) {
     };
     let active = active_index(app);
     let app_ptr = app as *mut App as *mut c_void;
+    // The transient zoom pill hides itself once its timer passes.
+    if app.zoom_until != 0 && now >= app.zoom_until {
+        app.zoom_until = 0;
+        layout(app);
+    }
 
+    // Capture and calls hold from any tab. Playing media holds only for the
+    // active tab, so a hidden muted video tab cannot pin the session awake.
     let media_hold = app
         .tabs
         .iter()
-        .any(|tab| !tab.controller.is_null() && (tab.audible || tab.media_capture));
+        .enumerate()
+        .any(|(index, tab)| tab_holds_media(tab, Some(index) == active));
+    // A live chat socket uses moderate idle instead of full rest, so Discord
+    // and other chat apps stay connected and never restart on return.
+    let chat_live = app.tabs.iter().any(tab_keeps_moderate);
     if !background {
         if app.resting {
             wake_rest(app);
         }
+        leave_moderate(app);
         app.background_since = None;
     } else {
         if app.background_since.is_none() {
@@ -3635,11 +4834,12 @@ unsafe fn idle_tick(app: &mut App) {
             // while Alice was visible is known before any tab is suspended.
             probe_all_tabs(app, now);
         }
-        let probes_pending = app.tabs.iter().any(|tab| {
-            tab.media_probe_pending
-                && now.saturating_sub(tab.media_probe_at) < MEDIA_PROBE_STALE_MS
-        });
-        let elapsed = now.saturating_sub(app.background_since.unwrap_or(now));
+        for tab in &mut app.tabs {
+            finalize_stale_media_probe(tab, now);
+        }
+        let probes_pending = app.tabs.iter().any(|tab| tab.media_probe_pending);
+        let since = app.background_since.unwrap_or(now);
+        let elapsed = now.saturating_sub(since);
         // A live call, stream or audio tab holds rest off without touching
         // the page. Other hidden tabs still lower their memory target and
         // sleep, so the session stays light. The next tick after media ends
@@ -3650,12 +4850,24 @@ unsafe fn idle_tick(app: &mut App) {
             && !media_hold
             && !probes_pending
         {
-            enter_rest(app);
+            if chat_live {
+                enter_moderate(app);
+            } else if needs_fresh_background_probe(app, since) {
+                // Keep probing through the settle window so capture that
+                // resolves just after minimize is seen before rest.
+                probe_all_tabs(app, now);
+            } else {
+                enter_rest(app);
+            }
         }
     }
-    // While something is audible or capturing, poll once per interval to see
-    // when it ends; otherwise no probe runs, so rest stays at 1 Hz.
-    if media_hold && now.saturating_sub(app.media_probe_last) >= MEDIA_PROBE_MS {
+    // While something is audible, capturing, or holding a chat socket, poll
+    // once per interval to see when it ends; otherwise no probe runs, so rest
+    // and moderate idle stay at 1 Hz.
+    if background
+        && (media_hold || chat_live)
+        && now.saturating_sub(app.media_probe_last) >= MEDIA_PROBE_MS
+    {
         probe_all_tabs(app, now);
     }
 
@@ -3681,10 +4893,15 @@ unsafe fn idle_tick(app: &mut App) {
             }
         } else {
             let tab = &mut app.tabs[index];
-            let quiet = !tab.audible && !tab.media_capture;
-            // Hidden media tabs keep the normal memory target and never sleep
-            // or release, so calls, streams and music never stutter. Other
-            // hidden tabs lower their target at once as before.
+            let keep = tab_keeps_moderate(tab);
+            let quiet = !tab.audible
+                && !tab.media_capture
+                && !(tab.media_playing && is_active)
+                && !keep;
+            // Hidden media and chat tabs keep the normal memory target and
+            // never sleep or release, so calls, streams, music and chats never
+            // stutter or reconnect. Other hidden tabs lower their target at
+            // once as before.
             set_tab_memory_low(tab, !is_active && quiet);
             if !is_active
                 && quiet
@@ -3868,7 +5085,7 @@ unsafe fn handle_update_message(app: &mut App, raw: usize) {
     log(&format!("update check · {}", result.summary()));
     match result {
         update::CheckResult::UpToDate(version) => {
-            app.update_status = format!("Alice Browser {version} is up to date.");
+            app.update_status = format!("Alice {version} is up to date.");
             if manual {
                 show_update_notice(app, &app.update_status);
             }
@@ -3879,7 +5096,7 @@ unsafe fn handle_update_message(app: &mut App, raw: usize) {
                 Some(Ok(path)) => {
                     app.update_ready = Some(path);
                     app.update_status = format!(
-                        "Alice Browser {version} is ready. It installs while Alice Browser rests."
+                        "Alice {version} is ready. It installs while Alice rests."
                     );
                 }
                 Some(Err(error)) => {
@@ -3887,7 +5104,7 @@ unsafe fn handle_update_message(app: &mut App, raw: usize) {
                 }
                 None => {
                     app.update_status = format!(
-                        "Alice Browser {version} is available at github.com/fuvji/alice/releases/latest."
+                        "Alice {version} is available at github.com/fuvji/alice/releases/latest."
                     );
                 }
             }
@@ -3921,17 +5138,26 @@ unsafe fn focus_address(app: &App) {
     }
 }
 
+/// Text the address bar shows for a tab. A tab with no URL (New Tab) always
+/// clears any text left from the previous tab, even when focus stayed in the
+/// bar while Ctrl+T opened the tab. The placeholder hint only appears while
+/// the bar is unfocused, so the next keystroke never edits placeholder text.
+fn address_display(url: &str, edit_focused: bool) -> &str {
+    if url.is_empty() {
+        if edit_focused {
+            ""
+        } else {
+            ADDRESS_HINT
+        }
+    } else {
+        url
+    }
+}
+
 unsafe fn show_address(app: &App, url: &str) {
     unsafe {
-        if url.is_empty() {
-            // Keep a focused, cleared bar empty: writing the hint into it would
-            // turn the placeholder into real text that the next keystroke edits.
-            if !app.edit_focused {
-                set_text(app.edit, ADDRESS_HINT);
-            }
-        } else {
-            set_text(app.edit, url);
-        }
+        let text = address_display(url, app.edit_focused);
+        set_text(app.edit, text);
     }
 }
 
@@ -3971,16 +5197,17 @@ unsafe fn close_active(app: &mut App, deferred: bool) {
 unsafe fn restore_address(app: &App) {
     if let Some(index) = active_index(app) {
         let url = app.tabs[index].url.clone();
-        if url.is_empty() {
-            // Esc on a New Tab clears a typed query instead of leaving it there.
-            set_text(app.edit, if app.edit_focused { "" } else { ADDRESS_HINT });
-        } else {
-            show_address(app, &url);
-        }
+        // Esc on a New Tab clears a typed query in a focused bar; an unfocused
+        // bar shows the placeholder hint again.
+        show_address(app, &url);
     }
 }
 
 unsafe fn handle_shortcut(app: &mut App, key: i32, page_focus: bool) -> bool {
+    // Escape cancels a bookmark drag whichever control holds focus.
+    if key == VK_ESCAPE && cancel_bookmark_drag(app) {
+        return true;
+    }
     let ctrl = unsafe { GetKeyState(VK_CONTROL) } < 0;
     let alt = unsafe { GetKeyState(VK_MENU) } < 0;
     let shift = unsafe { GetKeyState(VK_SHIFT) } < 0;
@@ -3997,11 +5224,11 @@ unsafe fn handle_shortcut(app: &mut App, key: i32, page_focus: bool) -> bool {
         toggle_bookmark(app);
         return true;
     }
-    if ctrl && key == 0x48 {
+    if ctrl && key == 0x4A {
         if page_focus {
-            unsafe { PostMessageW(app.hwnd, WM_APP_HISTORY, 0, 0) };
+            unsafe { PostMessageW(app.hwnd, WM_APP_DOWNLOADS, 0, 0) };
         } else {
-            open_internal(app, "alice:history");
+            open_internal(app, "alice:downloads");
         }
         return true;
     }
@@ -4010,6 +5237,15 @@ unsafe fn handle_shortcut(app: &mut App, key: i32, page_focus: bool) -> bool {
             unsafe { PostMessageW(app.hwnd, WM_APP_BOOKMARKS, 0, 0) };
         } else {
             open_internal(app, "alice:bookmarks");
+        }
+        return true;
+    }
+    if ctrl && shift && key == 0x42 {
+        if page_focus {
+            unsafe { PostMessageW(app.hwnd, WM_APP_BOOKMARKS_BAR, 0, 0) };
+        } else {
+            toggle_bookmarks_bar(app);
+            refresh_settings_if_open(app);
         }
         return true;
     }
@@ -4129,74 +5365,491 @@ unsafe fn activate_tool(app: &mut App, tool: Tool) {
         }
         Tool::Reload => reload_active(app),
         Tool::Star => toggle_bookmark(app),
+        Tool::Download => {
+            log("download button · clicked");
+            if app.downloads_panel.is_some() {
+                downloads_panel::close(app, true);
+            } else {
+                downloads_panel::show(app);
+            }
+        }
         Tool::Menu => menu::show(app),
     }
 }
 
-/// Right-click menu for the address bar: undo, cut, copy, paste, delete and
-/// select all. Clipboard actions go through the native EDIT control, so they
-/// behave exactly like its keyboard shortcuts.
-unsafe fn show_edit_context_menu(app: &App, edit: HWND, x: i32, y: i32) {
-    const EDIT_UNDO: usize = 201;
-    const EDIT_CUT: usize = 202;
-    const EDIT_COPY: usize = 203;
-    const EDIT_PASTE: usize = 204;
-    const EDIT_DELETE: usize = 205;
-    const EDIT_SELECT_ALL: usize = 206;
+/// One row with a line icon for a context menu.
+fn menu_row(id: usize, label: &str, icon: Icon, enabled: bool) -> Option<context_menu::Item> {
+    let mut row = context_menu::item(id, label);
+    row.icon = Some(icon);
+    row.enabled = enabled;
+    Some(row)
+}
+
+/// Decode one `encodeURIComponent` field from the page right-click message.
+fn percent_decode(input: &str) -> String {
+    let bytes = input.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut at = 0;
+    while at < bytes.len() {
+        if bytes[at] == b'%' && at + 2 < bytes.len() {
+            let high = (bytes[at + 1] as char).to_digit(16);
+            let low = (bytes[at + 2] as char).to_digit(16);
+            if let (Some(high), Some(low)) = (high, low) {
+                out.push((high * 16 + low) as u8);
+                at += 3;
+                continue;
+            }
+        }
+        out.push(bytes[at]);
+        at += 1;
+    }
+    String::from_utf8_lossy(&out).into_owned()
+}
+
+/// Read the clipboard as text; `None` when the clipboard is busy or holds no
+/// text.
+unsafe fn clipboard_text() -> Option<String> {
     unsafe {
-        let menu = CreatePopupMenu();
-        if menu.is_null() {
-            return;
+        if OpenClipboard(ptr::null_mut()) == 0 {
+            return None;
         }
-        let add = |id: usize, label: &str| {
-            let text = wide(label);
-            AppendMenuW(menu, MF_STRING, id, text.as_ptr());
-        };
-        add(EDIT_UNDO, "Undo\tCtrl+Z");
-        AppendMenuW(menu, MF_SEPARATOR, 0, ptr::null());
-        add(EDIT_CUT, "Cut\tCtrl+X");
-        add(EDIT_COPY, "Copy\tCtrl+C");
-        add(EDIT_PASTE, "Paste\tCtrl+V");
-        add(EDIT_DELETE, "Delete\tDel");
-        AppendMenuW(menu, MF_SEPARATOR, 0, ptr::null());
-        add(EDIT_SELECT_ALL, "Select all\tCtrl+A");
-        SetForegroundWindow(app.hwnd);
-        let command = TrackPopupMenu(
-            menu,
-            TPM_RETURNCMD | TPM_RIGHTBUTTON,
-            x,
-            y,
-            0,
-            app.hwnd,
-            ptr::null(),
-        );
-        DestroyMenu(menu);
-        PostMessageW(app.hwnd, WM_NULL, 0, 0);
-        let command = command as usize;
-        if !(EDIT_UNDO..=EDIT_SELECT_ALL).contains(&command) {
-            return;
+        let handle = GetClipboardData(CF_UNICODETEXT);
+        let mut text = None;
+        if !handle.is_null() {
+            let units = GlobalLock(handle) as *const u16;
+            if !units.is_null() {
+                let mut len = 0usize;
+                while len < 1_000_000 && *units.add(len) != 0 {
+                    len += 1;
+                }
+                let slice = std::slice::from_raw_parts(units, len);
+                text = Some(String::from_utf16_lossy(slice));
+                GlobalUnlock(handle);
+            }
         }
-        // Right-click does not focus the EDIT control. Focus and select its
-        // text first so the hint is cleared and Paste replaces the address
-        // instead of inserting in front of the placeholder.
+        CloseClipboard();
+        text
+    }
+}
+
+/// Largest page menu message the host accepts. The page script caps the
+/// selection at 8192 chars; even worst-case UTF-8 percent encoding stays
+/// below this limit, and a hostile page cannot send unbounded data.
+const PAGE_MENU_PAYLOAD_MAX: usize = 128 * 1024;
+
+/// Rows for the page right-click menu. Pure so unit tests can check which
+/// rows a right-click on a link, an image, a selection or an editable field
+/// gets.
+fn page_menu_rows(
+    selection: &str,
+    link: &str,
+    image: &str,
+    editable: bool,
+    can_back: bool,
+    can_forward: bool,
+    live: bool,
+) -> Vec<Option<context_menu::Item>> {
+    let mut rows: Vec<Option<context_menu::Item>> = vec![
+        menu_row(context_menu::CMD_BACK, "Back", Icon::Back, can_back),
+        menu_row(context_menu::CMD_FORWARD, "Forward", Icon::Forward, can_forward),
+        menu_row(context_menu::CMD_RELOAD, "Reload", Icon::Reload, live),
+    ];
+    if !link.is_empty() {
+        rows.push(None);
+        rows.push(menu_row(
+            context_menu::CMD_OPEN_LINK,
+            "Open link in new tab",
+            Icon::Plus,
+            true,
+        ));
+        rows.push(menu_row(
+            context_menu::CMD_COPY_LINK,
+            "Copy link address",
+            Icon::Globe,
+            true,
+        ));
+    }
+    if !image.is_empty() {
+        rows.push(None);
+        rows.push(menu_row(
+            context_menu::CMD_OPEN_IMAGE,
+            "Open image in new tab",
+            Icon::Plus,
+            true,
+        ));
+        rows.push(menu_row(
+            context_menu::CMD_SAVE_IMAGE,
+            "Save image",
+            Icon::Download,
+            true,
+        ));
+        rows.push(menu_row(
+            context_menu::CMD_COPY_IMAGE,
+            "Copy image address",
+            Icon::Globe,
+            true,
+        ));
+    }
+    let can_copy = !selection.is_empty();
+    if editable || can_copy {
+        rows.push(None);
+        if editable {
+            let mut cut = context_menu::item(context_menu::CMD_CUT, "Cut");
+            cut.shortcut = "Ctrl+X";
+            cut.icon = Some(Icon::Cut);
+            cut.enabled = can_copy;
+            rows.push(Some(cut));
+        }
+        if can_copy {
+            let mut copy = context_menu::item(context_menu::CMD_COPY, "Copy");
+            copy.shortcut = "Ctrl+C";
+            copy.icon = Some(Icon::Copy);
+            rows.push(Some(copy));
+        }
+        if editable {
+            let mut paste = context_menu::item(context_menu::CMD_PASTE, "Paste");
+            paste.shortcut = "Ctrl+V";
+            paste.icon = Some(Icon::Paste);
+            rows.push(Some(paste));
+            rows.push(None);
+            let mut select_all = context_menu::item(context_menu::CMD_SELECT_ALL, "Select all");
+            select_all.shortcut = "Ctrl+A";
+            select_all.icon = Some(Icon::SelectAll);
+            rows.push(Some(select_all));
+        }
+    }
+    rows
+}
+
+/// Build and open the page right-click menu from the script payload
+/// `selection|link|image|editable`.
+unsafe fn show_page_menu(app: &mut App, payload: &str) {
+    if payload.len() > PAGE_MENU_PAYLOAD_MAX {
+        return;
+    }
+    let mut parts = payload.splitn(4, '|');
+    let selection = percent_decode(parts.next().unwrap_or(""));
+    let link = percent_decode(parts.next().unwrap_or(""));
+    let image = percent_decode(parts.next().unwrap_or(""));
+    let editable = parts.next() == Some("1");
+    app.page_menu = PageMenuContext {
+        selection: selection.clone(),
+        link: link.clone(),
+        image: image.clone(),
+    };
+    let core = active_core(app);
+    let live = !core.is_null();
+    let can_back = live && unsafe { webview2::core_can_go_back(core) };
+    let can_forward = live && unsafe { webview2::core_can_go_forward(core) };
+    let rows = page_menu_rows(
+        &selection, &link, &image, editable, can_back, can_forward, live,
+    );
+    let mut point = POINT { x: 0, y: 0 };
+    unsafe { GetCursorPos(&mut point) };
+    unsafe { context_menu::show(app, context_menu::Target::Page, rows, point.x, point.y) };
+}
+
+/// Run one page menu command on the active tab.
+unsafe fn page_menu_command(app: &mut App, id: usize) {
+    let Some(index) = active_index(app) else {
+        return;
+    };
+    let ctx = std::mem::take(&mut app.page_menu);
+    let core = app.tabs[index].core;
+    match id {
+        context_menu::CMD_BACK => {
+            if !core.is_null() {
+                unsafe { webview2::core_go_back(core) };
+            }
+        }
+        context_menu::CMD_FORWARD => {
+            if !core.is_null() {
+                unsafe { webview2::core_go_forward(core) };
+            }
+        }
+        context_menu::CMD_RELOAD => reload_active(app),
+        context_menu::CMD_OPEN_LINK => open_in_new_tab(app, &ctx.link),
+        context_menu::CMD_COPY_LINK => {
+            if bookmark_ui::copy_to_clipboard(&ctx.link) {
+                log("page menu · link copied");
+            } else {
+                log("page menu copy failed · clipboard busy");
+            }
+        }
+        context_menu::CMD_OPEN_IMAGE => open_in_new_tab(app, &ctx.image),
+        context_menu::CMD_SAVE_IMAGE => save_page_image(app, &ctx.image),
+        context_menu::CMD_COPY_IMAGE => {
+            if bookmark_ui::copy_to_clipboard(&ctx.image) {
+                log("page menu · image link copied");
+            } else {
+                log("page menu copy failed · clipboard busy");
+            }
+        }
+        context_menu::CMD_CUT => {
+            if bookmark_ui::copy_to_clipboard(&ctx.selection) && !core.is_null() {
+                unsafe {
+                    focus_page(app);
+                    webview2::core_execute_script(
+                        core,
+                        "window.__aliceCtxMenu && window.__aliceCtxMenu('cut')",
+                    );
+                }
+            }
+        }
+        context_menu::CMD_COPY => {
+            if bookmark_ui::copy_to_clipboard(&ctx.selection) {
+                log("page menu · text copied");
+            } else {
+                log("page menu copy failed · clipboard busy");
+            }
+        }
+        context_menu::CMD_PASTE => {
+            if let Some(text) = unsafe { clipboard_text() } {
+                if !core.is_null() {
+                    let script = format!(
+                        "window.__aliceCtxMenu && window.__aliceCtxMenu('insert', {})",
+                        pages::js_string(&text)
+                    );
+                    unsafe {
+                        focus_page(app);
+                        webview2::core_execute_script(core, &script);
+                    }
+                }
+            }
+        }
+        context_menu::CMD_SELECT_ALL => {
+            if !core.is_null() {
+                unsafe {
+                    focus_page(app);
+                    webview2::core_execute_script(
+                        core,
+                        "window.__aliceCtxMenu && window.__aliceCtxMenu('selectAll')",
+                    );
+                }
+            }
+        }
+        _ => {}
+    }
+}
+
+/// Save an image chosen in the page menu into the Downloads folder. The
+/// transfer runs on a worker thread so the window never blocks; the result
+/// comes back as `WM_APP_IMAGE_SAVED` and joins the session Downloads list.
+/// What the worker should do for a **Save image** click after Alice's request
+/// policy has looked at the image address.
+enum ImageRequest {
+    /// `data:` URL: decoded by the worker, no network.
+    Data,
+    /// http(s) URL after Alice's policy: the final URL and the referrer.
+    Fetch { url: String, referer: String },
+    /// The host filter refuses the image host.
+    Blocked,
+    /// Not a URL the worker can fetch; it reports the error itself.
+    Other,
+}
+
+/// Apply Alice's own request policy to an image address before the worker
+/// fetches it: a blocked host is refused, plain `http://` is upgraded,
+/// tracking parameters are stripped, and the Referer is the page origin for
+/// same-site images and empty for cross-site images.
+fn image_request(session: &mut Session, raw: &str, page: &str, top: &str) -> ImageRequest {
+    if raw.starts_with("data:") {
+        return ImageRequest::Data;
+    }
+    let Some(parsed) = Url::parse(raw) else {
+        return ImageRequest::Other;
+    };
+    if parsed.scheme != "http" && parsed.scheme != "https" {
+        return ImageRequest::Other;
+    }
+    let decision = session.intercept(&parsed, ResourceType::Image, Some(top));
+    if decision.is_blocked() {
+        return ImageRequest::Blocked;
+    }
+    let referer = match Url::parse(page) {
+        Some(from) => alice_core::privacy::referrer_for(&from, &decision.url).unwrap_or_default(),
+        None => String::new(),
+    };
+    ImageRequest::Fetch {
+        url: decision.url.to_string(),
+        referer,
+    }
+}
+
+fn save_page_image(app: &mut App, raw: &str) {
+    let raw = raw.trim().to_string();
+    if raw.is_empty() {
+        return;
+    }
+    let (page, host) = match active_index(app) {
+        Some(index) => (app.tabs[index].url.clone(), app.tabs[index].host.clone()),
+        None => (String::new(), String::new()),
+    };
+    let request = image_request(&mut app.session, &raw, &page, &host);
+    let (target, referer, refused) = match &request {
+        ImageRequest::Fetch { url, referer } => (url.clone(), referer.clone(), None),
+        ImageRequest::Blocked => (raw.clone(), String::new(), Some("blocked host".to_string())),
+        ImageRequest::Data | ImageRequest::Other => (raw.clone(), String::new(), None),
+    };
+    let hwnd = app.hwnd as usize;
+    let dir = download_dir();
+    log(&format!("page menu · saving image · {raw}"));
+    let spawned = std::thread::Builder::new()
+        .name("alice-image-save".to_string())
+        .spawn(move || {
+            let fallback = image_save::image_name(&raw, "");
+            let result = match refused {
+                Some(error) => Err(error),
+                None => image_save::save_image(&target, &referer, &dir),
+            };
+            let message = Box::new(ImageSaveMessage {
+                url: raw,
+                fallback,
+                result,
+            });
+            let boxed = Box::into_raw(message);
+            if unsafe { PostMessageW(hwnd as HWND, WM_APP_IMAGE_SAVED, boxed as usize, 0) } == 0 {
+                // The window is gone; reclaim the box so nothing leaks.
+                drop(unsafe { Box::from_raw(boxed) });
+            }
+        });
+    if spawned.is_err() {
+        log("image save failed · could not start the download worker");
+    }
+}
+
+/// Finish an image save from the page menu: add the saved file to the session
+/// Downloads list, or record a failed save as Interrupted so the downloads
+/// panel shows what happened.
+unsafe fn handle_image_saved(app: &mut App, raw: usize) {
+    if raw == 0 {
+        return;
+    }
+    let message = unsafe { Box::from_raw(raw as *mut ImageSaveMessage) };
+    let (name, path, ok) = match message.result {
+        Ok((path, bytes)) => {
+            let path_text = path.to_string_lossy().to_string();
+            let name = path
+                .file_name()
+                .map(|value| value.to_string_lossy().to_string())
+                .unwrap_or_else(|| path_text.clone());
+            log(&format!("image saved · {name} · {bytes} bytes"));
+            (name, path_text, true)
+        }
+        Err(error) => {
+            log(&format!("image save failed · {error} · {}", message.url));
+            let path = download_dir().join(&message.fallback);
+            (message.fallback, path.to_string_lossy().to_string(), false)
+        }
+    };
+    let id = app.next_download;
+    app.next_download += 1;
+    app.downloads.push(DownloadEntry {
+        id,
+        name: name.clone(),
+        path: path.clone(),
+        active: false,
+        interrupted: !ok,
+        checked: false,
+    });
+    if ok {
+        log(&format!("download · {name} · {path}"));
+        log_download_icon(app, "complete");
+    } else {
+        log(&format!("download interrupted · {name}"));
+        log_download_icon(app, "interrupted");
+    }
+    refresh_downloads_tabs(app);
+    downloads_panel::refresh(app);
+    InvalidateRect(app.hwnd, ptr::null(), 0);
+}
+
+/// Open a link or image address from the page menu in a new active tab.
+/// Only web addresses open; other schemes are ignored.
+fn open_in_new_tab(app: &mut App, address: &str) {
+    let address = address.trim();
+    let http = address
+        .get(..7)
+        .is_some_and(|head| head.eq_ignore_ascii_case("http://"));
+    let https = address
+        .get(..8)
+        .is_some_and(|head| head.eq_ignore_ascii_case("https://"));
+    if !(http || https) {
+        return;
+    }
+    let Some(resolution) = resolve(address) else {
+        return;
+    };
+    let url = match resolution {
+        Resolution::Navigate(url) => url,
+        Resolution::Search { url, .. } => url,
+    };
+    let url = url.to_string();
+    if !(url.starts_with("https://") || url.starts_with("http://")) {
+        return;
+    }
+    unsafe {
+        new_tab(app, url, true);
+    }
+}
+
+/// Run one chosen right-click menu row on the target it was built for.
+unsafe fn handle_context_menu_command(app: &mut App, id: usize) {
+    match app.menu_target {
+        context_menu::Target::Page => unsafe { page_menu_command(app, id) },
+        context_menu::Target::Bookmark(index) => unsafe {
+            bookmark_ui::bookmark_menu_command(app, index, id)
+        },
+        context_menu::Target::Edit => unsafe { edit_menu_command(app, id) },
+    }
+}
+
+/// Rounded right-click menu for the address bar: undo, cut, copy, paste,
+/// delete and select all. Clipboard actions go through the native EDIT
+/// control, so they behave exactly like its keyboard shortcuts.
+unsafe fn show_edit_context_menu(app: &mut App, x: i32, y: i32) {
+    let row = |id: usize, label: &str, shortcut: &'static str| {
+        let mut entry = context_menu::item(id, label);
+        entry.shortcut = shortcut;
+        Some(entry)
+    };
+    let rows = vec![
+        row(context_menu::CMD_EDIT_UNDO, "Undo", "Ctrl+Z"),
+        None,
+        row(context_menu::CMD_EDIT_CUT, "Cut", "Ctrl+X"),
+        row(context_menu::CMD_EDIT_COPY, "Copy", "Ctrl+C"),
+        row(context_menu::CMD_EDIT_PASTE, "Paste", "Ctrl+V"),
+        row(context_menu::CMD_EDIT_DELETE, "Delete", "Del"),
+        None,
+        row(context_menu::CMD_EDIT_SELECT_ALL, "Select all", "Ctrl+A"),
+    ];
+    unsafe { context_menu::show(app, context_menu::Target::Edit, rows, x, y) };
+}
+
+/// Run an address bar menu command. Right-click does not focus the EDIT
+/// control, so focus and select its text first: the hint clears and Paste
+/// replaces the address instead of inserting in front of the placeholder.
+unsafe fn edit_menu_command(app: &mut App, command: usize) {
+    let edit = app.edit;
+    unsafe {
         focus_address(app);
         match command {
-            EDIT_UNDO => {
+            context_menu::CMD_EDIT_UNDO => {
                 SendMessageW(edit, WM_UNDO, 0, 0);
             }
-            EDIT_CUT => {
+            context_menu::CMD_EDIT_CUT => {
                 SendMessageW(edit, WM_CUT, 0, 0);
             }
-            EDIT_COPY => {
+            context_menu::CMD_EDIT_COPY => {
                 SendMessageW(edit, WM_COPY, 0, 0);
             }
-            EDIT_PASTE => {
+            context_menu::CMD_EDIT_PASTE => {
                 SendMessageW(edit, WM_PASTE, 0, 0);
             }
-            EDIT_DELETE => {
+            context_menu::CMD_EDIT_DELETE => {
                 SendMessageW(edit, WM_CLEAR, 0, 0);
             }
-            EDIT_SELECT_ALL => {
+            context_menu::CMD_EDIT_SELECT_ALL => {
                 SendMessageW(edit, EM_SETSEL, 0, -1);
             }
             _ => {}
@@ -4242,7 +5895,7 @@ unsafe extern "system" fn edit_proc(hwnd: HWND, msg: u32, w: WPARAM, l: LPARAM) 
                 } else {
                     GetCursorPos(&mut point);
                 }
-                show_edit_context_menu(app(), hwnd, point.x, point.y);
+                show_edit_context_menu(app(), point.x, point.y);
             }
             return 0;
         }
@@ -4280,9 +5933,36 @@ unsafe fn navigate_from_edit(app: &mut App) {
     let typed = input.trim();
     if matches!(
         typed,
-        "alice:bookmarks" | "alice:history" | "alice:settings"
+        "alice:bookmarks" | "alice:downloads" | "alice:settings"
     ) {
         open_internal(app, typed);
+        focus_page(app);
+        return;
+    }
+    // Internal page links use a query form (for example
+    // alice:downloads?open=1), so a typed link runs the same action.
+    if let Some((page, query)) = typed.split_once('?') {
+        let page = page.to_ascii_lowercase();
+        let uri = format!("{page}?{query}");
+        if matches!(
+            page.as_str(),
+            "alice:bookmarks" | "alice:downloads" | "alice:settings"
+        ) {
+            if let Some(index) = active_index(app) {
+                match page.as_str() {
+                    "alice:settings" => apply_settings_command(app, index, &uri),
+                    "alice:bookmarks" => apply_bookmarks_command(app, index, &uri),
+                    _ => apply_downloads_command(app, &uri),
+                }
+            }
+            focus_page(app);
+            return;
+        }
+    }
+    // Unknown alice: pages (for example the removed alice:history) have no
+    // WebView2 scheme handler, so open a New Tab instead of a dead address.
+    if typed.len() >= 6 && typed.as_bytes()[..6].eq_ignore_ascii_case(b"alice:") {
+        new_tab(app, String::new(), true);
         focus_page(app);
         return;
     }
@@ -4368,11 +6048,11 @@ unsafe fn set_text(hwnd: HWND, text: &str) {
 unsafe fn update_window_title(app: &App) {
     let title = active_index(app)
         .map(|index| app.tabs[index].title.as_str())
-        .unwrap_or("Alice Browser");
-    let full = if title.is_empty() || title == "Alice Browser" {
-        "Alice Browser".to_string()
+        .unwrap_or("Alice");
+    let full = if title.is_empty() || title == "Alice" {
+        "Alice".to_string()
     } else {
-        format!("{title} — Alice Browser")
+        format!("{title} — Alice")
     };
     let wide_title = wide(&full);
     unsafe {
@@ -4577,13 +6257,16 @@ unsafe extern "system" fn controller_created(
     hr: i32,
     controller: *mut c_void,
 ) {
-    if hr < 0 || controller.is_null() {
+        if hr < 0 || controller.is_null() {
         log(&format!("controller {tag} failed (0x{:08X})", hr as u32));
         if !app_ptr.is_null() {
             let app = &mut *(app_ptr as *mut App);
             if let Some(index) = tab_index(app, tag) {
                 // Keep the tab discarded so the next activation retries.
                 app.tabs[index].rebuilding = false;
+                if let Some(pending) = app.tabs[index].pending_window.take() {
+                    finish_pending_window(pending);
+                }
             }
         }
         return;
@@ -4599,6 +6282,12 @@ unsafe extern "system" fn controller_created(
             return;
         };
 
+        clear_tab_frames(&mut app.tabs[index]);
+        app.tabs[index].media_probe_results = 0;
+        app.tabs[index].media_probe_expected = 0;
+        app.tabs[index].media_probe_count = 0;
+        app.tabs[index].media_probe_playing = 0;
+        app.tabs[index].media_probe_live = 0;
         webview2::com_add_ref(controller);
         let core = webview2::controller_get_core(controller);
         if core.is_null() {
@@ -4606,6 +6295,12 @@ unsafe extern "system" fn controller_created(
             webview2::controller_close(controller);
             webview2::com_release(controller);
             app.tabs[index].rebuilding = false;
+            // Keep the tab retryable on its next activation and never leave a
+            // NewWindowRequested deferral or argument reference behind.
+            app.tabs[index].discarded = true;
+            if let Some(pending) = app.tabs[index].pending_window.take() {
+                finish_pending_window(pending);
+            }
             return;
         }
         webview2::com_add_ref(core);
@@ -4626,15 +6321,15 @@ unsafe extern "system" fn controller_created(
         if !webview2::controller_set_dark_background(controller) {
             log(&format!("tab {tag} dark background unavailable"));
         }
+        // The profile color scheme is set on the controller before the first
+        // navigation starts, so the first document already sees dark with no
+        // settle delay.
         if !webview2::core_set_dark_scheme(core) {
             log(&format!("tab {tag} dark color scheme unavailable"));
-        } else if !DARK_SCHEME_SETTLED.swap(true, Ordering::Relaxed) {
-            // The profile scheme is pushed to the browser process async. Give
-            // the first navigation a few milliseconds so the very first
-            // document already sees prefers-color-scheme: dark.
-            std::thread::sleep(std::time::Duration::from_millis(15));
         }
         app.tabs[index].media_capture = false;
+        app.tabs[index].media_playing = false;
+        app.tabs[index].websocket_live = false;
         app.tabs[index].media_probe_pending = false;
         app.tabs[index].media_probe_gen = app.tabs[index].media_probe_gen.wrapping_add(1);
 
@@ -4644,14 +6339,33 @@ unsafe extern "system" fn controller_created(
             webview2::controller_put_zoom(controller, zoom);
         }
 
+        // A tab opened by NewWindowRequested: hand this fresh view to the
+        // engine before document scripts and the request filter are added, so
+        // both apply to the first document. The deferral completes at the end
+        // of this function after every handler is wired; the engine then runs
+        // the original request itself (POST body included).
+        let mut pending_window = app.tabs[index].pending_window.take();
+        let mut adopted = false;
+        if let Some(pending) = pending_window.as_ref() {
+            adopted = webview2::new_window_set(pending.args, core);
+            if !adopted {
+                log(&format!(
+                    "tab {tag} new window could not attach; opening normally"
+                ));
+            }
+        }
+
         // Register the YouTube response filter before the first navigation so
         // it runs before any page script on the initial document too.
         app.tabs[index].ad_script_gen = app.tabs[index].ad_script_gen.wrapping_add(1);
         let script_gen = app.tabs[index].ad_script_gen;
         app.tabs[index].ad_script_id.clear();
         app.tabs[index].ad_reload_pending = false;
+        app.tabs[index].navigate_pending = true;
+        app.tabs[index].media_script_pending = true;
+        app.tabs[index].ad_script_pending = app.settings.block_ads;
         if app.settings.block_ads {
-            webview2::core_add_document_script(
+            let ad_hr = webview2::core_add_document_script(
                 core,
                 YOUTUBE_AD_SCRIPT,
                 app_ptr,
@@ -4659,10 +6373,18 @@ unsafe extern "system" fn controller_created(
                 script_gen,
                 on_ad_script,
             );
+            if ad_hr < 0 {
+                log(&format!(
+                    "ad script registration failed for tab {tag} (0x{:08X})",
+                    ad_hr as u32
+                ));
+                app.tabs[index].ad_script_pending = false;
+            }
         }
         // Always-on guard that reports live microphone, camera and capture
-        // tracks to the idle governor without changing page behaviour.
-        webview2::core_add_document_script(
+        // tracks to the idle governor without changing page behaviour. It is
+        // injected into every document and frame before page scripts.
+        let media_hr = webview2::core_add_document_script(
             core,
             MEDIA_GUARD_SCRIPT,
             app_ptr,
@@ -4670,6 +6392,24 @@ unsafe extern "system" fn controller_created(
             script_gen,
             on_media_script,
         );
+        if media_hr < 0 {
+            log(&format!(
+                "media guard registration failed for tab {tag} (0x{:08X})",
+                media_hr as u32
+            ));
+            app.tabs[index].media_script_pending = false;
+        }
+        // Track top-level iframes before the first navigation so their own
+        // capture probes and permission requests are covered.
+        let frame_hr = webview2::core_add_frame_created(core, app_ptr, tag, on_event);
+        if frame_hr < 0 {
+            log(&format!("tab {tag} frame tracking unavailable"));
+        }
+        // Downloads save into the Downloads folder without an engine prompt.
+        let download_hr = webview2::core_add_download_starting(core, app_ptr, tag, on_event);
+        if download_hr < 0 {
+            log(&format!("tab {tag} download tracking unavailable"));
+        }
 
         for kind in [
             webview2::EVENT_NAVIGATION_STARTING,
@@ -4701,6 +6441,12 @@ unsafe extern "system" fn controller_created(
             webview2::event_handler(app_ptr, tag, webview2::EVENT_PERMISSION_REQUESTED, on_event);
         webview2::core_add_permission_requested(core, permission);
 
+        // Internal pages send their alice: action links as web messages, so
+        // Clear list, Open Downloads folder, file open, bookmark edit/delete
+        // and settings toggles work even though NavigateToString pages have an
+        // about:blank origin. Other pages are ignored in the handler.
+        webview2::core_add_web_message_received(core, app_ptr, tag, on_event);
+
         // Tab audio state drives the speaker button that toggles mute.
         webview2::core_add_audio_events(core, app_ptr, tag, on_event);
         let keep_muted = app.tabs[index].muted;
@@ -4722,42 +6468,20 @@ unsafe extern "system" fn controller_created(
         if tag == 1 {
             boot_mark("controller_handlers");
         }
-        let url = app.tabs[index].url.clone();
-        if url.starts_with("alice:") {
-            let html = internal_page_html(app, &url);
-            app.tabs[index].title = internal_title(&url).to_string();
-            app.tabs[index].pending_document.clear();
-            webview2::core_navigate_to_string(core, &html);
-            if is_active {
-                show_address(app, &url);
-                update_star(app);
-                update_window_title(app);
-            }
-        } else if url.is_empty() {
-            let html = new_tab_html(engine("ddg"));
-            webview2::core_navigate_to_string(core, &html);
-            if is_active {
-                show_address(app, "");
-                update_star(app);
-                update_window_title(app);
-                // Opening Alice or a new tab lands the caret in the compact
-                // top search bar, so typing searches without a click.
-                focus_address(app);
-            }
-        } else {
-            app.tabs[index].pending_document = url.clone();
-            webview2::core_navigate(core, &url);
-            if is_active {
-                show_address(app, &url);
-                update_star(app);
-                update_window_title(app);
+        if let Some(pending) = pending_window.take() {
+            if adopted {
+                webview2::new_window_handled(pending.args, true);
+                webview2::deferral_complete(pending.deferral);
+                webview2::com_release(pending.deferral);
+                webview2::com_release(pending.args);
+                // The engine drives this view; never start a second GET load.
+                app.tabs[index].navigate_pending = false;
+                log(&format!("tab {tag} adopted new window · {}", pending.uri));
+            } else {
+                finish_pending_window(pending);
             }
         }
-        if tag == 1 {
-            boot_mark("navigated");
-            boot_flush();
-        }
-        log(&format!("tab {tag} ready · {url}"));
+        start_tab_navigation_if_ready(app, tag);
     }
 }
 
@@ -4773,14 +6497,50 @@ unsafe extern "system" fn on_event(
     }
     unsafe {
         let app = &mut *(app_ptr as *mut App);
+        if kind == webview2::EVENT_DOWNLOAD_STATE {
+            let state = webview2::download_state(sender);
+            on_download_state(app, tag, state);
+            return;
+        }
         let Some(index) = tab_index(app, tag) else {
             return;
         };
         let is_active = active_id(app) == Some(tag);
 
         match kind {
+            webview2::EVENT_WEB_MESSAGE => {
+                let uri = webview2::web_message_string(args);
+                if let Some(payload) = uri.strip_prefix("alice-ctx|") {
+                    // Right click reported by the page script: open Alice's
+                    // rounded menu for the active tab at the pointer. The
+                    // payload size is capped in show_page_menu.
+                    if is_active {
+                        show_page_menu(app, payload);
+                    }
+                    return;
+                }
+                if !app.tabs[index].url.starts_with("alice:") || !uri.starts_with("alice:") {
+                    return;
+                }
+                log(&format!("web message · {uri}"));
+                if uri.starts_with("alice:settings?") {
+                    apply_settings_command(app, index, &uri);
+                } else if uri.starts_with("alice:bookmarks?") {
+                    apply_bookmarks_command(app, index, &uri);
+                } else if uri.starts_with("alice:downloads?") {
+                    apply_downloads_command(app, &uri);
+                }
+            }
             webview2::EVENT_NAVIGATION_STARTING => {
                 let uri = webview2::nav_starting_uri(args);
+                // Internal action links are accepted only from an internal
+                // page. A normal website cannot drive settings, bookmarks or
+                // downloads actions with an alice: link; typed links go through
+                // navigate_from_edit instead.
+                if uri.starts_with("alice:") && !app.tabs[index].url.starts_with("alice:") {
+                    webview2::nav_starting_cancel(args, true);
+                    return;
+                }
                 if uri.starts_with("alice:settings?") {
                     webview2::nav_starting_cancel(args, true);
                     apply_settings_command(app, index, &uri);
@@ -4791,10 +6551,23 @@ unsafe extern "system" fn on_event(
                     apply_bookmarks_command(app, index, &uri);
                     return;
                 }
+                if uri.starts_with("alice:downloads?") {
+                    webview2::nav_starting_cancel(args, true);
+                    apply_downloads_command(app, &uri);
+                    return;
+                }
                 let tab = &mut app.tabs[index];
+                clear_tab_frames(tab);
                 tab.media_capture = false;
+                tab.media_playing = false;
+                tab.websocket_live = false;
                 tab.media_probe_pending = false;
                 tab.media_probe_gen = tab.media_probe_gen.wrapping_add(1);
+                tab.media_probe_results = 0;
+                tab.media_probe_expected = 0;
+                tab.media_probe_count = 0;
+                tab.media_probe_playing = 0;
+                tab.media_probe_live = 0;
                 match top_level_policy(&mut app.session, &uri) {
                     NavPolicy::Allow => {
                         app.tabs[index].pending_document = uri;
@@ -4851,7 +6624,6 @@ unsafe extern "system" fn on_event(
             }
             webview2::EVENT_NAVIGATION_COMPLETED => {
                 app.tabs[index].pending_document.clear();
-                record_history(app, index);
                 update_star(app);
                 check::on_navigation(app, tag);
                 let core = app.tabs[index].core;
@@ -4898,9 +6670,121 @@ unsafe extern "system" fn on_event(
             }
             webview2::EVENT_NEW_WINDOW => {
                 let uri = webview2::new_window_uri(args);
-                webview2::new_window_handled(args, true);
-                if !uri.is_empty() {
-                    new_tab(app, uri, true);
+                let deferral = webview2::new_window_deferral(args);
+                if deferral.is_null() {
+                    // No deferral: open the address in a normal tab.
+                    webview2::new_window_handled(args, true);
+                    if !uri.is_empty() {
+                        new_tab(app, uri, true);
+                    }
+                    return;
+                }
+                // Hold the request open while the new tab's view is created.
+                // The engine then navigates that view itself, so a form POST
+                // body and its cookies survive (OBS Studio needs this).
+                webview2::com_add_ref(args as *mut c_void);
+                log(&format!("new window · {uri}"));
+                let id = new_tab_ex(
+                    app,
+                    uri.clone(),
+                    true,
+                    Some(PendingWindow {
+                        args,
+                        deferral,
+                        uri,
+                    }),
+                );
+                if id == 0 {
+                    log("new window request could not open a tab");
+                }
+            }
+            webview2::EVENT_DOWNLOAD_STARTING => {
+                // Save straight into the Downloads folder, suppress the engine
+                // dialog, list the file in this session's Downloads page and
+                // watch the download operation so the toolbar icon can turn
+                // neutral when the transfer ends.
+                let suggested = webview2::download_starting_path(args);
+                let dir = download_dir();
+                let _ = fs::create_dir_all(&dir);
+                let target = unique_download_path(&dir, &suggested);
+                let target_text = target.to_string_lossy().to_string();
+                if webview2::download_start_path(args, &target_text) {
+                    webview2::download_start_handled(args, true);
+                    let name = target
+                        .file_name()
+                        .map(|value| value.to_string_lossy().to_string())
+                        .unwrap_or_else(|| target_text.clone());
+                    let id = app.next_download;
+                    app.next_download += 1;
+                    app.downloads.push(DownloadEntry {
+                        id,
+                        name: name.clone(),
+                        path: target_text.clone(),
+                        active: true,
+                        interrupted: false,
+                        checked: false,
+                    });
+                    log(&format!("download · {name} · {target_text}"));
+                    log_download_icon(app, "start");
+                    let operation = webview2::download_starting_operation(args);
+                    let mut state = -1i32;
+                    if !operation.is_null() {
+                        let state_hr =
+                            webview2::download_add_state_changed(operation, app_ptr, id, on_event);
+                        if state_hr >= 0 {
+                            // Read the state before releasing the operation; this
+                            // catches a transfer that ended before the handler
+                            // attached (for example a tiny cached file).
+                            state = webview2::download_state(operation);
+                        } else {
+                            log(&format!("download state tracking unavailable · {name}"));
+                        }
+                        webview2::com_release(operation);
+                    } else {
+                        log(&format!("download state tracking unavailable · {name}"));
+                    }
+                    if state != 0 {
+                        // Completed, interrupted, or untracked: clear active so
+                        // the button cannot stay in the accent color forever.
+                        on_download_state(app, id, state);
+                    }
+                    refresh_downloads_tabs(app);
+                    downloads_panel::refresh(app);
+                    InvalidateRect(app.hwnd, ptr::null(), 0);
+                }
+            }
+            webview2::EVENT_FRAME_CREATED => {
+                let frame = webview2::frame_created_frame(args);
+                if frame.is_null() {
+                    return;
+                }
+                let frame2 = webview2::frame_query_frame2(frame);
+                if frame2.is_null() {
+                    webview2::com_release(frame);
+                    return;
+                }
+                let frame3 = webview2::frame_query_frame3(frame);
+                if !frame3.is_null() {
+                    webview2::frame_add_permission_requested(frame3, app_ptr, tag, on_event);
+                    webview2::com_release(frame3);
+                }
+                webview2::frame_add_destroyed(frame, app_ptr, tag, on_event);
+                app.tabs[index].frames.push(FrameEntry { frame, frame2 });
+            }
+            webview2::EVENT_FRAME_DESTROYED => {
+                let mut at = 0usize;
+                while at < app.tabs[index].frames.len() {
+                    let gone = {
+                        let entry = &app.tabs[index].frames[at];
+                        entry.frame == sender || webview2::frame_is_destroyed(entry.frame)
+                    };
+                    if gone {
+                        let entry = app.tabs[index].frames.remove(at);
+                        webview2::com_release(entry.frame2);
+                        webview2::com_release(entry.frame);
+                    } else {
+                        at += 1;
+                    }
                 }
             }
             webview2::EVENT_PERMISSION_REQUESTED => {
@@ -4928,17 +6812,23 @@ unsafe extern "system" fn on_event(
                     let audible = webview2::core_is_playing_audio(core);
                     let muted = webview2::core_is_muted(core);
                     let tab = &mut app.tabs[index];
+                    let was_audible = tab.audible;
+                    let was_muted = tab.muted;
                     if let Some(value) = audible {
                         tab.audible = value;
                     }
                     if let Some(value) = muted {
                         tab.muted = value;
                     }
-                    log(&format!(
-                        "tab {} audio audible={} muted={}",
-                        app.tabs[index].id, app.tabs[index].audible, app.tabs[index].muted
-                    ));
-                    InvalidateRect(app.hwnd, ptr::null(), 0);
+                    // Duplicate audio events arrive in bursts; log only when
+                    // the state the UI and idle governor use really changes.
+                    if tab.audible != was_audible || tab.muted != was_muted {
+                        log(&format!(
+                            "tab {} audio audible={} muted={}",
+                            tab.id, tab.audible, tab.muted
+                        ));
+                        InvalidateRect(app.hwnd, ptr::null(), 0);
+                    }
                 }
             }
             webview2::EVENT_ACCELERATOR_KEY => {
@@ -5073,6 +6963,8 @@ mod tests {
         assert!(!html.contains("bing.com"));
         assert!(!html.contains("<b>"));
         assert!(html.contains("Search or enter address"));
+        assert!(html.contains("<span class=\"wordmark\">Alice</span>"));
+        assert!(!html.contains("Alice Browser"));
         assert!(!html.contains("class=\"links\""));
         assert!(!html.contains("https://github.com/fuvji/alice\""));
     }
@@ -5136,6 +7028,7 @@ mod tests {
             id,
             controller: ptr::null_mut(),
             core: ptr::null_mut(),
+            pending_window: None,
             title: String::new(),
             url: String::new(),
             host: String::new(),
@@ -5150,13 +7043,24 @@ mod tests {
             audible: false,
             muted: false,
             media_capture: false,
+            media_playing: false,
+            websocket_live: false,
             media_probe_pending: false,
             media_probe_at: 0,
             media_probe_gen: 0,
+            frames: Vec::new(),
+            media_probe_results: 0,
+            media_probe_expected: 0,
+            media_probe_count: 0,
+            media_probe_playing: 0,
+            media_probe_live: 0,
             zoom: 1.0,
             ad_script_id: String::new(),
             ad_script_gen: 0,
             ad_reload_pending: false,
+            navigate_pending: false,
+            media_script_pending: false,
+            ad_script_pending: false,
         }
     }
 
@@ -5199,15 +7103,99 @@ mod tests {
         assert!(!tab.audible && !tab.media_capture);
         assert!(MEDIA_PROBE_MS >= 1_000 && MEDIA_PROBE_MS <= 3_000);
         assert!(MEDIA_PROBE_STALE_MS < MEDIA_PROBE_MS);
+        assert!(MEDIA_PROBE_SETTLE_MS >= 250 && MEDIA_PROBE_SETTLE_MS <= 1_500);
         assert!(MEDIA_PROBE_SCRIPT.contains("__aliceCaptureActive"));
+        assert!(MEDIA_PROBE_SCRIPT.contains("__aliceMediaPlaying"));
         for needle in [
             "getUserMedia",
             "getDisplayMedia",
             "readyState",
+            "Reflect.construct",
+            "!el.loop",
             "__aliceCaptureActive",
+            "__aliceMediaPlaying",
+            "Object.defineProperty",
+            "configurable: false",
+            "writable: false",
+            "MediaDevices",
+            "MediaStreamTrack",
+            "Reflect.apply",
         ] {
             assert!(MEDIA_GUARD_SCRIPT.contains(needle), "missing {needle}");
         }
+    }
+
+    #[test]
+    fn stale_probe_keeps_answers_already_received() {
+        let mut tab = test_tab(1, false, None);
+        tab.media_probe_pending = true;
+        tab.media_probe_at = 100;
+        tab.media_probe_count = 1;
+        finalize_stale_media_probe(&mut tab, 100 + MEDIA_PROBE_STALE_MS - 1);
+        assert!(tab.media_probe_pending);
+        assert!(!tab.media_capture);
+        finalize_stale_media_probe(&mut tab, 100 + MEDIA_PROBE_STALE_MS);
+        assert!(!tab.media_probe_pending);
+        assert!(tab.media_capture);
+
+        let mut quiet = test_tab(2, false, None);
+        quiet.media_probe_pending = true;
+        quiet.media_probe_at = 100;
+        finalize_stale_media_probe(&mut quiet, 100 + MEDIA_PROBE_STALE_MS);
+        assert!(!quiet.media_probe_pending);
+        assert!(!quiet.media_capture);
+    }
+
+    #[test]
+    fn playing_media_holds_only_the_active_tab_but_calls_hold_from_any_tab() {
+        let mut video = test_tab(1, false, None);
+        video.controller = 1 as *mut c_void;
+        video.media_playing = true;
+        assert!(tab_holds_media(&video, true));
+        assert!(!tab_holds_media(&video, false));
+
+        // A connected call or live capture (media_capture) holds from a
+        // hidden tab too, and audible tabs hold everywhere.
+        let mut call = test_tab(2, false, None);
+        call.controller = 1 as *mut c_void;
+        call.media_capture = true;
+        assert!(tab_holds_media(&call, false));
+        let mut music = test_tab(3, false, None);
+        music.controller = 1 as *mut c_void;
+        music.audible = true;
+        assert!(tab_holds_media(&music, false));
+
+        // A released view holds nothing until it is rebuilt.
+        let mut released = test_tab(4, false, None);
+        released.media_playing = true;
+        released.media_capture = true;
+        assert!(!tab_holds_media(&released, true));
+    }
+
+    #[test]
+    fn background_rest_waits_for_a_probe_after_transition() {
+        let mut tab = test_tab(1, false, None);
+        tab.controller = 1 as *mut c_void;
+        tab.core = 1 as *mut c_void;
+        tab.url = "https://example.test/".to_string();
+        let cutoff = 500 + MEDIA_PROBE_SETTLE_MS;
+        tab.media_probe_at = cutoff;
+        assert!(tab_needs_fresh_background_probe(&tab, 500));
+        tab.media_probe_at = cutoff + 1;
+        assert!(!tab_needs_fresh_background_probe(&tab, 500));
+        tab.suspended = true;
+        tab.media_probe_at = 0;
+        assert!(!tab_needs_fresh_background_probe(&tab, 500));
+        tab.suspended = false;
+        tab.url = "alice:settings".to_string();
+        assert!(!tab_needs_fresh_background_probe(&tab, 500));
+    }
+
+    #[test]
+    fn bookmark_dialog_reads_notification_from_wparam() {
+        assert_eq!(bookmark_ui::command_parts(1usize), (1, BN_CLICKED));
+        assert_eq!(bookmark_ui::command_parts(2 | (BN_CLICKED as usize) << 16), (2, BN_CLICKED));
+        assert_eq!(bookmark_ui::command_parts(7 | (5usize << 16)), (7, 5));
     }
 
     #[test]
@@ -5303,13 +7291,283 @@ mod tests {
         assert!(!parse_preferences("").settings.ephemeral);
     }
 
+    #[test]
+    fn bookmarks_bar_preference_defaults_on_and_saves_off() {
+        assert!(parse_preferences("").bookmarks_bar);
+        assert!(parse_preferences("settings_version=2\n").bookmarks_bar);
+        assert!(!parse_preferences("bookmarks_bar=0\n").bookmarks_bar);
+        assert!(parse_preferences("bookmarks_bar=1\n").bookmarks_bar);
+    }
+
+    #[test]
+    fn zoom_preference_defaults_to_ninety_and_rejects_bad_values() {
+        assert_eq!(parse_preferences("").zoom, DEFAULT_ZOOM);
+        assert_eq!(parse_preferences("zoom=1.2500\n").zoom, 1.25);
+        assert_eq!(parse_preferences("zoom=0.5000\n").zoom, 0.5);
+        assert_eq!(parse_preferences("zoom=0\n").zoom, DEFAULT_ZOOM);
+        assert_eq!(parse_preferences("zoom=9\n").zoom, DEFAULT_ZOOM);
+        assert_eq!(parse_preferences("zoom=abc\n").zoom, DEFAULT_ZOOM);
+        assert_eq!(parse_preferences("zoom=NaN\n").zoom, DEFAULT_ZOOM);
+        assert_eq!(sanitize_zoom(f64::INFINITY), DEFAULT_ZOOM);
+    }
+
+    #[test]
+    fn page_menu_payload_decodes_percent_fields() {
+        assert_eq!(percent_decode("hello%20world%7C%25"), "hello world|%");
+        assert_eq!(percent_decode("100%"), "100%");
+        assert_eq!(percent_decode("%E2%9C%93"), "\u{2713}");
+        assert_eq!(percent_decode("bad%2"), "bad%2");
+        let mut parts = "a%20b|https%3A%2F%2Fexample.com%2F%3Fa%3D1%7C2||1".splitn(4, '|');
+        assert_eq!(percent_decode(parts.next().unwrap()), "a b");
+        assert_eq!(
+            percent_decode(parts.next().unwrap()),
+            "https://example.com/?a=1|2"
+        );
+        assert_eq!(percent_decode(parts.next().unwrap()), "");
+        assert_eq!(parts.next(), Some("1"));
+    }
+
+    #[test]
+    fn image_save_request_follows_alice_policy() {
+        let mut session = Session::new(Settings::strict());
+        // A blocked ad host is refused and never reaches the network.
+        assert!(matches!(
+            image_request(
+                &mut session,
+                "https://securepubads.g.doubleclick.net/ad.png",
+                "https://news.example/",
+                "news.example"
+            ),
+            ImageRequest::Blocked
+        ));
+        // Plain http is upgraded, tracking parameters are stripped, and a
+        // same-site Referer is only the page origin.
+        match image_request(
+            &mut session,
+            "http://cdn.news.example/pic.png?utm_source=mail&id=2",
+            "https://news.example/story?q=1",
+            "news.example",
+        ) {
+            ImageRequest::Fetch { url, referer } => {
+                assert_eq!(url, "https://cdn.news.example/pic.png?id=2");
+                assert_eq!(referer, "https://news.example");
+            }
+            _ => panic!("a clean image must be fetched"),
+        }
+        // A cross-site image gets no Referer at all.
+        match image_request(
+            &mut session,
+            "https://img.other.test/a.png",
+            "https://news.example/story",
+            "news.example",
+        ) {
+            ImageRequest::Fetch { url, referer } => {
+                assert_eq!(url, "https://img.other.test/a.png");
+                assert_eq!(referer, "");
+            }
+            _ => panic!("a clean cross-site image must be fetched"),
+        }
+        // Local loopback images stay on http; data: and other schemes need no policy.
+        match image_request(
+            &mut session,
+            "http://127.0.0.1:8787/art/pixel.png",
+            "http://127.0.0.1:8787/page",
+            "127.0.0.1",
+        ) {
+            ImageRequest::Fetch { url, referer } => {
+                assert_eq!(url, "http://127.0.0.1:8787/art/pixel.png");
+                assert_eq!(referer, "http://127.0.0.1:8787");
+            }
+            _ => panic!("a loopback image must be fetched"),
+        }
+        assert!(matches!(
+            image_request(&mut session, "data:image/png;base64,aGVsbG8=", "", ""),
+            ImageRequest::Data
+        ));
+        assert!(matches!(
+            image_request(&mut session, "javascript:alert(1)", "", ""),
+            ImageRequest::Other
+        ));
+    }
+
+    #[test]
+    fn page_menu_offers_save_image_for_images() {
+        let rows = |selection: &str, link: &str, image: &str| -> Vec<(usize, String)> {
+            page_menu_rows(selection, link, image, false, true, true, true)
+                .iter()
+                .flatten()
+                .map(|row| (row.id, row.label.clone()))
+                .collect()
+        };
+        let plain: Vec<usize> = rows("", "", "").iter().map(|(id, _)| *id).collect();
+        assert_eq!(
+            plain,
+            vec![
+                context_menu::CMD_BACK,
+                context_menu::CMD_FORWARD,
+                context_menu::CMD_RELOAD
+            ]
+        );
+        let image = rows("", "", "https://example.com/a.png");
+        let labels: Vec<&str> = image.iter().map(|(_, label)| label.as_str()).collect();
+        assert_eq!(
+            labels,
+            vec![
+                "Back",
+                "Forward",
+                "Reload",
+                "Open image in new tab",
+                "Save image",
+                "Copy image address"
+            ]
+        );
+        assert!(image
+            .iter()
+            .any(|(id, _)| *id == context_menu::CMD_SAVE_IMAGE));
+        let link_and_image = rows("", "https://example.com/", "https://example.com/a.png");
+        let both: Vec<&str> = link_and_image
+            .iter()
+            .map(|(_, label)| label.as_str())
+            .collect();
+        assert_eq!(
+            both,
+            vec![
+                "Back",
+                "Forward",
+                "Reload",
+                "Open link in new tab",
+                "Copy link address",
+                "Open image in new tab",
+                "Save image",
+                "Copy image address"
+            ]
+        );
+        let text = rows("picked words", "", "");
+        assert!(text
+            .iter()
+            .all(|(id, _)| *id != context_menu::CMD_SAVE_IMAGE));
+        assert!(text
+            .iter()
+            .any(|(id, label)| *id == context_menu::CMD_COPY && label == "Copy"));
+    }
+
+    #[test]
+    fn bookmark_tsv_keeps_empty_titles_and_round_trips() {
+        let parsed = parse_bookmarks(
+            "https://example.com/\tExample\nhttps://icon.example/\t\n",
+        );
+        assert_eq!(parsed.len(), 2);
+        assert_eq!(parsed[0].title, "Example");
+        assert_eq!(parsed[1].title, "");
+        assert_eq!(parsed[1].url, "https://icon.example/");
+        assert_eq!(
+            format_bookmarks(&parsed),
+            "https://example.com/\tExample\nhttps://icon.example/\t\n"
+        );
+    }
+
+    #[test]
+    fn bookmark_chip_width_shrinks_with_text_and_is_compact_when_unnamed() {
+        assert_eq!(bookmark_chip_width_for(0, true, 96), 30);
+        assert_eq!(bookmark_chip_width_for(0, false, 96), 30);
+        let short = bookmark_chip_width_for(18, true, 96);
+        let medium = bookmark_chip_width_for(60, true, 96);
+        let long = bookmark_chip_width_for(400, true, 96);
+        assert!(short < medium && medium < long);
+        assert_eq!(short, 30 + 18 + 10);
+        assert_eq!(long, 208);
+        assert!(bookmark_chip_width_for(18, false, 96) < short);
+        assert_eq!(bookmark_chip_width_for(0, true, 144), 45);
+    }
+
+    #[test]
+    fn bookmark_drag_reorders_chips_around_the_drop_slot() {
+        let bookmarks = |names: &[&str]| -> Vec<Bookmark> {
+            names
+                .iter()
+                .map(|name| Bookmark {
+                    title: name.to_string(),
+                    url: format!("https://{name}.example/"),
+                })
+                .collect()
+        };
+        let hits = vec![
+            BookHit {
+                index: 0,
+                rect: RECT {
+                    left: 14,
+                    top: 39,
+                    right: 60,
+                    bottom: 63,
+                },
+            },
+            BookHit {
+                index: 1,
+                rect: RECT {
+                    left: 64,
+                    top: 39,
+                    right: 120,
+                    bottom: 63,
+                },
+            },
+            BookHit {
+                index: 2,
+                rect: RECT {
+                    left: 124,
+                    top: 39,
+                    right: 170,
+                    bottom: 63,
+                },
+            },
+        ];
+        assert_eq!(bookmark_drop_slot(&hits, 10), 0);
+        assert_eq!(bookmark_drop_slot(&hits, 36), 0);
+        assert_eq!(bookmark_drop_slot(&hits, 37), 1);
+        assert_eq!(bookmark_drop_slot(&hits, 40), 1);
+        assert_eq!(bookmark_drop_slot(&hits, 100), 2);
+        assert_eq!(bookmark_drop_slot(&hits, 200), 3);
+        assert_eq!(bookmark_drop_slot(&[], 50), 0);
+
+        let titles = |list: &[Bookmark]| -> Vec<String> {
+            list.iter().map(|bookmark| bookmark.title.clone()).collect()
+        };
+        let mut list = bookmarks(&["a", "b", "c"]);
+        assert_eq!(reorder_bookmarks(&mut list, 0, 3), Some(2));
+        assert_eq!(titles(&list), vec!["b", "c", "a"]);
+        let mut list = bookmarks(&["a", "b", "c"]);
+        assert_eq!(reorder_bookmarks(&mut list, 2, 0), Some(0));
+        assert_eq!(titles(&list), vec!["c", "a", "b"]);
+        assert_eq!(reorder_bookmarks(&mut list, 1, 2), None);
+        assert_eq!(reorder_bookmarks(&mut list, 1, 1), None);
+        assert_eq!(reorder_bookmarks(&mut list, 9, 0), None);
+        let mut single = bookmarks(&["only"]);
+        assert_eq!(reorder_bookmarks(&mut single, 0, 0), None);
+        assert_eq!(reorder_bookmarks(&mut single, 0, 5), None);
+    }
+
+    #[test]
+    fn new_tab_address_clears_stale_text_even_when_bar_stays_focused() {
+        // Ctrl+T from the focused address bar used to leave the old URL text
+        // selected in the bar on the New Tab.
+        assert_eq!(address_display("", true), "");
+        assert_eq!(address_display("", false), ADDRESS_HINT);
+        assert_eq!(
+            address_display("https://example.com/", true),
+            "https://example.com/"
+        );
+        assert_eq!(
+            address_display("https://example.com/", false),
+            "https://example.com/"
+        );
+    }
+
     fn rects_overlap(a: &RECT, b: &RECT) -> bool {
         a.left < b.right && b.left < a.right && a.top < b.bottom && b.top < a.bottom
     }
 
     #[test]
     fn compact_bar_embeds_star_and_places_new_tab_after_the_last_tab() {
-        let layout = chrome_geometry(1184, 96, [1, 2].into_iter(), Some(0), 100);
+        let layout = chrome_geometry(1184, 96, [1, 2].into_iter(), Some(0), false, false);
         assert_eq!(layout.bar.edit.right - layout.bar.edit.left, FIELD_MAX);
         assert_eq!(FIELD_MAX, 300);
         assert!(layout.bar.star.left >= layout.bar.edit.left);
@@ -5319,9 +7577,10 @@ mod tests {
         assert_eq!(layout.tabs[1].rect.left, layout.tabs[0].rect.right + GAP);
         assert_eq!(layout.new_tab.left, layout.tabs[1].rect.right + GAP);
         assert!(layout.new_tab.right < layout.bar.menu.left);
-        let empty = chrome_geometry(1184, 96, std::iter::empty::<usize>(), None, 100);
+        let empty = chrome_geometry(1184, 96, std::iter::empty::<usize>(), None, false, false);
         assert_eq!(empty.bar.edit.right - empty.bar.edit.left, FIELD_MAX);
         assert_eq!(empty.new_tab.left, empty.bar.edit.right + GAP);
+        assert!(empty.bar.zoom.right == empty.bar.zoom.left);
     }
 
     #[test]
@@ -5340,7 +7599,9 @@ mod tests {
         assert_eq!(zoom_step(0.25, -1), 0.25);
         assert_eq!(zoom_step(5.0, 1), 5.0);
         assert_eq!(zoom_step(5.0, -1), 3.0);
-        assert_eq!(zoom_step(0.67, 0), 1.0);
+        assert_eq!(zoom_step(0.67, 0), DEFAULT_ZOOM);
+        assert_eq!(DEFAULT_ZOOM, 0.9);
+        assert_eq!(zoom_percent(DEFAULT_ZOOM), 90);
         assert_eq!(zoom_percent(0.67), 67);
         assert_eq!(zoom_percent(2.5), 250);
         assert_eq!(ZOOM_STEPS.len(), 13);
@@ -5350,51 +7611,57 @@ mod tests {
     }
 
     #[test]
-    fn zoom_pill_is_combined_and_hidden_at_default_zoom() {
+    fn zoom_pill_is_combined_and_only_shows_while_zooming() {
         assert_eq!(ZOOM_MINUS + ZOOM_VALUE + ZOOM_PLUS + ZOOM_PAD * 2, 104);
-        let base = chrome_geometry(1184, 96, [1, 2].into_iter(), Some(0), 100);
+        // The pill is hidden at the 90% default until a zoom change sets the
+        // timer that shows it.
+        let base = chrome_geometry(1184, 96, [1, 2].into_iter(), Some(0), false, false);
         assert_eq!(base.bar.zoom.right, base.bar.zoom.left);
         assert_eq!(
             base.bar.zoom_at(base.bar.zoom.left, base.bar.zoom.top),
             None
         );
-        let zoomed = chrome_geometry(1184, 96, [1, 2].into_iter(), Some(0), 125);
-        assert!(zoomed.bar.zoom.right > zoomed.bar.zoom.left);
-        assert_eq!(zoomed.bar.zoom.right, zoomed.bar.menu.left - GAP);
-        assert!(zoomed.bar.zoom_minus.left >= zoomed.bar.zoom.left);
-        assert_eq!(zoomed.bar.zoom_minus.right, zoomed.bar.zoom_value.left);
-        assert_eq!(zoomed.bar.zoom_value.right, zoomed.bar.zoom_plus.left);
-        assert!(zoomed.bar.zoom_plus.right <= zoomed.bar.zoom.right);
-        let minus = zoomed.bar.zoom_minus;
-        let value = zoomed.bar.zoom_value;
-        let plus = zoomed.bar.zoom_plus;
+        assert!(zoom_indicator(100, 0) == false);
+        assert!(zoom_indicator(99, 100));
+        assert!(!zoom_indicator(100, 100));
+        assert!(ZOOM_SHOW_MS >= 1_000 && ZOOM_SHOW_MS <= 3_000);
+        let shown = chrome_geometry(1184, 96, [1, 2].into_iter(), Some(0), true, false);
+        assert!(shown.bar.zoom.right > shown.bar.zoom.left);
+        assert_eq!(shown.bar.zoom.right, shown.bar.menu.left - GAP);
+        assert!(shown.bar.zoom_minus.left >= shown.bar.zoom.left);
+        assert_eq!(shown.bar.zoom_minus.right, shown.bar.zoom_value.left);
+        assert_eq!(shown.bar.zoom_value.right, shown.bar.zoom_plus.left);
+        assert!(shown.bar.zoom_plus.right <= shown.bar.zoom.right);
+        let minus = shown.bar.zoom_minus;
+        let value = shown.bar.zoom_value;
+        let plus = shown.bar.zoom_plus;
         assert_eq!(
-            zoomed
+            shown
                 .bar
                 .zoom_at((minus.left + minus.right) / 2, (minus.top + minus.bottom) / 2),
             Some(ZoomPart::Minus)
         );
         assert_eq!(
-            zoomed
+            shown
                 .bar
                 .zoom_at((value.left + value.right) / 2, (value.top + value.bottom) / 2),
             Some(ZoomPart::Value)
         );
         assert_eq!(
-            zoomed
+            shown
                 .bar
                 .zoom_at((plus.left + plus.right) / 2, (plus.top + plus.bottom) / 2),
             Some(ZoomPart::Plus)
         );
-        assert!(zoomed.bar.zoom.left >= zoomed.bar.edit.right);
-        assert!(zoomed.new_tab.right <= zoomed.bar.zoom.left);
+        assert!(shown.bar.zoom.left >= shown.bar.edit.right);
+        assert!(shown.new_tab.right <= shown.bar.zoom.left);
         let mut rects: Vec<RECT> = vec![
-            zoomed.bar.zoom,
-            zoomed.bar.edit,
-            zoomed.bar.menu,
-            zoomed.new_tab,
+            shown.bar.zoom,
+            shown.bar.edit,
+            shown.bar.menu,
+            shown.new_tab,
         ];
-        for hit in &zoomed.tabs {
+        for hit in &shown.tabs {
             rects.push(hit.rect);
         }
         for i in 0..rects.len() {
@@ -5405,7 +7672,7 @@ mod tests {
                 );
             }
         }
-        let narrow = chrome_geometry(300, 96, [1, 2].into_iter(), Some(0), 125);
+        let narrow = chrome_geometry(300, 96, [1, 2].into_iter(), Some(0), true, false);
         assert_eq!(narrow.bar.zoom.right, narrow.bar.zoom.left);
     }
 
@@ -5481,6 +7748,83 @@ mod tests {
     }
 
     #[test]
+    fn bookmark_icons_accept_png_and_page_head_links() {
+        let mut png = vec![0x89, b'P', b'N', b'G', 0x0d, 0x0a, 0x1a, 0x0a];
+        png.extend_from_slice(&[0, 0, 0, 13]);
+        png.extend_from_slice(b"IHDR");
+        png.extend_from_slice(&64u32.to_be_bytes());
+        png.extend_from_slice(&48u32.to_be_bytes());
+        png.extend_from_slice(&[8, 6, 0, 0, 0, 0, 0, 0, 0]);
+        assert_eq!(bookmark_ui::png_size(&png), Some((64, 48)));
+        assert_eq!(bookmark_ui::png_size(b"<html></html>"), None);
+        let ico = bookmark_ui::png_to_ico(&png).expect("png wraps into ico");
+        assert!(bookmark_ui::valid_ico(&ico));
+        assert_eq!(&ico[..6], &[0, 0, 1, 0, 1, 0]);
+        assert_eq!(&ico[6..10], &[64, 48, 0, 0]);
+        assert_eq!(
+            u32::from_le_bytes(ico[14..18].try_into().unwrap()) as usize,
+            png.len()
+        );
+        assert_eq!(u32::from_le_bytes(ico[18..22].try_into().unwrap()), 22);
+        assert_eq!(&ico[22..], png.as_slice());
+        assert_eq!(
+            bookmark_ui::icon_container(&png).map(|data| data.len()),
+            Some(22 + png.len())
+        );
+        assert!(bookmark_ui::icon_container(b"<html></html>").is_none());
+        let mut large = png.clone();
+        large[16..20].copy_from_slice(&512u32.to_be_bytes());
+        large[20..24].copy_from_slice(&256u32.to_be_bytes());
+        let big = bookmark_ui::png_to_ico(&large).expect("256 and larger use the 0 size byte");
+        assert_eq!(&big[6..10], &[0, 0, 0, 0]);
+
+        let html = "<html><head>\
+            <link href=\"https://cdn.example/icon.png\" rel=\"shortcut icon\" type=\"image/x-icon\"/>\
+            <link rel=\"apple-touch-icon\" href=\"/apple.png\">\
+            <link rel=\"mask-icon\" href=\"/mask.svg\">\
+            <link rel=\"manifest\" href=\"/app/manifest.json\">\
+            <link rel=\"stylesheet\" href=\"/site.css\"></head></html>";
+        let (icons, manifest) = bookmark_ui::parse_icon_links(html, "discord.com");
+        assert_eq!(
+            icons,
+            vec![
+                "https://cdn.example/icon.png".to_string(),
+                "https://discord.com/apple.png".to_string()
+            ]
+        );
+        assert_eq!(
+            manifest.as_deref(),
+            Some("https://discord.com/app/manifest.json")
+        );
+        assert_eq!(
+            bookmark_ui::resolve_icon_url(
+                "https://gemini.google.com/",
+                "https://www.gstatic.com/icon.png"
+            )
+            .as_deref(),
+            Some("https://www.gstatic.com/icon.png")
+        );
+        assert_eq!(
+            bookmark_ui::resolve_icon_url("https://example.com/", "//cdn.example/a.png")
+                .as_deref(),
+            Some("https://cdn.example/a.png")
+        );
+        assert_eq!(
+            bookmark_ui::resolve_icon_url("https://example.com/", "data:image/png;base64,AA")
+                .as_deref(),
+            None
+        );
+        let manifest_json = r#"{"short_name":"Example","icons":[{"src":"icon-192.png","sizes":"192x192"},{"src":"https://cdn.example/a.ico","sizes":"32x32"}]}"#;
+        assert_eq!(
+            bookmark_ui::manifest_icons(manifest_json, "https://example.com/app/manifest.json"),
+            vec![
+                "https://example.com/app/icon-192.png".to_string(),
+                "https://cdn.example/a.ico".to_string()
+            ]
+        );
+    }
+
+    #[test]
     fn bookmark_hosts_are_lowercase_and_ignore_bad_input() {
         assert_eq!(
             bookmark_ui::url_host("https://WWW.YouTube.com/watch?v=1"),
@@ -5490,6 +7834,93 @@ mod tests {
         assert_eq!(bookmark_ui::url_host("file:///C:/x"), "");
         assert_eq!(bookmark_ui::url_host("not a url"), "");
         assert_eq!(bookmark_ui::url_host("https://exa mple.com/"), "");
+    }
+
+    #[test]
+    fn new_bookmarks_append_at_the_right_end() {
+        let mut list = vec![Bookmark {
+            title: "First".to_string(),
+            url: "https://first.example/".to_string(),
+        }];
+        add_bookmark(
+            &mut list,
+            "https://second.example/".to_string(),
+            "Second".to_string(),
+        );
+        let titles: Vec<&str> = list.iter().map(|bookmark| bookmark.title.as_str()).collect();
+        assert_eq!(titles, vec!["First", "Second"]);
+    }
+
+    #[test]
+    fn download_names_stay_inside_the_download_folder() {
+        let dir = std::env::temp_dir().join(format!("alice-download-test-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let first = unique_download_path(&dir, r"C:\Users\Someone\Downloads\report.pdf");
+        assert_eq!(first, dir.join("report.pdf"));
+        fs::write(&first, b"one").unwrap();
+        let second = unique_download_path(&dir, "report.pdf");
+        assert_eq!(second, dir.join("report (1).pdf"));
+        fs::write(&second, b"two").unwrap();
+        let third = unique_download_path(&dir, "report.pdf");
+        assert_eq!(third, dir.join("report (2).pdf"));
+        assert_eq!(
+            unique_download_path(&dir, "../../etc/passwd"),
+            dir.join("passwd")
+        );
+        assert_eq!(
+            unique_download_path(&dir, r"..\evil\bad:name?.txt"),
+            dir.join("badname.txt")
+        );
+        assert_eq!(unique_download_path(&dir, ""), dir.join("download"));
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn chat_apps_and_live_sockets_use_moderate_idle() {
+        for host in [
+            "discord.com",
+            "www.discord.com",
+            "web.whatsapp.com",
+            "app.slack.com",
+            "teams.microsoft.com",
+            "matrix.org",
+            "chat.rocket.chat",
+        ] {
+            assert!(is_chat_host(host), "expected chat host: {host}");
+        }
+        for host in ["notdiscord.com", "discord.com.evil.test", "example.com", ""] {
+            assert!(!is_chat_host(host), "expected non-chat host: {host}");
+        }
+        let mut chat = test_tab(1, false, None);
+        chat.controller = 1 as *mut c_void;
+        chat.host = "discord.com".to_string();
+        assert!(tab_keeps_moderate(&chat));
+        let mut live = test_tab(2, false, None);
+        live.controller = 1 as *mut c_void;
+        live.host = "example.test".to_string();
+        assert!(!tab_keeps_moderate(&live));
+        live.websocket_live = true;
+        assert!(tab_keeps_moderate(&live));
+        live.controller = ptr::null_mut();
+        assert!(!tab_keeps_moderate(&live));
+        assert!(!tab_keeps_moderate(&test_tab(3, false, None)));
+    }
+
+    #[test]
+    fn probe_packs_capture_playing_and_live_sockets() {
+        assert!(MEDIA_PROBE_SCRIPT.contains("__aliceLiveSockets"));
+        assert!(MEDIA_PROBE_SCRIPT.contains("65536"));
+        assert_eq!(MEDIA_PROBE_MAX, (64 << 16) + (64 << 8) + 64);
+        let count = (2u32 << 16) + (3u32 << 8) + 1;
+        assert_eq!(count >> 16, 2);
+        assert_eq!((count >> 8) & 0xff, 3);
+        assert_eq!(count & 0xff, 1);
+        assert!(MEDIA_GUARD_SCRIPT.contains("__aliceLiveSockets"));
+        assert!(MEDIA_GUARD_SCRIPT.contains("WebSocket"));
+        assert!(MEDIA_GUARD_SCRIPT.contains("Reflect.construct"));
+        assert_eq!(REST_TICK_MS, 1_000);
+        assert!(REST_TICK_MS > IDLE_TICK_MS);
     }
 
     #[test]
@@ -5516,15 +7947,19 @@ mod tests {
                         if count == 0 && active.is_some() {
                             continue;
                         }
-                        let layout = chrome_geometry(width, dpi, ids.iter().copied(), active, 100);
+                        let layout = chrome_geometry(width, dpi, ids.iter().copied(), active, true, true);
                         let mut rects: Vec<(&str, RECT)> = vec![
                             ("back", layout.bar.back),
                             ("forward", layout.bar.forward),
                             ("reload", layout.bar.reload),
                             ("edit", layout.bar.edit),
+                            ("download", layout.bar.download),
                             ("menu", layout.bar.menu),
                             ("new_tab", layout.new_tab),
                         ];
+                        if layout.bar.zoom.right > layout.bar.zoom.left {
+                            rects.push(("zoom", layout.bar.zoom));
+                        }
                         for hit in &layout.tabs {
                             rects.push(("tab", hit.rect));
                         }
@@ -5599,6 +8034,71 @@ mod tests {
             }
         }
     }
+
+    #[test]
+    fn download_button_shows_next_to_menu_and_tracks_download_state() {
+        let entry = |id: usize, active: bool, checked: bool| DownloadEntry {
+            id,
+            name: format!("file-{id}.bin"),
+            path: format!("C:\\Downloads\\file-{id}.bin"),
+            active,
+            interrupted: false,
+            checked,
+        };
+        assert!(!downloads_visible_in(&[]));
+        assert!(!downloads_active_in(&[]));
+        let active = [entry(1, true, false)];
+        assert!(downloads_visible_in(&active) && downloads_active_in(&active));
+        let done = [entry(1, false, false)];
+        assert!(downloads_visible_in(&done) && !downloads_active_in(&done));
+        let checked = [entry(1, false, true)];
+        assert!(!downloads_visible_in(&checked) && !downloads_active_in(&checked));
+
+        let hidden = chrome_geometry(1184, 96, [1, 2].into_iter(), Some(0), false, false);
+        assert_eq!(hidden.bar.download.right, hidden.bar.download.left);
+        let hidden_x = 1184 - PAD - BUTTON - GAP - BUTTON / 2;
+        assert!(hidden.bar.tool_at(hidden_x, 18).is_none());
+        let shown = chrome_geometry(1184, 96, [1, 2].into_iter(), Some(0), false, true);
+        assert_eq!(shown.bar.download.right, shown.bar.menu.left - GAP);
+        assert_eq!(shown.bar.download.right - shown.bar.download.left, BUTTON);
+        assert_eq!(shown.bar.download.top, shown.bar.menu.top);
+        assert_eq!(shown.bar.download.bottom, shown.bar.menu.bottom);
+        assert!(shown.new_tab.right <= shown.bar.download.left);
+        let center = (
+            (shown.bar.download.left + shown.bar.download.right) / 2,
+            (shown.bar.download.top + shown.bar.download.bottom) / 2,
+        );
+        assert!(matches!(
+            shown.bar.tool_at(center.0, center.1),
+            Some(Tool::Download)
+        ));
+        let zoomed = chrome_geometry(1184, 96, [1, 2].into_iter(), Some(0), true, true);
+        if zoomed.bar.zoom.right > zoomed.bar.zoom.left {
+            assert_eq!(zoomed.bar.zoom.right, zoomed.bar.download.left - GAP);
+            assert!(zoomed.new_tab.right <= zoomed.bar.zoom.left);
+        }
+    }
+
+    #[test]
+    fn downloads_page_links_files_and_marks_progress_state() {
+        let source = include_str!("app/pages.rs");
+        assert!(source.contains("alice:downloads?open={}"));
+        assert!(source.contains("dl-state active"));
+        assert!(source.contains("dl-state interrupted"));
+        assert!(source.contains("No downloads yet."));
+        assert!(!source.contains("Drag a chip to reorder"));
+        assert!(!source.contains("uBlock Origin hosts are refused"));
+        assert!(!source.contains("Removes the app, shortcuts and data."));
+        assert!(source.contains("if entry.active"));
+        assert!(source.contains("window.chrome.webview.postMessage"));
+        // Page links use action=folder / action=clear; typed links use the
+        // short forms. Both must resolve to the same action.
+        assert_eq!(download_query("action=folder"), ("folder", ""));
+        assert_eq!(download_query("action=clear"), ("clear", ""));
+        assert_eq!(download_query("open=7"), ("open", "7"));
+        assert_eq!(download_query("folder"), ("folder", ""));
+        assert_eq!(download_query("clear"), ("clear", ""));
+    }
 }
 
 /// Start the hidden install helper for a verified update that is waiting on
@@ -5643,7 +8143,10 @@ unsafe fn shutdown() {
     let app = app();
     app.active = usize::MAX;
     unsafe {
-        while let Some(tab) = app.tabs.pop() {
+        while let Some(mut tab) = app.tabs.pop() {
+            if let Some(pending) = tab.pending_window.take() {
+                finish_pending_window(pending);
+            }
             if !tab.controller.is_null() {
                 webview2::controller_close(tab.controller);
             }

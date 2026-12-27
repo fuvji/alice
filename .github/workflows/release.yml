@@ -82,7 +82,7 @@ jobs:
             if (-not (Test-Path (Join-Path $dir $name))) { throw "installed file missing: $name" }
           }
           & (Join-Path $dir "alice-cli.exe") --version
-          $uninstallShortcut = Join-Path $env:APPDATA "Microsoft\Windows\Start Menu\Programs\Alice Browser\Uninstall Alice Browser.lnk"
+          $uninstallShortcut = Join-Path $env:APPDATA "Microsoft\Windows\Start Menu\Programs\Alice\Uninstall Alice.lnk"
           if (-not (Test-Path $uninstallShortcut)) { throw "Start Menu uninstall shortcut missing" }
           $uninstall = Start-Process -FilePath (Join-Path $dir "unins000.exe") -ArgumentList @("/VERYSILENT", "/SUPPRESSMSGBOXES", "/NORESTART") -Wait -PassThru
           if ($uninstall.ExitCode -ne 0) { throw "uninstaller exit code $($uninstall.ExitCode)" }
@@ -102,7 +102,7 @@ jobs:
             dist/SHA256SUMS.txt
 
   linux:
-    name: Linux x64 launcher
+    name: Linux x64 app
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
@@ -123,6 +123,13 @@ jobs:
           bash scripts/package-unix.sh linux x86_64 target/release/alice dist
           test -s dist/Alice-Linux-x86_64.tar.gz
           tar -tzf dist/Alice-Linux-x86_64.tar.gz
+          for file in alice alice.desktop alice.svg install.sh LICENSE README.md; do
+            tar -tzf dist/Alice-Linux-x86_64.tar.gz | grep -qx "$file" || { echo "missing $file in Linux archive"; exit 1; }
+          done
+          if ldd target/release/alice | grep -Eq 'gtk|webkit'; then
+            echo "GTK and WebKitGTK must load at run time, not at link time"
+            exit 1
+          fi
 
       - name: Upload Linux download
         uses: actions/upload-artifact@v4
@@ -161,6 +168,10 @@ jobs:
           test -s dist/Alice-macOS-x64.zip
           unzip -l dist/Alice-macOS-arm64.zip
           unzip -l dist/Alice-macOS-x64.zip
+          for archive in dist/Alice-macOS-arm64.zip dist/Alice-macOS-x64.zip; do
+            unzip -Z1 "$archive" | grep -qx 'Alice.app/Contents/MacOS/alice' || { echo "missing Alice.app binary in $archive"; exit 1; }
+            unzip -Z1 "$archive" | grep -qx 'Alice.app/Contents/Info.plist' || { echo "missing Info.plist in $archive"; exit 1; }
+          done
 
       - name: Upload macOS downloads
         uses: actions/upload-artifact@v4

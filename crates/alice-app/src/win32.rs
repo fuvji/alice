@@ -43,6 +43,13 @@ pub struct RECT {
 }
 
 #[repr(C)]
+#[derive(Clone, Copy)]
+pub struct SIZE {
+    pub cx: i32,
+    pub cy: i32,
+}
+
+#[repr(C)]
 pub struct MSG {
     pub hwnd: HWND,
     pub message: u32,
@@ -93,6 +100,7 @@ pub struct MONITORINFO {
 pub const MONITOR_DEFAULTTONEAREST: u32 = 2;
 
 pub const TME_LEAVE: u32 = 0x0000_0002;
+pub const SRCCOPY: u32 = 0x00CC_0020;
 pub const WM_TIMER: u32 = 0x0113;
 pub const WM_ACTIVATE: u32 = 0x0006;
 pub const WA_INACTIVE: usize = 0;
@@ -155,6 +163,7 @@ pub const BS_OWNERDRAW: u32 = 0x0000_000B;
 pub const BS_FLAT: u32 = 0x0000_8000;
 pub const CW_USEDEFAULT: i32 = 0x8000_0000u32 as i32;
 pub const SW_SHOW: i32 = 5;
+pub const SW_SHOWMAXIMIZED: i32 = 3;
 pub const SW_RESTORE: i32 = 9;
 pub const ERROR_ALREADY_EXISTS: u32 = 183;
 
@@ -178,6 +187,7 @@ pub const WM_RBUTTONDOWN: u32 = 0x0204;
 pub const WM_RBUTTONUP: u32 = 0x0205;
 pub const WM_MOUSEMOVE: u32 = 0x0200;
 pub const WM_COPYDATA: u32 = 0x004A;
+pub const WM_CAPTURECHANGED: u32 = 0x0215;
 pub const WM_MOUSELEAVE: u32 = 0x02A3;
 pub const WM_MBUTTONDOWN: u32 = 0x0207;
 pub const WM_CONTEXTMENU: u32 = 0x007B;
@@ -211,10 +221,12 @@ pub const DT_LEFT: u32 = 0x0000;
 pub const DT_RIGHT: u32 = 0x0002;
 pub const DT_END_ELLIPSIS: u32 = 0x8000;
 pub const DT_NOPREFIX: u32 = 0x0800;
+pub const DT_CALCRECT: u32 = 0x0400;
 pub const CF_UNICODETEXT: u32 = 13;
 pub const GMEM_MOVEABLE: u32 = 0x0002;
 
 pub const VK_LBUTTON: i32 = 0x01;
+pub const MK_LBUTTON: u32 = 0x0001;
 pub const VK_RETURN: i32 = 0x0D;
 pub const VK_ESCAPE: i32 = 0x1B;
 pub const VK_UP: i32 = 0x26;
@@ -301,7 +313,10 @@ unsafe extern "system" {
     pub fn GetWindowTextW(hwnd: HWND, buffer: *mut u16, max: i32) -> i32;
     pub fn GetWindowTextLengthW(hwnd: HWND) -> i32;
     pub fn SetFocus(hwnd: HWND) -> HWND;
+    pub fn GetFocus() -> HWND;
     pub fn GetClientRect(hwnd: HWND, rect: *mut RECT) -> i32;
+    pub fn GetDC(hwnd: HWND) -> HDC;
+    pub fn ReleaseDC(hwnd: HWND, dc: HDC) -> i32;
     pub fn MoveWindow(hwnd: HWND, x: i32, y: i32, w: i32, h: i32, repaint: i32) -> i32;
     pub fn InvalidateRect(hwnd: HWND, rect: *const RECT, erase: i32) -> i32;
     pub fn BeginPaint(hwnd: HWND, paint: *mut PAINTSTRUCT) -> HDC;
@@ -329,6 +344,7 @@ unsafe extern "system" {
     pub fn OpenClipboard(owner: HWND) -> i32;
     pub fn EmptyClipboard() -> i32;
     pub fn SetClipboardData(format: u32, data: HANDLE) -> HANDLE;
+    pub fn GetClipboardData(format: u32) -> HANDLE;
     pub fn CloseClipboard() -> i32;
     pub fn SetForegroundWindow(hwnd: HWND) -> i32;
     pub fn FindWindowW(class_name: *const u16, window_name: *const u16) -> HWND;
@@ -395,7 +411,27 @@ unsafe extern "system" {
         face: *const u16,
     ) -> HFONT;
     pub fn SelectObject(dc: HDC, object: *mut c_void) -> *mut c_void;
+    pub fn GetTextExtentPoint32W(
+        dc: HDC,
+        text: *const u16,
+        length: i32,
+        size: *mut SIZE,
+    ) -> i32;
     pub fn DeleteObject(object: *mut c_void) -> i32;
+    pub fn CreateCompatibleDC(dc: HDC) -> HDC;
+    pub fn CreateCompatibleBitmap(dc: HDC, width: i32, height: i32) -> *mut c_void;
+    pub fn BitBlt(
+        dst: HDC,
+        x: i32,
+        y: i32,
+        width: i32,
+        height: i32,
+        src: HDC,
+        src_x: i32,
+        src_y: i32,
+        rop: u32,
+    ) -> i32;
+    pub fn DeleteDC(dc: HDC) -> i32;
 }
 
 #[link(name = "kernel32")]

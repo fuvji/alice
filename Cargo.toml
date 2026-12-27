@@ -24,5 +24,11 @@ incremental = false
 overflow-checks = false
 debug = false
 
+# The policy hot path (URL parse, filter lookup, omnibox) runs on every
+# request and on every address-bar key press; optimize alice-core for speed
+# while the rest of the workspace keeps the small profile above.
+[profile.release.package.alice-core]
+opt-level = 3
+
 [profile.bench]
 inherits = "release"
