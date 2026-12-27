@@ -32,6 +32,7 @@ mod downloads_panel;
 mod image_save;
 mod menu;
 mod pages;
+mod wallpaper;
 use pages::{
     blocked_html, cosmetic_script, internal_page_html, new_tab_html, FIND_SCRIPT,
     MEDIA_GUARD_SCRIPT, YOUTUBE_AD_SCRIPT,
@@ -166,6 +167,7 @@ const WM_APP_DOWNLOADS: u32 = 0x800E;
 const WM_APP_DOWNLOADS_PANEL: u32 = 0x800F;
 const WM_APP_CONTEXT_MENU: u32 = 0x8010;
 const WM_APP_IMAGE_SAVED: u32 = 0x8011;
+const WM_APP_WALLPAPER: u32 = 0x8012;
 /// Downloads panel actions posted from its popup window.
 const DL_PANEL_SHOW_ALL: usize = 1;
 const DL_PANEL_FOLDER: usize = 2;
@@ -174,6 +176,7 @@ const DL_PANEL_OPEN: usize = 4;
 const UPDATE_RECHECK_MS: u64 = 6 * 60 * 60 * 1_000;
 const UPDATE_INSTALL_REST_MS: u64 = 4_000;
 const MB_ICONINFORMATION: u32 = 0x0000_0040;
+const MB_ICONWARNING: u32 = 0x0000_0030;
 
 const MENU_NEW_TAB: usize = 101;
 const MENU_BOOKMARK: usize = 102;
@@ -427,6 +430,13 @@ struct ImageSaveMessage {
     result: Result<(PathBuf, u64), String>,
 }
 
+/// Result posted from the wallpaper worker thread: the pixel size and BMP
+/// path, or why the image could not be prepared.
+struct WallpaperMessage {
+    url: String,
+    result: Result<(u32, u32, PathBuf), String>,
+}
+
 struct TabHit {
     id: usize,
     rect: RECT,
@@ -558,7 +568,9 @@ unsafe fn app() -> &'static mut App {
 }
 
 fn sc(dpi: u32, value: i32) -> i32 {
-    (value * dpi as i32 / 96).max(1)
+    // Round to the nearest pixel: truncating turned 15 px at 125% into 18
+    // instead of 19 and left controls a pixel off their crisp grid.
+    ((value * dpi as i32 + 48) / 96).max(1)
 }
 
 fn scaled(app: &App, value: i32) -> i32 {
@@ -691,8 +703,9 @@ pub fn run() {
         let class_name = wide("AliceNativeWindow");
         let brush_bg = CreateSolidBrush(BG);
         let icon_path = ensure_icon();
-        let icon_big = load_icon(icon_path.as_deref(), 32);
-        let icon_small = load_icon(icon_path.as_deref(), 16);
+        let (big_icon, small_icon) = window_icon_sizes();
+        let icon_big = load_icon(icon_path.as_deref(), big_icon);
+        let icon_small = load_icon(icon_path.as_deref(), small_icon);
 
         let class = WNDCLASSW {
             style: CS_HREDRAW | CS_VREDRAW,
@@ -765,7 +778,7 @@ pub fn run() {
             hover_new_tab: false,
             // Compact browser type: 13 px Segoe UI at thin weight (100).
             font_ui: CreateFontW(
-                -(13 * dpi as i32 / 96),
+                -sc(dpi, 13),
                 0,
                 0,
                 0,
@@ -781,7 +794,7 @@ pub fn run() {
                 face_ui.as_ptr(),
             ),
             font_small: CreateFontW(
-                -(11 * dpi as i32 / 96),
+                -sc(dpi, 11),
                 0,
                 0,
                 0,
@@ -1680,6 +1693,7 @@ unsafe fn refresh_internal_page(app: &mut App, index: usize, page: &str) {
         tab.pending_document.clear();
         tab.core
     };
+    apply_tab_zoom(app, index, page);
     if !core.is_null() {
         webview2::core_navigate_to_string(core, &html);
     }
@@ -2190,6 +2204,19 @@ unsafe fn sync_zoom(app: &mut App, tag: usize) {
     if (live - old).abs() <= 0.0001 {
         return;
     }
+    // Alice's own pages always render at 100% for sharp type and icons. When
+    // the live factor moves from the stored web zoom to 1.0 for an internal
+    // page, that was this override and not a zoom the user asked for: keep
+    // the tab's web zoom for the next site.
+    if old != 1.0
+        && zoom_for_page(old, &app.tabs[index].url) == 1.0
+        && (live - 1.0).abs() <= 0.0001
+    {
+        if active_index(app) == Some(index) {
+            unsafe { layout(app) };
+        }
+        return;
+    }
     app.tabs[index].zoom = live;
     if active_index(app) == Some(index) {
         app.zoom_until = unsafe { GetTickCount64() } + ZOOM_SHOW_MS;
@@ -2643,6 +2670,35 @@ unsafe fn paint_zoom_stepper(
 /// next standard level above or below, so repeated steps always feel the same.
 /// At the ends of the range (25% or 500% from the web view) a step that would
 /// reverse direction leaves the zoom unchanged.
+/// Zoom a page should show at right now. Alice's own `alice:` pages (New Tab,
+/// Settings, Bookmarks, Downloads, the blocked page) are laid out for 100%
+/// rendering so ClearType type and vector icons stay on the pixel grid; web
+/// pages use the tab's own zoom.
+fn zoom_for_page(tab_zoom: f64, url: &str) -> f64 {
+    if url.starts_with("alice:") {
+        1.0
+    } else {
+        tab_zoom
+    }
+}
+
+/// Bring a live controller to the zoom its current page needs. A controller
+/// already at the wanted factor is left alone, so no ZoomFactorChanged event
+/// is raised for an ordinary navigation.
+unsafe fn apply_tab_zoom(app: &App, index: usize, url: &str) {
+    let Some(tab) = app.tabs.get(index) else {
+        return;
+    };
+    if tab.controller.is_null() {
+        return;
+    }
+    let want = zoom_for_page(tab.zoom, url);
+    let live = webview2::controller_zoom(tab.controller);
+    if (live - want).abs() > 0.0001 {
+        webview2::controller_put_zoom(tab.controller, want);
+    }
+}
+
 fn zoom_step(current: f64, direction: i32) -> f64 {
     if direction == 0 {
         return DEFAULT_ZOOM;
@@ -3281,17 +3337,21 @@ unsafe fn paint_chrome(app: &App, dc: HDC) {
                     hit.rect.left + metrics.icon_left
                 };
                 unsafe {
-                    DrawIconEx(
-                        dc,
-                        icon_left,
-                        middle - size / 2,
-                        icon,
-                        size,
-                        size,
-                        0,
-                        ptr::null_mut(),
-                        DI_NORMAL,
-                    );
+                    // Smooth GDI+ scaling from the icon's best frame; the
+                    // GDI path stays as a fallback when GDI+ is unavailable.
+                    if !icons::draw_hicon_aa(dc, icon, icon_left, middle - size / 2, size, size) {
+                        DrawIconEx(
+                            dc,
+                            icon_left,
+                            middle - size / 2,
+                            icon,
+                            size,
+                            size,
+                            0,
+                            ptr::null_mut(),
+                            DI_NORMAL,
+                        );
+                    }
                 }
                 hit.rect.left + metrics.text_left
             } else {
@@ -3374,6 +3434,44 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, w: WPARAM, l: LPARAM) ->
                         x: sc(dpi, MIN_CLIENT_W),
                         y: sc(dpi, MIN_CLIENT_H),
                     };
+                }
+                0
+            }
+            WM_DPICHANGED => {
+                // Moving between monitors with different scale factors or
+                // changing display scale: rebuild fonts, window icons and
+                // favicons for the new DPI and take the suggested window rect.
+                if !APP.is_null() {
+                    let app = app();
+                    let dpi = (w & 0xffff) as u32;
+                    if dpi >= 96 && dpi != app.dpi {
+                        apply_dpi(app, dpi);
+                        let icon_path = ensure_icon();
+                        apply_window_icons(app.hwnd, icon_path.as_deref());
+                        // Cached favicons are HICONs for the old pixel size;
+                        // reload the same cached ICO files for the new size.
+                        for (_, icon) in app.favicons.drain() {
+                            if !icon.is_null() {
+                                DestroyIcon(icon);
+                            }
+                        }
+                        bookmark_ui::refresh_favicons(app);
+                    }
+                    let suggested = l as *const RECT;
+                    if !suggested.is_null() {
+                        let rect = *suggested;
+                        SetWindowPos(
+                            app.hwnd,
+                            ptr::null_mut(),
+                            rect.left,
+                            rect.top,
+                            rect.right - rect.left,
+                            rect.bottom - rect.top,
+                            SWP_NOZORDER | SWP_NOACTIVATE,
+                        );
+                    }
+                    layout(app);
+                    InvalidateRect(app.hwnd, ptr::null(), 1);
                 }
                 0
             }
@@ -3808,6 +3906,12 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, w: WPARAM, l: LPARAM) ->
                 }
                 0
             }
+            WM_APP_WALLPAPER => {
+                if !APP.is_null() && w != 0 {
+                    handle_wallpaper(app(), w);
+                }
+                0
+            }
             WM_COPYDATA => {
                 let data = l as *const COPYDATASTRUCT;
                 if !data.is_null() && !APP.is_null() {
@@ -4118,6 +4222,7 @@ unsafe fn start_tab_navigation_if_ready(app: &mut App, tag: usize) {
     let core = app.tabs[index].core;
     let is_active = active_id(app) == Some(tag);
     let url = app.tabs[index].url.clone();
+    apply_tab_zoom(app, index, &url);
     if url.starts_with("alice:") {
         let html = internal_page_html(app, &url);
         app.tabs[index].title = internal_title(&url).to_string();
@@ -5171,6 +5276,7 @@ unsafe fn reload_active(app: &mut App) {
     };
     log(&format!("reload tab {}", app.tabs[index].id));
     let url = app.tabs[index].url.clone();
+    apply_tab_zoom(app, index, &url);
     if url.starts_with("alice:") {
         let html = internal_page_html(app, &url);
         app.tabs[index].title = internal_title(&url).to_string();
@@ -5484,6 +5590,12 @@ fn page_menu_rows(
             true,
         ));
         rows.push(menu_row(
+            context_menu::CMD_SET_WALLPAPER,
+            "Set as desktop wallpaper",
+            Icon::Image,
+            true,
+        ));
+        rows.push(menu_row(
             context_menu::CMD_COPY_IMAGE,
             "Copy image address",
             Icon::Globe,
@@ -5578,6 +5690,7 @@ unsafe fn page_menu_command(app: &mut App, id: usize) {
         }
         context_menu::CMD_OPEN_IMAGE => open_in_new_tab(app, &ctx.image),
         context_menu::CMD_SAVE_IMAGE => save_page_image(app, &ctx.image),
+        context_menu::CMD_SET_WALLPAPER => set_page_wallpaper(app, &ctx.image),
         context_menu::CMD_COPY_IMAGE => {
             if bookmark_ui::copy_to_clipboard(&ctx.image) {
                 log("page menu · image link copied");
@@ -5676,21 +5789,33 @@ fn image_request(session: &mut Session, raw: &str, page: &str, top: &str) -> Ima
     }
 }
 
+/// Apply Alice's request policy to a page menu image address and give the
+/// worker thread its fetch plan: the final URL, the referer, or why the host
+/// was refused.
+fn image_worker_plan(app: &mut App, raw: &str) -> (String, String, Option<String>) {
+    let (page, host) = match active_index(app) {
+        Some(index) => (app.tabs[index].url.clone(), app.tabs[index].host.clone()),
+        None => (String::new(), String::new()),
+    };
+    match image_request(&mut app.session, raw, &page, &host) {
+        ImageRequest::Fetch { url, referer } => (url, referer, None),
+        ImageRequest::Blocked => (
+            raw.to_string(),
+            String::new(),
+            Some("blocked host".to_string()),
+        ),
+        ImageRequest::Data | ImageRequest::Other => {
+            (raw.to_string(), String::new(), None)
+        }
+    }
+}
+
 fn save_page_image(app: &mut App, raw: &str) {
     let raw = raw.trim().to_string();
     if raw.is_empty() {
         return;
     }
-    let (page, host) = match active_index(app) {
-        Some(index) => (app.tabs[index].url.clone(), app.tabs[index].host.clone()),
-        None => (String::new(), String::new()),
-    };
-    let request = image_request(&mut app.session, &raw, &page, &host);
-    let (target, referer, refused) = match &request {
-        ImageRequest::Fetch { url, referer } => (url.clone(), referer.clone(), None),
-        ImageRequest::Blocked => (raw.clone(), String::new(), Some("blocked host".to_string())),
-        ImageRequest::Data | ImageRequest::Other => (raw.clone(), String::new(), None),
-    };
+    let (target, referer, refused) = image_worker_plan(app, &raw);
     let hwnd = app.hwnd as usize;
     let dir = download_dir();
     log(&format!("page menu · saving image · {raw}"));
@@ -5715,6 +5840,88 @@ fn save_page_image(app: &mut App, raw: &str) {
         });
     if spawned.is_err() {
         log("image save failed · could not start the download worker");
+    }
+}
+
+/// Turn an image chosen in the page menu into the desktop wallpaper. The
+/// worker fetches the image, decodes it with GDI+ and writes a BMP under the
+/// app data folder; `WM_APP_WALLPAPER` finishes the switch on the window
+/// thread. The isolated menu check window only prepares the BMP, so a proof
+/// run never changes the desktop of the real session.
+fn set_page_wallpaper(app: &mut App, raw: &str) {
+    let raw = raw.trim().to_string();
+    if raw.is_empty() {
+        return;
+    }
+    let (target, referer, refused) = image_worker_plan(app, &raw);
+    let hwnd = app.hwnd as usize;
+    let dir = app_dir();
+    log(&format!("page menu · wallpaper · {raw}"));
+    let spawned = std::thread::Builder::new()
+        .name("alice-wallpaper".to_string())
+        .spawn(move || {
+            let result = match refused {
+                Some(error) => Err(error),
+                None => image_save::fetch_image(&target, &referer)
+                    .and_then(|image| wallpaper::prepare(&image.bytes, &dir)),
+            };
+            let message = Box::new(WallpaperMessage { url: raw, result });
+            let boxed = Box::into_raw(message);
+            if unsafe { PostMessageW(hwnd as HWND, WM_APP_WALLPAPER, boxed as usize, 0) } == 0 {
+                drop(unsafe { Box::from_raw(boxed) });
+            }
+        });
+    if spawned.is_err() {
+        log("wallpaper failed · could not start the worker");
+    }
+}
+
+/// Finish a wallpaper request on the window thread: switch the desktop to the
+/// prepared BMP. A failure is logged and shown once in a small warning box,
+/// because unlike Save image there is no Downloads row that would show it.
+unsafe fn handle_wallpaper(app: &mut App, raw: usize) {
+    if raw == 0 {
+        return;
+    }
+    let message = unsafe { Box::from_raw(raw as *mut WallpaperMessage) };
+    let failure = match message.result {
+        Ok((width, height, path)) => {
+            let bytes = fs::metadata(&path).map(|meta| meta.len()).unwrap_or(0);
+            if app.check.is_menu() {
+                log(&format!(
+                    "wallpaper ready · {width}x{height} · {bytes} bytes · {}",
+                    message.url
+                ));
+                None
+            } else if wallpaper::set_desktop_wallpaper(&path) {
+                log(&format!("wallpaper set · {width}x{height} · {}", message.url));
+                None
+            } else {
+                log(&format!(
+                    "wallpaper failed · Windows refused the image · {}",
+                    message.url
+                ));
+                Some("Windows refused the image.".to_string())
+            }
+        }
+        Err(error) => {
+            log(&format!("wallpaper failed · {error} · {}", message.url));
+            Some(error)
+        }
+    };
+    if let Some(reason) = failure {
+        if !app.check.is_menu() {
+            let text = wide(&format!("Alice could not set this image as the wallpaper.\n\n{reason}"));
+            let title = wide("Alice");
+            unsafe {
+                MessageBoxW(
+                    app.hwnd,
+                    text.as_ptr(),
+                    title.as_ptr(),
+                    MB_OK | MB_ICONWARNING,
+                );
+            }
+        }
     }
 }
 
@@ -6013,6 +6220,7 @@ unsafe fn navigate_url(app: &mut App, url: &Url) {
     if core.is_null() {
         return;
     }
+    apply_tab_zoom(app, index, &destination);
     webview2::core_navigate(core, &destination);
 }
 
@@ -6022,6 +6230,7 @@ unsafe fn show_blocked(app: &mut App, index: usize, host: &str) {
     if active_index(app) == Some(index) {
         update_window_title(app);
     }
+    apply_tab_zoom(app, index, "alice:blocked");
     let core = app.tabs[index].core;
     if !core.is_null() {
         webview2::core_navigate_to_string(core, &html);
@@ -6149,6 +6358,82 @@ unsafe fn load_icon(path: Option<&std::path::Path>, size: i32) -> HICON {
             size,
             LR_LOADFROMFILE,
         ) as HICON
+    }
+}
+
+/// Pixel sizes Windows asks a window for: the Alt+Tab and taskbar icon and
+/// the title bar icon follow the system DPI, so the matching ICO frame is
+/// loaded instead of a fixed 32/16 that Windows would have to rescale.
+fn window_icon_sizes() -> (i32, i32) {
+    let big = unsafe { GetSystemMetrics(SM_CXICON) };
+    let small = unsafe { GetSystemMetrics(SM_CXSMICON) };
+    (
+        if big >= 16 { big } else { 32 },
+        if small >= 16 { small } else { 16 },
+    )
+}
+
+/// Load the window icons for the current system DPI and hand them to Windows.
+unsafe fn apply_window_icons(hwnd: HWND, path: Option<&std::path::Path>) {
+    let (big, small) = window_icon_sizes();
+    let icon_big = unsafe { load_icon(path, big) };
+    let icon_small = unsafe { load_icon(path, small) };
+    unsafe {
+        if !icon_big.is_null() {
+            SendMessageW(hwnd, WM_SETICON, ICON_BIG, icon_big as isize);
+        }
+        if !icon_small.is_null() {
+            SendMessageW(hwnd, WM_SETICON, ICON_SMALL, icon_small as isize);
+        }
+    }
+}
+
+/// Rebuild the UI fonts for a new DPI with rounded pixel heights, so 11 px
+/// text at 125% is 14 px instead of being cut to 13. The address edit gets
+/// the new font immediately.
+unsafe fn apply_dpi(app: &mut App, dpi: u32) {
+    let dpi = dpi.max(96);
+    if dpi == app.dpi {
+        return;
+    }
+    app.dpi = dpi;
+    let face = wide("Segoe UI");
+    let make = |px: i32| unsafe {
+        CreateFontW(
+            -sc(dpi, px),
+            0,
+            0,
+            0,
+            UI_FONT_WEIGHT,
+            0,
+            0,
+            0,
+            DEFAULT_CHARSET,
+            0,
+            0,
+            CLEARTYPE_QUALITY,
+            DEFAULT_PITCH | FF_DONTCARE,
+            face.as_ptr(),
+        )
+    };
+    let new_ui = make(13);
+    if !new_ui.is_null() {
+        let old = app.font_ui;
+        app.font_ui = new_ui;
+        if !app.edit.is_null() {
+            unsafe { SendMessageW(app.edit, WM_SETFONT, app.font_ui as WPARAM, 1) };
+        }
+        if !old.is_null() {
+            unsafe { DeleteObject(old as *mut c_void) };
+        }
+    }
+    let new_small = make(11);
+    if !new_small.is_null() {
+        let old = app.font_small;
+        app.font_small = new_small;
+        if !old.is_null() {
+            unsafe { DeleteObject(old as *mut c_void) };
+        }
     }
 }
 
@@ -6333,8 +6618,9 @@ unsafe extern "system" fn controller_created(
         app.tabs[index].media_probe_pending = false;
         app.tabs[index].media_probe_gen = app.tabs[index].media_probe_gen.wrapping_add(1);
 
-        // Restore the tab's zoom on a new or rebuilt controller.
-        let zoom = app.tabs[index].zoom;
+        // Restore the zoom the tab's page needs on a new or rebuilt
+        // controller; Alice's own pages stay at 100%.
+        let zoom = zoom_for_page(app.tabs[index].zoom, &app.tabs[index].url);
         if (zoom - 1.0).abs() > 0.0001 {
             webview2::controller_put_zoom(controller, zoom);
         }
@@ -6570,6 +6856,9 @@ unsafe extern "system" fn on_event(
                 tab.media_probe_live = 0;
                 match top_level_policy(&mut app.session, &uri) {
                     NavPolicy::Allow => {
+                        // A typed search or link from an internal page moves to
+                        // a web page: give it the tab's web zoom.
+                        apply_tab_zoom(app, index, &uri);
                         app.tabs[index].pending_document = uri;
                     }
                     NavPolicy::Rewrite(destination) => {
@@ -6579,6 +6868,7 @@ unsafe extern "system" fn on_event(
                             show_address(app, &destination);
                         }
                         webview2::nav_starting_cancel(args, true);
+                        apply_tab_zoom(app, index, &destination);
                         let core = app.tabs[index].core;
                         if !core.is_null() {
                             webview2::core_navigate(core, &destination);
@@ -7418,12 +7708,16 @@ mod tests {
                 "Reload",
                 "Open image in new tab",
                 "Save image",
+                "Set as desktop wallpaper",
                 "Copy image address"
             ]
         );
         assert!(image
             .iter()
             .any(|(id, _)| *id == context_menu::CMD_SAVE_IMAGE));
+        assert!(image
+            .iter()
+            .any(|(id, _)| *id == context_menu::CMD_SET_WALLPAPER));
         let link_and_image = rows("", "https://example.com/", "https://example.com/a.png");
         let both: Vec<&str> = link_and_image
             .iter()
@@ -7439,6 +7733,7 @@ mod tests {
                 "Copy link address",
                 "Open image in new tab",
                 "Save image",
+                "Set as desktop wallpaper",
                 "Copy image address"
             ]
         );
@@ -7449,6 +7744,27 @@ mod tests {
         assert!(text
             .iter()
             .any(|(id, label)| *id == context_menu::CMD_COPY && label == "Copy"));
+    }
+
+    #[test]
+    fn page_script_recognizes_image_cards_and_background_images() {
+        assert!(MEDIA_GUARD_SCRIPT.contains("node.tagName === 'INPUT' && node.type === 'image'"));
+        assert!(MEDIA_GUARD_SCRIPT.contains("getComputedStyle(node).backgroundImage"));
+        assert!(MEDIA_GUARD_SCRIPT.contains("tag === 'BODY' || tag === 'HTML'"));
+    }
+
+    #[test]
+    fn internal_pages_render_at_full_zoom_and_metrics_round_to_pixels() {
+        assert_eq!(zoom_for_page(0.9, "alice:newtab"), 1.0);
+        assert_eq!(zoom_for_page(0.9, "alice:settings"), 1.0);
+        assert_eq!(zoom_for_page(0.9, "alice:bookmarks"), 1.0);
+        assert_eq!(zoom_for_page(0.9, "alice:downloads"), 1.0);
+        assert_eq!(zoom_for_page(0.9, "https://example.com/"), 0.9);
+        assert_eq!(zoom_for_page(1.25, "http://127.0.0.1/"), 1.25);
+        assert_eq!(sc(96, 13), 13);
+        assert_eq!(sc(120, 11), 14);
+        assert_eq!(sc(120, 15), 19);
+        assert_eq!(sc(144, 13), 20);
     }
 
     #[test]

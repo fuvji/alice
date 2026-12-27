@@ -262,14 +262,33 @@ pub(super) const MEDIA_GUARD_SCRIPT: &str = r#"
       const path = ctxPath(event);
       for (let i = 0; i < path.length; i++) {
         const node = path[i];
-        if (node && node.tagName === 'IMG') {
+        if (!node || node.nodeType !== 1) continue;
+        if (node.tagName === 'IMG' || (node.tagName === 'INPUT' && node.type === 'image')) {
           const src = node.currentSrc || node.src;
           if (src) return String(src);
         }
-        if (node && node.closest) {
-          const img = node.closest('img[src]');
+        if (node.tagName.toLowerCase() === 'image') {
+          const href = node.href && node.href.baseVal ? node.href.baseVal :
+            (node.getAttribute('href') || node.getAttribute('xlink:href') || '');
+          if (href) return String(href);
+        }
+        if (node.closest) {
+          const img = node.closest('img[src],input[type=image][src]');
           if (img) return String(img.currentSrc || img.src);
         }
+      }
+      // CSS background images (picture cards, thumbnails, hero art) up to the
+      // page root, where a gradient or pattern is decoration rather than an
+      // image the user pointed at.
+      for (let i = 0; i < path.length; i++) {
+        const node = path[i];
+        if (!node || node.nodeType !== 1) continue;
+        const tag = node.tagName;
+        if (tag === 'BODY' || tag === 'HTML') break;
+        const bg = getComputedStyle(node).backgroundImage;
+        if (!bg || bg === 'none') continue;
+        const match = /url\((['"]?)(.*?)\1\)/.exec(bg);
+        if (match && match[2]) return match[2];
       }
       return '';
     } catch (_) { return ''; }

@@ -4,13 +4,17 @@
 //! rough. `gdiplus.dll` ships with Windows, so the icons load its flat API at
 //! runtime and draw thin strokes with round caps and joins. Every glyph lives
 //! on a 24-unit grid that scales with its button, so the icons stay crisp and
-//! evenly weighted at every DPI.
+//! evenly weighted at every DPI. The same API scales ICO favicons and decodes
+//! page images to DIB pixels for the wallpaper action.
 
 use std::ffi::c_void;
 use std::ptr;
 use std::sync::OnceLock;
 
-use crate::win32::{wide, GetProcAddress, HINSTANCE, HDC, LoadLibraryW, RECT};
+use crate::win32::{
+    wide, CreateCompatibleDC, CreateIconFromResourceEx, DeleteDC, DeleteObject, GetDIBits,
+    GetProcAddress, HICON, HINSTANCE, HDC, LoadLibraryW, RECT, SelectObject,
+};
 
 #[derive(Clone, Copy)]
 pub enum Icon {
@@ -39,6 +43,7 @@ pub enum Icon {
     Copy,
     Paste,
     SelectAll,
+    Image,
 }
 
 #[repr(C)]
@@ -108,6 +113,16 @@ struct Api {
     add_path_line: unsafe extern "system" fn(*mut Path, f32, f32, f32, f32) -> Status,
     close_path_figure: unsafe extern "system" fn(*mut Path) -> Status,
     fill_path: unsafe extern "system" fn(*mut Graphics, *mut Brush, *mut Path) -> Status,
+    create_bitmap_from_hicon: unsafe extern "system" fn(HICON, *mut *mut c_void) -> Status,
+    create_bitmap_from_file: unsafe extern "system" fn(*const u16, *mut *mut c_void) -> Status,
+    get_image_width: unsafe extern "system" fn(*mut c_void, *mut u32) -> Status,
+    get_image_height: unsafe extern "system" fn(*mut c_void, *mut u32) -> Status,
+    create_hbitmap_from_bitmap:
+        unsafe extern "system" fn(*mut c_void, *mut *mut c_void, u32) -> Status,
+    dispose_image: unsafe extern "system" fn(*mut c_void) -> Status,
+    set_interpolation: unsafe extern "system" fn(*mut Graphics, i32) -> Status,
+    draw_image_rect:
+        unsafe extern "system" fn(*mut Graphics, *mut c_void, i32, i32, i32, i32) -> Status,
 }
 
 fn api() -> Option<&'static Api> {
@@ -165,6 +180,16 @@ unsafe fn load() -> Option<Api> {
         add_path_line: unsafe { symbol(module, b"GdipAddPathLine\0")? },
         close_path_figure: unsafe { symbol(module, b"GdipClosePathFigure\0")? },
         fill_path: unsafe { symbol(module, b"GdipFillPath\0")? },
+        create_bitmap_from_hicon: unsafe { symbol(module, b"GdipCreateBitmapFromHICON\0")? },
+        create_bitmap_from_file: unsafe { symbol(module, b"GdipCreateBitmapFromFile\0")? },
+        get_image_width: unsafe { symbol(module, b"GdipGetImageWidth\0")? },
+        get_image_height: unsafe { symbol(module, b"GdipGetImageHeight\0")? },
+        create_hbitmap_from_bitmap: unsafe {
+            symbol(module, b"GdipCreateHBITMAPFromBitmap\0")?
+        },
+        dispose_image: unsafe { symbol(module, b"GdipDisposeImage\0")? },
+        set_interpolation: unsafe { symbol(module, b"GdipSetInterpolationMode\0")? },
+        draw_image_rect: unsafe { symbol(module, b"GdipDrawImageRectI\0")? },
     })
 }
 
@@ -363,8 +388,12 @@ pub unsafe fn draw(dc: HDC, icon: Icon, rect: &RECT, color: u32) {
     };
     let unit = width.min(height) as f32 * fill / 24.0;
     let stroke = (unit * 1.6).max(1.0);
-    let origin_x = cx - 12.0 * unit;
-    let origin_y = cy - 12.0 * unit;
+    // Snap the glyph origin to the half-pixel grid so horizontal and vertical
+    // strokes keep symmetric anti-aliasing on every button instead of drifting
+    // between blurry phases as the layout changes.
+    let snap = |value: f32| (value * 2.0).round() / 2.0;
+    let origin_x = snap(cx - 12.0 * unit);
+    let origin_y = snap(cy - 12.0 * unit);
     let mut graphics: *mut Graphics = ptr::null_mut();
     if unsafe { (api.create_from_hdc)(dc, &mut graphics) } != 0 || graphics.is_null() {
         return;
@@ -785,5 +814,288 @@ unsafe fn paint_shape(
             }
             line(3.9, 12.0, 20.1, 12.0);
         }
+        Icon::Image => {
+            lines(&[
+                point(x(3.8), y(5.4)),
+                point(x(20.2), y(5.4)),
+                point(x(20.2), y(18.6)),
+                point(x(3.8), y(18.6)),
+                point(x(3.8), y(5.4)),
+            ]);
+            dot(8.6, 9.6, 1.3);
+            lines(&[
+                point(x(4.6), y(17.2)),
+                point(x(9.8), y(12.4)),
+                point(x(13.0), y(15.4)),
+                point(x(15.8), y(12.6)),
+                point(x(19.4), y(16.4)),
+            ]);
+        }
+    }
+}
+
+/// Pick the ICO frame for a target size: the smallest frame at least `target`
+/// pixels wide (an exact 16 px frame stays pixel-perfect at 100%, 24 px at
+/// 150%), or the largest frame when every entry is smaller. Returns the raw
+/// frame bytes (DIB or PNG) from a complete ICO container.
+pub fn ico_frame(data: &[u8], target: u32) -> Option<&[u8]> {
+    if data.len() < 6 || data[0] != 0 || data[1] != 0 || data[2] != 1 || data[3] != 0 {
+        return None;
+    }
+    let count = u16::from_le_bytes([data[4], data[5]]) as usize;
+    if count == 0 || count > 64 {
+        return None;
+    }
+    let directory_end = 6 + count * 16;
+    if data.len() < directory_end {
+        return None;
+    }
+    let target = target.clamp(1, 256);
+    let mut at_least: Option<(u32, &[u8])> = None;
+    let mut largest: Option<(u32, &[u8])> = None;
+    for index in 0..count {
+        let entry = 6 + index * 16;
+        let side = match data[entry] {
+            0 => 256u32,
+            value => value as u32,
+        };
+        let size = u32::from_le_bytes([
+            data[entry + 8],
+            data[entry + 9],
+            data[entry + 10],
+            data[entry + 11],
+        ]) as usize;
+        let offset = u32::from_le_bytes([
+            data[entry + 12],
+            data[entry + 13],
+            data[entry + 14],
+            data[entry + 15],
+        ]) as usize;
+        if size == 0
+            || offset < directory_end
+            || offset.checked_add(size).map_or(true, |end| end > data.len())
+        {
+            continue;
+        }
+        let frame = &data[offset..offset + size];
+        if largest.map_or(true, |(best, _)| side > best) {
+            largest = Some((side, frame));
+        }
+        if side >= target && at_least.map_or(true, |(best, _)| side < best) {
+            at_least = Some((side, frame));
+        }
+    }
+    at_least.or(largest).map(|(_, frame)| frame)
+}
+
+/// Load a cached ICO file's frame for `target` pixels as a native-size icon.
+/// The caller draws it with `draw_hicon_aa`, which scales with GDI+ high
+/// quality instead of the coarse stretch of `LoadImage`. Null when the file
+/// is not a usable icon.
+pub unsafe fn load_icon_best(path: &std::path::Path, target: i32) -> HICON {
+    let Ok(data) = std::fs::read(path) else {
+        return ptr::null_mut();
+    };
+    let target = target.max(16) as u32;
+    let Some(frame) = ico_frame(&data, target) else {
+        return ptr::null_mut();
+    };
+    unsafe {
+        CreateIconFromResourceEx(frame.as_ptr(), frame.len() as u32, 1, 0x0003_0000, 0, 0, 0)
+    }
+}
+
+/// Draw an icon bitmap at `width` x `height`. A frame that already matches
+/// the target size is copied pixel for pixel; a larger frame is scaled down
+/// with GDI+ high-quality cubic filtering and half-pixel offsets, so favicons
+/// from 32–256 px sources stay smooth instead of pixelated. Returns false when
+/// GDI+ is unavailable or the icon cannot be converted; the caller keeps its
+/// `DrawIconEx` path.
+pub unsafe fn draw_hicon_aa(dc: HDC, hicon: HICON, x: i32, y: i32, width: i32, height: i32) -> bool {
+    if hicon.is_null() || width <= 0 || height <= 0 {
+        return false;
+    }
+    let Some(api) = api() else {
+        return false;
+    };
+    let mut bitmap: *mut c_void = ptr::null_mut();
+    if unsafe { (api.create_bitmap_from_hicon)(hicon, &mut bitmap) } != 0 || bitmap.is_null() {
+        return false;
+    }
+    let mut ok = false;
+    let mut graphics: *mut Graphics = ptr::null_mut();
+    if unsafe { (api.create_from_hdc)(dc, &mut graphics) } == 0 && !graphics.is_null() {
+        let mut source_w = 0u32;
+        let mut source_h = 0u32;
+        let exact = unsafe {
+            (api.get_image_width)(bitmap, &mut source_w) == 0
+                && (api.get_image_height)(bitmap, &mut source_h) == 0
+        } && source_w as i32 == width
+            && source_h as i32 == height;
+        unsafe {
+            (api.set_smoothing)(graphics, 4);
+            (api.set_pixel_offset)(graphics, 4);
+            // 5 = nearest neighbour for exact pixels, 7 = high-quality bicubic.
+            (api.set_interpolation)(graphics, if exact { 5 } else { 7 });
+        }
+        ok = unsafe { (api.draw_image_rect)(graphics, bitmap, x, y, width, height) } == 0;
+        unsafe {
+            (api.delete_graphics)(graphics);
+        }
+    }
+    unsafe {
+        (api.dispose_image)(bitmap);
+    }
+    ok
+}
+
+/// Header of a 24-bit DIB (`BITMAPINFOHEADER` plus one palette slot).
+#[repr(C)]
+struct BitmapInfoHeader {
+    size: u32,
+    width: i32,
+    height: i32,
+    planes: u16,
+    bit_count: u16,
+    compression: u32,
+    size_image: u32,
+    x_ppm: i32,
+    y_ppm: i32,
+    clr_used: u32,
+    clr_important: u32,
+}
+
+#[repr(C)]
+struct BitmapInfo {
+    header: BitmapInfoHeader,
+    colors: [u32; 1],
+}
+
+/// Decode one image file (PNG, JPEG, GIF, BMP, TIFF and friends) with GDI+
+/// into a 24-bit bottom-up DIB: `(width, height, pixels)` where each row is
+/// padded to a 4-byte boundary. Transparent pixels become opaque black.
+pub unsafe fn decode_image_dib(
+    path: &std::path::Path,
+) -> Result<(u32, u32, Vec<u8>), String> {
+    let Some(api) = api() else {
+        return Err("image decoder unavailable".to_string());
+    };
+    let wide_path = wide(&path.to_string_lossy());
+    let mut bitmap: *mut c_void = ptr::null_mut();
+    if unsafe { (api.create_bitmap_from_file)(wide_path.as_ptr(), &mut bitmap) } != 0
+        || bitmap.is_null()
+    {
+        return Err("image format is not supported".to_string());
+    }
+    let mut width = 0u32;
+    let mut height = 0u32;
+    let sized = unsafe {
+        (api.get_image_width)(bitmap, &mut width) == 0
+            && (api.get_image_height)(bitmap, &mut height) == 0
+    };
+    if !sized || width == 0 || height == 0 {
+        unsafe {
+            (api.dispose_image)(bitmap);
+        }
+        return Err("image has no usable size".to_string());
+    }
+    if width > 16_384 || height > 16_384 || width as u64 * height as u64 > 80_000_000 {
+        unsafe {
+            (api.dispose_image)(bitmap);
+        }
+        return Err("image is too large".to_string());
+    }
+    let mut hbitmap: *mut c_void = ptr::null_mut();
+    let converted = unsafe {
+        (api.create_hbitmap_from_bitmap)(bitmap, &mut hbitmap, 0xFF00_0000) == 0
+            && !hbitmap.is_null()
+    };
+    unsafe {
+        (api.dispose_image)(bitmap);
+    }
+    if !converted {
+        return Err("image could not be decoded".to_string());
+    }
+    let stride = ((width as usize * 3) + 3) & !3;
+    let mut pixels = vec![0u8; stride * height as usize];
+    let mut info = BitmapInfo {
+        header: BitmapInfoHeader {
+            size: 40,
+            width: width as i32,
+            height: height as i32,
+            planes: 1,
+            bit_count: 24,
+            compression: 0,
+            size_image: 0,
+            x_ppm: 2835,
+            y_ppm: 2835,
+            clr_used: 0,
+            clr_important: 0,
+        },
+        colors: [0],
+    };
+    let dc = unsafe { CreateCompatibleDC(ptr::null_mut()) };
+    let mut lines = 0i32;
+    if !dc.is_null() {
+        let old = unsafe { SelectObject(dc, hbitmap) };
+        lines = unsafe {
+            GetDIBits(
+                dc,
+                hbitmap,
+                0,
+                height,
+                pixels.as_mut_ptr() as *mut c_void,
+                &mut info as *mut BitmapInfo as *mut c_void,
+                0,
+            )
+        };
+        unsafe {
+            SelectObject(dc, old);
+            DeleteDC(dc);
+        }
+    }
+    unsafe {
+        DeleteObject(hbitmap);
+    }
+    if lines != height as i32 {
+        return Err("image could not be decoded".to_string());
+    }
+    Ok((width, height, pixels))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn ico(frames: &[(u8, &[u8])]) -> Vec<u8> {
+        let mut out = vec![0, 0, 1, 0];
+        out.extend_from_slice(&(frames.len() as u16).to_le_bytes());
+        let mut offset = 6 + frames.len() * 16;
+        for (side, frame) in frames {
+            out.extend_from_slice(&[*side, *side, 0, 0, 1, 0, 32, 0]);
+            out.extend_from_slice(&(frame.len() as u32).to_le_bytes());
+            out.extend_from_slice(&(offset as u32).to_le_bytes());
+            offset += frame.len();
+        }
+        for (_, frame) in frames {
+            out.extend_from_slice(frame);
+        }
+        out
+    }
+
+    #[test]
+    fn ico_frame_picks_the_nearest_frame_at_or_above_the_target() {
+        let data = ico(&[(16, b"sixteen"), (32, b"thirtytwo"), (48, b"forty-each"), (0, b"big")]);
+        assert_eq!(ico_frame(&data, 16), Some(&b"sixteen"[..]));
+        assert_eq!(ico_frame(&data, 20), Some(&b"thirtytwo"[..]));
+        assert_eq!(ico_frame(&data, 32), Some(&b"thirtytwo"[..]));
+        assert_eq!(ico_frame(&data, 40), Some(&b"forty-each"[..]));
+        assert_eq!(ico_frame(&data, 64), Some(&b"big"[..]));
+        let only_big = ico(&[(0, b"two-fifty-six"), (128, b"onetwentyeight")]);
+        assert_eq!(ico_frame(&only_big, 16), Some(&b"onetwentyeight"[..]));
+        let lone = ico(&[(16, b"only")]);
+        assert_eq!(ico_frame(&lone, 32), Some(&b"only"[..]));
+        assert_eq!(ico_frame(b"not an icon", 16), None);
+        assert_eq!(ico_frame(&[0, 0, 1, 0, 0, 0], 16), None);
     }
 }

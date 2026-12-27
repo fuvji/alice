@@ -82,8 +82,16 @@ pub(super) fn favicon_urls(host: &str) -> Vec<String> {
     urls
 }
 
-/// Load a cached icon file at `size` pixels; null when Windows rejects it.
+/// Load a cached icon file; null when Windows rejects it. The ICO frame with
+/// the most pixels up to 64 px is loaded at its native size, so the paint code
+/// can scale it down with GDI+ high-quality filtering instead of the low-grade
+/// stretch of `LoadImage` (a 256 px favicon would otherwise arrive blurry).
+/// Falls back to `LoadImage` at `size` when the container cannot be parsed.
 fn load_icon_file(path: &std::path::Path, size: i32) -> HICON {
+    let best = unsafe { icons::load_icon_best(path, size) };
+    if !best.is_null() {
+        return best;
+    }
     let wide_path = wide(&path.to_string_lossy());
     unsafe {
         LoadImageW(

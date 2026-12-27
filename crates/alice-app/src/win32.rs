@@ -166,6 +166,10 @@ pub const SW_SHOW: i32 = 5;
 pub const SW_SHOWMAXIMIZED: i32 = 3;
 pub const SW_RESTORE: i32 = 9;
 pub const ERROR_ALREADY_EXISTS: u32 = 183;
+pub const SWP_NOZORDER: u32 = 0x0004;
+pub const SWP_NOACTIVATE: u32 = 0x0010;
+pub const SM_CXICON: i32 = 11;
+pub const SM_CXSMICON: i32 = 49;
 
 pub const WM_CREATE: u32 = 0x0001;
 pub const WM_DESTROY: u32 = 0x0002;
@@ -189,6 +193,7 @@ pub const WM_MOUSEMOVE: u32 = 0x0200;
 pub const WM_COPYDATA: u32 = 0x004A;
 pub const WM_CAPTURECHANGED: u32 = 0x0215;
 pub const WM_MOUSELEAVE: u32 = 0x02A3;
+pub const WM_DPICHANGED: u32 = 0x02E0;
 pub const WM_MBUTTONDOWN: u32 = 0x0207;
 pub const WM_CONTEXTMENU: u32 = 0x007B;
 pub const WM_CTLCOLORSTATIC: u32 = 0x0138;
@@ -224,6 +229,9 @@ pub const DT_NOPREFIX: u32 = 0x0800;
 pub const DT_CALCRECT: u32 = 0x0400;
 pub const CF_UNICODETEXT: u32 = 13;
 pub const GMEM_MOVEABLE: u32 = 0x0002;
+pub const SPI_SETDESKWALLPAPER: u32 = 0x0014;
+pub const SPIF_UPDATEINIFILE: u32 = 0x01;
+pub const SPIF_SENDCHANGE: u32 = 0x02;
 
 pub const VK_LBUTTON: i32 = 0x01;
 pub const MK_LBUTTON: u32 = 0x0001;
@@ -299,6 +307,31 @@ unsafe extern "system" {
     pub fn DestroyWindow(hwnd: HWND) -> i32;
     pub fn LoadCursorW(instance: HINSTANCE, name: *const u16) -> HCURSOR;
     pub fn DestroyIcon(icon: HICON) -> i32;
+    pub fn CreateIconFromResourceEx(
+        bits: *const u8,
+        size: u32,
+        icon: i32,
+        version: u32,
+        cx: i32,
+        cy: i32,
+        flags: u32,
+    ) -> HICON;
+    pub fn GetSystemMetrics(index: i32) -> i32;
+    pub fn SystemParametersInfoW(
+        action: u32,
+        param: u32,
+        data: *mut c_void,
+        win_ini: u32,
+    ) -> i32;
+    pub fn SetWindowPos(
+        hwnd: HWND,
+        insert_after: HWND,
+        x: i32,
+        y: i32,
+        cx: i32,
+        cy: i32,
+        flags: u32,
+    ) -> i32;
     pub fn LoadImageW(
         instance: HINSTANCE,
         name: *const u16,
@@ -432,6 +465,15 @@ unsafe extern "system" {
         rop: u32,
     ) -> i32;
     pub fn DeleteDC(dc: HDC) -> i32;
+    pub fn GetDIBits(
+        dc: HDC,
+        bitmap: *mut c_void,
+        start: u32,
+        lines: u32,
+        bits: *mut c_void,
+        info: *mut c_void,
+        usage: u32,
+    ) -> i32;
 }
 
 #[link(name = "kernel32")]

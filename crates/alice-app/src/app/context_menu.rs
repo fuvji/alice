@@ -38,6 +38,7 @@ pub(super) const CMD_COPY: usize = 9;
 pub(super) const CMD_PASTE: usize = 10;
 pub(super) const CMD_SELECT_ALL: usize = 11;
 pub(super) const CMD_SAVE_IMAGE: usize = 12;
+pub(super) const CMD_SET_WALLPAPER: usize = 13;
 /// Address bar commands.
 pub(super) const CMD_EDIT_UNDO: usize = 201;
 pub(super) const CMD_EDIT_CUT: usize = 202;

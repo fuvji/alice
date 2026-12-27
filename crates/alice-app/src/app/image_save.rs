@@ -1,11 +1,13 @@
-//! Save an image from the page right-click menu into the Downloads folder.
+//! Fetch images for the page right-click menu: **Save image** writes the file
+//! into the Downloads folder and **Set as desktop wallpaper** hands the same
+//! bytes to `wallpaper`.
 //!
 //! The image address comes from the page script (`img.currentSrc || img.src`).
 //! `data:` URLs are decoded here; `http://` and `https://` URLs are fetched with
-//! WinHTTP on a worker thread so the window never blocks. Each file is created
-//! with a new free name in the download folder (`create_new`, so an existing
-//! file is never replaced) and then joins the session Downloads list, like an
-//! engine download.
+//! WinHTTP on a worker thread so the window never blocks. Each saved file is
+//! created with a new free name in the download folder (`create_new`, so an
+//! existing file is never replaced) and then joins the session Downloads list,
+//! like an engine download.
 
 use std::fs;
 use std::io::Write;
@@ -291,14 +293,17 @@ fn write_new(dir: &Path, name: &str, bytes: &[u8]) -> Result<PathBuf, String> {
     Err("could not find a free file name".to_string())
 }
 
-/// Fetch or decode one image URL and write it into `dir` under a new name.
-/// `referer` is the origin-only Referer chosen by the caller's policy (empty
-/// for none). Returns the written path and its size in bytes.
-pub(super) fn save_image(
-    url: &str,
-    referer: &str,
-    dir: &Path,
-) -> Result<(PathBuf, u64), String> {
+/// One fetched or decoded image from the page menu: the raw bytes and the
+/// image MIME type (from the server, the `data:` URL or the bytes themselves).
+pub(super) struct FetchedImage {
+    pub bytes: Vec<u8>,
+    pub content_type: String,
+}
+
+/// Fetch or decode one image URL. `referer` is the origin-only Referer chosen
+/// by the caller's policy (empty for none). Only image data is accepted, so an
+/// HTML error page or a program never reaches the disk.
+pub(super) fn fetch_image(url: &str, referer: &str) -> Result<FetchedImage, String> {
     let url = url.trim();
     if url.is_empty() {
         return Err("no image address".to_string());
@@ -331,11 +336,18 @@ pub(super) fn save_image(
             })?
             .to_string(),
     };
-    let name = image_name(url, &content_type);
+    Ok(FetchedImage { bytes, content_type })
+}
+
+/// Fetch or decode one image URL and write it into `dir` under a new name.
+/// Returns the written path and its size in bytes.
+pub(super) fn save_image(url: &str, referer: &str, dir: &Path) -> Result<(PathBuf, u64), String> {
+    let image = fetch_image(url, referer)?;
+    let name = image_name(url.trim(), &image.content_type);
     fs::create_dir_all(dir)
         .map_err(|error| format!("could not create the download folder: {error}"))?;
-    let path = write_new(dir, &name, &bytes)?;
-    Ok((path, bytes.len() as u64))
+    let path = write_new(dir, &name, &image.bytes)?;
+    Ok((path, image.bytes.len() as u64))
 }
 
 #[cfg(test)]

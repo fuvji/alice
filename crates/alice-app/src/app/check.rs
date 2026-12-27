@@ -72,6 +72,13 @@ impl Runtime {
         self.mode == Check::Idle
     }
 
+    /// True in the isolated menu check window: proof scripts and preview
+    /// captures drive the page menu there, and "Set as desktop wallpaper"
+    /// must prepare the BMP without changing the desktop of the real session.
+    pub(super) fn is_menu(&self) -> bool {
+        self.mode == Check::Menu
+    }
+
     /// Extra engine arguments a check needs, on top of the normal quiet profile.
     pub(super) fn engine_arguments(&self) -> String {
         if self.mode == Check::Cosmetic {

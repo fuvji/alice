@@ -3,12 +3,15 @@
 # Launches the isolated release app with --menu-check (the single-instance
 # guard is skipped, so the user's own Alice window stays open) against a local
 # page with three images, then drives the real right-click menu:
-#   1. a regular image: the menu has three image rows (203 px tall at 96 DPI),
+#   1. a regular image: the menu has four image rows (233 px tall at 96 DPI),
 #      clicking "Save image" downloads it through WinHTTP into the download
 #      folder and adds it to the Downloads list (unseen icon, done);
 #   2. a data: URL image: decoded in the app and saved as image.png;
 #   3. an image whose download fails (HTTP 404): the save is logged as failed
-#      and listed as Interrupted, with no file written.
+#      and listed as Interrupted, with no file written;
+#   4. a CSS background image: the menu offers the image rows, and "Set as
+#      desktop wallpaper" decodes the picture with GDI+ and writes a 24-bit
+#      wallpaper.bmp (the isolated check window never changes the desktop).
 $ErrorActionPreference = "Stop"
 
 $root = Split-Path -Parent $PSScriptRoot
@@ -82,8 +85,10 @@ function Test-OurForeground([int]$ProcessId) {
 }
 
 function Focus-Main([IntPtr]$Main, [int]$ProcessId) {
-    $null = [ImageNative]::ShowWindowAsync($Main, 9)
-    Start-Sleep -Milliseconds 60
+    # The check window starts maximized; never restore it here, because the
+    # resize animation moves the client area under the pointer before the
+    # click lands. Bring it to the foreground without changing its size.
+    if (Test-OurForeground $ProcessId) { return $true }
     for ($i = 0; $i -lt 80; $i++) {
         if (Test-OurForeground $ProcessId) { return $true }
         $fg = [ImageNative]::GetForegroundWindow()
@@ -155,7 +160,8 @@ function RightClick-Css([IntPtr]$Main, [int]$X, [int]$Y) {
 
 # Click one image row of the page menu opened on a plain image. Rows at 96 DPI:
 # pad 7, Back/Forward/Reload (3 x 30), separator 9, then Open image (0),
-# Save image (1) and Copy image address (2), 30 px each.
+# Save image (1), Set as desktop wallpaper (2) and Copy image address (3),
+# 30 px each.
 function Click-ImageRow([IntPtr]$Popup, [int]$ImageRow) {
     $d = [int][ImageNative]::GetDpiForWindow($Popup)
     if ($d -le 0) { $d = 96 }
@@ -206,6 +212,7 @@ $page = @"
 <img id="art" src="/art/pixel.png" alt="pixel" style="position:fixed;left:40px;top:40px;width:240px;height:140px">
 <img id="data" src="$dataUrl" alt="inline" style="position:fixed;left:320px;top:40px;width:200px;height:140px">
 <img id="gone" src="/art/gone.png" alt="gone" style="position:fixed;left:560px;top:40px;width:200px;height:140px;background:#1c2030">
+<div id="bg" style="position:fixed;left:40px;top:220px;width:200px;height:120px;background-image:url('/art/pixel.png');background-size:cover"></div>
 </body></html>
 "@
 
@@ -274,8 +281,8 @@ try {
     # 1. Regular image: the menu has three image rows, then Save image saves it.
     RightClick-Css $main 160 110
     $popup = Find-Popup $app.Id
-    $menuShown = Wait-Log $logPath "context menu . shown . \d+x203" 4000
-    $checks.Add(@{ Name = "right-click on an image opens the menu with its three image rows"; Ok = ($popup -ne [IntPtr]::Zero -and $menuShown) })
+    $menuShown = Wait-Log $logPath "context menu . shown . \d+x233" 4000
+    $checks.Add(@{ Name = "right-click on an image opens the menu with its four image rows"; Ok = ($popup -ne [IntPtr]::Zero -and $menuShown) })
     if ($popup -ne [IntPtr]::Zero) { Click-ImageRow $popup 1 }
     $savedLog = Wait-Log $logPath ("image saved . pixel\.png . " + $pngBytes.Length + " bytes") 8000
     $downloadLog = Wait-Log $logPath "download . pixel\.png . " 4000
@@ -328,6 +335,32 @@ try {
     $interruptedIcon = Wait-Log $logPath "download icon . unseen . interrupted" 4000
     $noFile = -not (Test-Path -LiteralPath (Join-Path $downloads "gone.png"))
     $checks.Add(@{ Name = "a failed image save logs the error and is listed as Interrupted with no file"; Ok = ($popup3 -ne [IntPtr]::Zero -and $failLog -and $interruptedLog -and $interruptedIcon -and $noFile) })
+
+    # 4. A CSS background image offers the image rows, and Set as desktop
+    #    wallpaper decodes it into wallpaper.bmp in the isolated data folder.
+    if (-not (Test-OurForeground $app.Id)) { $null = Focus-Main $main $app.Id }
+    Pump 250
+    RightClick-Css $main 140 280
+    $popup4 = Find-Popup $app.Id
+    if ($popup4 -ne [IntPtr]::Zero) { Click-ImageRow $popup4 2 }
+    $wallLog = Wait-Log $logPath ("wallpaper ready . 8x8 . \d+ bytes . http://127\.0\.0\.1:$port/art/pixel\.png") 8000
+    $wallClosed = Wait-PopupClosed $popup4
+    $wallFile = Join-Path $data "wallpaper.bmp"
+    $wallOk = $false
+    if (Test-Path -LiteralPath $wallFile) {
+        $bmp = [System.IO.File]::ReadAllBytes($wallFile)
+        # 8x8 at 24 bits: 24-byte rows (192 bytes) + 54-byte header. The image
+        # is solid RGB(139,150,255), stored as BGR(255,150,139) in every pixel.
+        if ($bmp.Length -eq 246 -and $bmp[0] -eq 0x42 -and $bmp[1] -eq 0x4D -and
+            [BitConverter]::ToInt32($bmp, 18) -eq 8 -and [BitConverter]::ToInt32($bmp, 22) -eq 8 -and
+            [BitConverter]::ToUInt16($bmp, 28) -eq 24) {
+            $wallOk = $true
+            for ($i = 54; $i -lt $bmp.Length; $i += 3) {
+                if ($bmp[$i] -ne 255 -or $bmp[$i + 1] -ne 150 -or $bmp[$i + 2] -ne 139) { $wallOk = $false; break }
+            }
+        }
+    }
+    $checks.Add(@{ Name = "a CSS background image offers the image menu and Set as desktop wallpaper writes a 24-bit wallpaper.bmp"; Ok = ($popup4 -ne [IntPtr]::Zero -and $wallLog -and $wallClosed -and $wallOk) })
 
     $log = Read-Log $logPath
     foreach ($check in $checks) {
