@@ -106,6 +106,33 @@
 ||clksite.com^
 ||adcash.net^
 ||adspyglass.com^
+||onclkds.com^
+||onclckds.com^
+||propellerads.org^
+||popcash.org^
+||popads.org^
+||hilltopads.org^
+||adsterra.org^
+||profitableratecpm.com^
+||admaven.com^
+||admaven.net^
+||mgid.io^
+||pushame.com^
+||kadam.net^
+||kma.biz^
+||rotumal.com^
+||hclicks.com^
+||exocdn.com^
+||blockadblock.com^
+||detectadblock.com^
+||tomorroweducated.com^
+||laughingrecordinggossipy.com^
+||witnessremovalsoccer.com^
+||gillstaught.com^
+||qaqriwovs.in^
+||elfishsubduenear.com^
+||connatix.com^
+||jwpltx.com^
 
 ! [trackers]
 ||google-analytics.com^
@@ -324,6 +351,46 @@
 ##iframe[src*="amazon-adsystem.com"]
 ##iframe[src*="taboola.com"]
 ##iframe[src*="outbrain.com"]
+! Anti-adblock walls, popups, pop-unders and video ad overlays.
+##.adblock-detector
+##.adblock-detected
+##.adblock-detection
+##.adblock-overlay
+##.adblock-popup
+##.adblock-modal
+##.adblock-warning
+##.adblock-notice
+##.adblock-message
+##.adblock-wall
+##.adblocker-detected
+##.adblocker-modal
+##.adblocker-overlay
+##.adblocker-popup
+##.adblocker-warning
+##.anti-adblock
+##.antiadblock
+##.adsbox
+##.text-ad
+##.ad-placement
+##.popunder
+##.popup-ad
+##.ad-popup
+##.ad-overlay
+##.ads-overlay
+##.interstitial-ad
+##.sticky-ad
+##.floating-ad
+##.anchor-ad
+##.video-ad
+##.preroll-ad
+##.modal-ad
+##[id^="adblock-" i]
+##[id*="adblock-" i]
+##[class*="adblock-" i]
+##[id*="anti-adblock" i]
+##[class*="anti-adblock" i]
+##[id*="antiadblock" i]
+##[class*="antiadblock" i]
 ! First-party ad containers that host rules cannot see.
 youtube.com##.video-ads
 youtube.com##.ytp-ad-module
@@ -364,6 +431,9 @@ m.youtube.com##ytp-ad-slot-renderer
 m.youtube.com##ytm-companion-ad-renderer
 twitch.tv##.video-player__ad-overlay
 twitch.tv##.stream-display-ad__container
+! Streaming hosters ask visitors to allow ads next to the player.
+aniworld.to##small.text-dark-bg
+aniworld.bbflix.stream##small.text-dark-bg
 
 
 

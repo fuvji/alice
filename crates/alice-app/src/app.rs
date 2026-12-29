@@ -28,6 +28,7 @@ mod check;
 use check::Check;
 mod bookmark_ui;
 mod context_menu;
+mod download_toast;
 mod downloads_panel;
 mod external_app;
 mod image_save;
@@ -36,8 +37,8 @@ mod menu;
 mod pages;
 mod wallpaper;
 use pages::{
-    blocked_html, cosmetic_script, internal_page_html, new_tab_html, FIND_SCRIPT,
-    MEDIA_GUARD_SCRIPT, YOUTUBE_AD_SCRIPT,
+    blocked_html, cosmetic_script, internal_page_html, new_tab_html, page_guard_script, FIND_SCRIPT,
+    YOUTUBE_AD_SCRIPT,
 };
 
 const GW_OWNER: u32 = 4;
@@ -184,6 +185,7 @@ const WM_APP_CONTEXT_MENU: u32 = 0x8010;
 const WM_APP_IMAGE_SAVED: u32 = 0x8011;
 const WM_APP_WALLPAPER: u32 = 0x8012;
 const WM_APP_MEDIA: u32 = 0x8013;
+const WM_APP_DOWNLOAD_TOAST: u32 = 0x8014;
 /// Posted to an owned popup window to close it after the activation that
 /// dismissed it finished, so the click that dismissed it reaches the page.
 const WM_APP_POPUP_DISMISS: u32 = 0x80F0;
@@ -445,6 +447,8 @@ struct App {
     menu: Option<menu::Menu>,
     /// Open Chromium-style downloads panel popup, if any.
     downloads_panel: Option<downloads_panel::DownloadsPanel>,
+    /// Short-lived download toast in the bottom-right corner, if any.
+    download_toast: Option<download_toast::DownloadToast>,
     /// Open rounded right-click menu popup, if any.
     context_menu: Option<context_menu::ContextMenu>,
     /// What the open page context menu acts on (selection, link, image).
@@ -887,6 +891,7 @@ pub fn run() {
             edit_press: None,
             menu: None,
             downloads_panel: None,
+            download_toast: None,
             context_menu: None,
             page_menu: PageMenuContext::default(),
             menu_target: context_menu::Target::Page,
@@ -1281,6 +1286,12 @@ fn unique_download_path(dir: &std::path::Path, suggested: &str) -> PathBuf {
         }
     }
     dir.join(format!("{stem}-{}", std::process::id()))
+}
+
+/// Native Windows path text for WebView2's save target. Forward slashes in
+/// an `ALICE_DOWNLOAD_DIR` override would make the engine interrupt the save.
+fn native_path_text(path: &std::path::Path) -> String {
+    path.to_string_lossy().replace('/', "\\")
 }
 
 struct Preferences {
@@ -1850,6 +1861,7 @@ unsafe fn on_download_state(app: &mut App, id: usize, state: i32) {
         log(&format!("download state unknown · {name}"));
     }
     log_download_icon(app, reason);
+    download_toast::update(app, id, state);
     refresh_downloads_tabs(app);
     downloads_panel::refresh(app);
     InvalidateRect(app.hwnd, ptr::null(), 0);
@@ -1907,6 +1919,7 @@ fn open_download_folder() {
 /// Clear the in-memory download list, hide the button when nothing is pending
 /// and close an open, now empty panel. Files on disk stay untouched.
 unsafe fn clear_downloads(app: &mut App) {
+    download_toast::close(app);
     app.downloads.clear();
     log("downloads cleared");
     log_download_icon(app, "clear");
@@ -1932,6 +1945,21 @@ unsafe fn open_download_entry(app: &mut App, id: usize) {
         if first_check {
             log_download_icon(app, "checked");
         }
+    }
+}
+
+/// Run the toast's click action after the toast closed: open a finished file,
+/// or show the downloads panel while its transfer is still active.
+unsafe fn handle_download_toast(app: &mut App, id: usize) {
+    let finished = app
+        .downloads
+        .iter()
+        .any(|entry| entry.id == id && !entry.active);
+    if finished {
+        open_download_entry(app, id);
+        refresh_downloads_views(app);
+    } else {
+        downloads_panel::show(app);
     }
 }
 
@@ -4077,6 +4105,12 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, w: WPARAM, l: LPARAM) ->
             WM_APP_DOWNLOADS_PANEL => {
                 if !APP.is_null() {
                     handle_downloads_panel_command(app(), w, l as usize);
+                }
+                0
+            }
+            WM_APP_DOWNLOAD_TOAST => {
+                if !APP.is_null() && w != 0 {
+                    handle_download_toast(app(), w);
                 }
                 0
             }
@@ -7506,7 +7540,7 @@ unsafe extern "system" fn controller_created(
         // injected into every document and frame before page scripts.
         let media_hr = webview2::core_add_document_script(
             core,
-            MEDIA_GUARD_SCRIPT,
+            page_guard_script(),
             app_ptr,
             tag,
             script_gen,
@@ -7822,6 +7856,21 @@ unsafe extern "system" fn on_event(
             }
             webview2::EVENT_NEW_WINDOW => {
                 let uri = webview2::new_window_uri(args);
+                let user_initiated = webview2::new_window_is_user_initiated(args);
+                let host_blocked = Url::parse(&uri)
+                    .map(|url| app.session.blocked_host(&url.host).is_some())
+                    .unwrap_or(false);
+                if let Some(reason) = popup_blocked(&uri, user_initiated, host_blocked) {
+                    // The Edge popup blocker is off inside WebView2, so Alice
+                    // applies the rule itself: script popups without a click,
+                    // non-web targets and listed ad hosts never open a tab.
+                    webview2::new_window_handled(args, true);
+                    log(&format!(
+                        "blocked popup \u{b7} {} \u{b7} {reason}",
+                        popup_target_label(&uri)
+                    ));
+                    return;
+                }
                 let deferral = webview2::new_window_deferral(args);
                 if deferral.is_null() {
                     // No deferral: open the address in a normal tab.
@@ -7859,7 +7908,7 @@ unsafe extern "system" fn on_event(
                 let dir = download_dir();
                 let _ = fs::create_dir_all(&dir);
                 let target = unique_download_path(&dir, &suggested);
-                let target_text = target.to_string_lossy().to_string();
+                let target_text = native_path_text(&target);
                 if webview2::download_start_path(args, &target_text) {
                     webview2::download_start_handled(args, true);
                     let name = target
@@ -7878,6 +7927,7 @@ unsafe extern "system" fn on_event(
                     });
                     log(&format!("download · {name} · {target_text}"));
                     log_download_icon(app, "start");
+                    download_toast::show(app, id);
                     let operation = webview2::download_starting_operation(args);
                     let mut state = -1i32;
                     if !operation.is_null() {
@@ -8020,6 +8070,45 @@ unsafe extern "system" fn on_event(
     }
 }
 
+/// Why a NewWindowRequested must be dropped instead of opening a tab. The
+/// Edge popup blocker is off in WebView2, so Alice applies the rule itself:
+/// a request without a user gesture, a non-web target or a listed ad host is
+/// blocked; a clicked link or form (including the OBS Studio download POST)
+/// passes.
+fn popup_blocked(uri: &str, user_initiated: bool, host_blocked: bool) -> Option<&'static str> {
+    if !user_initiated {
+        return Some("no user gesture");
+    }
+    if uri.is_empty() || uri == "about:blank" {
+        return None;
+    }
+    let Some(url) = Url::parse(uri) else {
+        return Some("invalid target");
+    };
+    if url.scheme != "http" && url.scheme != "https" {
+        return Some("unsupported scheme");
+    }
+    if host_blocked {
+        return Some("listed host");
+    }
+    None
+}
+
+/// Short, query-free target shown in the popup log line.
+fn popup_target_label(uri: &str) -> String {
+    if uri.is_empty() {
+        return "about:blank".to_string();
+    }
+    let base = uri.split(['?', '#']).next().unwrap_or(uri);
+    if base.chars().count() <= 90 {
+        base.to_string()
+    } else {
+        let mut out: String = base.chars().take(89).collect();
+        out.push('\u{2026}');
+        out
+    }
+}
+
 enum NavPolicy {
     Allow,
     Rewrite(String),
@@ -8074,7 +8163,77 @@ fn host_of(uri: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use super::pages::MEDIA_GUARD_SCRIPT;
     use alice_core::header_plan;
+
+    #[test]
+    fn popups_need_a_user_gesture_and_a_clean_web_target() {
+        assert_eq!(
+            popup_blocked("https://ads.example/x", false, false),
+            Some("no user gesture")
+        );
+        assert_eq!(popup_blocked("about:blank", false, true), Some("no user gesture"));
+        assert_eq!(popup_blocked("about:blank", true, false), None);
+        assert_eq!(popup_blocked("", true, false), None);
+        assert_eq!(popup_blocked("https://news.example/a", true, false), None);
+        assert_eq!(
+            popup_blocked("https://ads.example/x", true, true),
+            Some("listed host")
+        );
+        assert!(popup_blocked("javascript:alert(1)", true, false).is_some());
+        assert!(popup_blocked("file:///C:/secret.txt", true, false).is_some());
+        assert!(popup_blocked("ftp://example.com/x", true, false).is_some());
+        assert!(popup_blocked("not a url", true, false).is_some());
+        assert_eq!(popup_target_label(""), "about:blank");
+        assert_eq!(
+            popup_target_label("https://ads.example/x?pb=verylong&pbc=2#frag"),
+            "https://ads.example/x"
+        );
+        let long = format!("https://ads.example/{}", "a".repeat(140));
+        let label = popup_target_label(&long);
+        assert_eq!(label.chars().count(), 90);
+        assert!(label.ends_with('\u{2026}'));
+    }
+
+    #[test]
+    fn engine_arguments_keep_iframes_in_process_for_filtering() {
+        assert!(webview2::ENGINE_ARGUMENTS.contains("--disable-site-isolation-trials"));
+        assert!(webview2::ENGINE_ARGUMENTS.contains("--disable-background-networking"));
+    }
+
+    #[test]
+    fn download_target_uses_native_separators() {
+        assert_eq!(
+            native_path_text(std::path::Path::new("C:/Users/x/dl/file.bin")),
+            "C:\\Users\\x\\dl\\file.bin"
+        );
+        assert_eq!(
+            native_path_text(std::path::Path::new("C:\\Users\\x\\dl\\file.bin")),
+            "C:\\Users\\x\\dl\\file.bin"
+        );
+    }
+
+    #[test]
+    fn ad_guard_blocks_popups_and_removes_adblock_walls() {
+        for needle in [
+            "userActivation",
+            "insidePlayer",
+            "actionable",
+            "BlockAdBlock",
+            "FuckAdBlock",
+            "anti-adblock",
+            "continue with ad",
+            "MutationObserver",
+            "overflow",
+            "looksOverlay",
+            "guarded",
+            "watched",
+            "scheduleFrames",
+            "are you 18",
+        ] {
+            assert!(YOUTUBE_AD_SCRIPT.contains(needle), "missing {needle}");
+        }
+    }
 
     fn blocked(policy: SubresourcePolicy) -> Option<BlockReason> {
         match policy {

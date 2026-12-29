@@ -92,6 +92,19 @@ const TRACKING_PARAMS: &[&str] = &[
     "gad_source",
     "gclsrc",
     "srsltid",
+    "li_fat_id",
+    "igsh",
+    "fb_action_ids",
+    "fb_action_types",
+    "fb_source",
+    "fb_ref",
+    "ga_source",
+    "ga_medium",
+    "ga_campaign",
+    "ga_term",
+    "ga_content",
+    "wt_mc",
+    "wt_zmc",
 ];
 
 /// Headers Alice always asserts.
@@ -185,6 +198,9 @@ fn is_tracking_param(name: &str) -> bool {
     // Compare bytes: query names can hold non-ASCII text, and slicing a str at
     // byte 4 would panic when that offset falls inside a multi-byte character.
     if name.len() >= 4 && name.as_bytes()[..4].eq_ignore_ascii_case(b"utm_") {
+        return true;
+    }
+    if name.len() >= 5 && name.as_bytes()[..5].eq_ignore_ascii_case(b"_gac_") {
         return true;
     }
     TRACKING_PARAMS
@@ -346,6 +362,14 @@ mod tests {
         .unwrap();
         assert_eq!(strip_tracking(&mut url), 5);
         assert_eq!(url.query(), Some("id=4"));
+        let mut social = Url::parse(
+            "https://shop.test/p?li_fat_id=a&igsh=b&fb_action_ids=c&ga_source=d&wt_mc=e&_gac_123=f&id=9",
+        )
+        .unwrap();
+        assert_eq!(strip_tracking(&mut social), 6);
+        assert_eq!(social.query(), Some("id=9"));
+        let mut normal = Url::parse("https://shop.test/p?gallery=1&igshid_extra=2").unwrap();
+        assert_eq!(strip_tracking(&mut normal), 0);
     }
 
     #[test]

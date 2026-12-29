@@ -226,6 +226,19 @@ impl Session {
         self.filter.get_or_init(FilterEngine::bundled)
     }
 
+    /// Why a host is refused for a request the engine does not see as a
+    /// subresource, such as a popup target. Uses the same ad, tracker and
+    /// telemetry lists; `None` when the switch is off or the host is clean.
+    pub fn blocked_host(&self, host: &str) -> Option<BlockReason> {
+        if !self.settings.block_ads {
+            return None;
+        }
+        match self.filter().decide(host, ResourceType::Other) {
+            Verdict::Block(reason) => Some(reason),
+            Verdict::Allow => None,
+        }
+    }
+
     /// Record the site of the active top-level document.
     pub fn set_top_level(&mut self, host: &str) {
         self.top_level.clear();
@@ -499,6 +512,19 @@ mod tests {
         let d = s.intercept(&url, ResourceType::Document, None);
         assert_eq!(d.url.scheme, "http");
         assert!(!d.is_upgraded());
+    }
+
+    #[test]
+    fn blocked_host_uses_the_lists_and_respects_the_switch() {
+        let strict = strict();
+        assert_eq!(
+            strict.blocked_host("securepubads.g.doubleclick.net"),
+            Some(BlockReason::Ad)
+        );
+        assert_eq!(strict.blocked_host("www.google-analytics.com"), Some(BlockReason::Tracker));
+        assert_eq!(strict.blocked_host("cdn.example.com"), None);
+        let off = Session::with_filter(Settings::off(), FilterEngine::bundled());
+        assert_eq!(off.blocked_host("securepubads.g.doubleclick.net"), None);
     }
 
     #[test]

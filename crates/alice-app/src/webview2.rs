@@ -26,13 +26,20 @@ const E_OUTOFMEMORY: Hr = 0x8007_000Eu32 as i32;
 /// crash upload, pings, field trials, sync, domain reliability, client-side
 /// phishing lookups and Edge's shopping/identity/on-ramp features. Network
 /// traffic that remains is the page the user asked for.
+///
+/// Site isolation is turned off on purpose. WebView2 raises
+/// WebResourceRequested only for requests in the tab's own process, so a
+/// cross-origin player iframe (the hoster frame on streaming sites) ran in a
+/// separate process and its ad scripts, pop-unders and video ad SDKs were
+/// never filtered. In-process frames go through the same native filter, and
+/// a tab also uses fewer renderer processes and less memory.
 pub const ENGINE_ARGUMENTS: &str = "--disable-background-networking \
 --disable-component-update --disable-sync --safebrowsing-disable-auto-update \
 --disable-domain-reliability --disable-client-side-phishing-detection \
 --disable-default-apps --disable-breakpad --disable-crash-reporter \
 --disable-component-extensions-with-background-pages --no-pings \
 --no-first-run --no-default-browser-check --disable-field-trial-config --disable-notifications \
---disable-background-mode \
+--disable-background-mode --disable-site-isolation-trials \
 --accept-lang=en-US,en --lang=en-US --autoplay-policy=no-user-gesture-required \
 --disable-background-timer-throttling --disable-backgrounding-occluded-windows \
 --disable-renderer-backgrounding \
@@ -378,7 +385,7 @@ pub struct NewWindowArgsVtbl {
     pub _get_new_window: *const c_void,
     pub put_handled: unsafe extern "system" fn(*mut c_void, i32) -> Hr,
     pub _get_handled: *const c_void,
-    pub _get_is_user_initiated: *const c_void,
+    pub get_is_user_initiated: unsafe extern "system" fn(*mut c_void, *mut i32) -> Hr,
     pub get_deferral: unsafe extern "system" fn(*mut c_void, *mut *mut c_void) -> Hr,
 }
 
@@ -1610,6 +1617,19 @@ pub unsafe fn new_window_handled(args: *mut c_void, handled: bool) {
     unsafe {
         (vtbl::<NewWindowArgsVtbl>(args).put_handled)(args, handled as i32);
     }
+}
+
+/// True when the new window request came from a user gesture such as a click
+/// on a link or a form button (slot 8); script `window.open` without one is
+/// false, so Alice can apply the popup-blocking rule Edge applies in its own
+/// window.
+pub unsafe fn new_window_is_user_initiated(args: *mut c_void) -> bool {
+    if args.is_null() {
+        return false;
+    }
+    let mut value = 0i32;
+    let hr = unsafe { (vtbl::<NewWindowArgsVtbl>(args).get_is_user_initiated)(args, &mut value) };
+    hr >= 0 && value != 0
 }
 
 /// Take a deferral (slot 9) on NewWindowRequested so the host can create the

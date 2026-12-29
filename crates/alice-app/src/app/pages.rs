@@ -360,9 +360,60 @@ pub(super) const MEDIA_GUARD_SCRIPT: &str = r#"
 })();
 "#;
 
-/// Runs on every YouTube document before the page scripts and removes ad
-/// breaks from player responses and inline bootstrap data.
+/// Runs on every page before the page scripts while **Block ads** is on: it
+/// removes YouTube ad breaks from player responses, blocks script popups and
+/// defuses anti-adblock walls.
 pub(super) const YOUTUBE_AD_SCRIPT: &str = include_str!("../../assets/youtube-ads.js");
+
+/// Alice's theme for ATK HUB (hub.atk.pro): dark surfaces, accent color, thin
+/// type and rounded controls, applied before first paint. Other hosts are
+/// untouched.
+pub(super) const SITE_THEME_SCRIPT: &str = r#"
+(() => {
+  const host = location.hostname;
+  if (!/(^|\.)atk\.pro$/i.test(host)) return;
+  const CSS = `
+html,html.dark{color-scheme:dark!important;--base-color:244,245,248!important;--base-background-color:255,255,255!important;--color-background-basic:#0f1014!important;--color-background:#0f1014!important;--color-background-modal:#15161b!important;--color-background-modal-content:rgba(255,255,255,.05)!important;--color-background-keyboard:#121317!important;--color-background-macro-panel:#15161b!important;--color-background-driver-restart-shell:#15161b!important;--color-background-driver-restart-lead:#1a1c22!important;--color-brand-primary-2:#7c8cff!important;--emphasize-rgb:124,140,255!important;--el-color-primary:#7c8cff!important;--el-color-primary-light-3:#96a3ff!important;--el-color-primary-light-5:#aeb8ff!important;--el-color-primary-light-7:#c6cdff!important;--el-color-primary-light-8:#d5daff!important;--el-color-primary-light-9:#1f2340!important;--el-color-primary-dark-2:#6675e6!important;--el-bg-color:#15161b!important;--el-bg-color-page:#0f1014!important;--el-bg-color-overlay:#1a1c22!important;--el-fill-color-blank:#15161b!important;--el-fill-color:#1c1e24!important;--el-fill-color-light:#20222a!important;--el-fill-color-lighter:#24262f!important;--el-fill-color-dark:#121317!important;--el-text-color-primary:#f4f5f8!important;--el-text-color-regular:#c8cdda!important;--el-text-color-secondary:#a4a8b6!important;--el-text-color-placeholder:#6c7080!important;--el-border-color:#2a2d36!important;--el-border-color-light:#23252c!important;--el-border-color-lighter:#1f2128!important;--el-border-color-extra-light:#1a1c22!important;--el-border-radius-base:14px!important;--el-border-radius-small:10px!important;--el-border-radius-round:999px!important;--el-font-family:'Segoe UI Variable Text','Segoe UI',system-ui!important}
+*,*::before,*::after{font-weight:100!important;font-synthesis:none!important}
+html,body{background:#0f1014!important;color:#f4f5f8!important;font-family:'Segoe UI Variable Text','Segoe UI',system-ui!important}
+button,input,select,textarea{font-family:inherit!important}
+button,.el-button,[role="button"],.el-tag,.el-switch__core{border-radius:999px!important}
+input,select,textarea,.el-input__wrapper,.el-select__wrapper,.el-textarea__inner,.el-input-number,.el-card,.el-dialog,.el-message-box,.el-popover.el-popper,.el-dropdown-menu,.el-select-dropdown,.el-picker-panel,.el-alert,.el-message,.el-notification,.el-drawer{border-radius:14px!important}
+.el-dialog,.el-message-box,.el-drawer{border:1px solid #23252c!important;background:#15161b!important;box-shadow:0 24px 64px -24px rgba(0,0,0,.85)!important}
+.el-card{background:#15161b!important;border:1px solid #23252c!important}
+.el-overlay{background:rgba(8,9,12,.78)!important}
+.el-button--primary{background:#7c8cff!important;border-color:#7c8cff!important;color:#0d0e13!important}
+::-webkit-scrollbar{width:10px;height:10px}::-webkit-scrollbar-thumb{background:rgba(255,255,255,.16);border-radius:999px;border:3px solid transparent;background-clip:content-box}::-webkit-scrollbar-track{background:transparent}
+@media (prefers-reduced-motion:reduce){*{transition:none!important;animation:none!important}}
+`;
+  const apply = () => {
+    if (document.getElementById('alice-theme')) return true;
+    const root = document.documentElement;
+    if (!root) return false;
+    try {
+      const style = document.createElement('style');
+      style.id = 'alice-theme';
+      style.textContent = CSS;
+      root.appendChild(style);
+      return true;
+    } catch (e) {
+      return false;
+    }
+  };
+  if (apply()) return;
+  try {
+    const mo = new MutationObserver(() => { if (apply()) mo.disconnect(); });
+    mo.observe(document, { childList: true, subtree: true });
+  } catch (e) {}
+})();
+"#;
+
+/// Always-on document script: the media guard that feeds the idle governor,
+/// plus Alice's site themes. Built once and shared by every tab.
+pub(super) fn page_guard_script() -> &'static str {
+    static COMBINED: std::sync::OnceLock<String> = std::sync::OnceLock::new();
+    COMBINED.get_or_init(|| format!("{}\n{}", MEDIA_GUARD_SCRIPT, SITE_THEME_SCRIPT))
+}
 
 const ALICE_MARK: &str = r#"<svg viewBox="4 6 22 22" aria-hidden="true"><path d="M6 25c1.4-9.4 6.4-15 11.4-15 3.4 0 5.4 2.3 5.4 5.6 0 4.8-3.9 9-8.8 9" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round"/><circle cx="22.6" cy="9.2" r="1.8" fill="currentColor"/></svg>"#;
 
@@ -778,7 +829,7 @@ pub(super) fn internal_page_html(app: &App, page: &str) -> String {
                 ));
             }
             let body = if list.is_empty() {
-                "<div class=\"empty\">No bookmarks yet. Press the star or Ctrl+D to add one.</div>".to_string()
+                "<div class=\"empty\">No bookmarks.</div>".to_string()
             } else {
                 format!("<ul>{list}</ul>")
             };
@@ -895,6 +946,11 @@ mod tests {
         ] {
             assert!(!site.contains(bad), "site still has {bad}");
         }
+        assert!(SITE_THEME_SCRIPT.contains("atk\\.pro"));
+        assert!(SITE_THEME_SCRIPT.contains("font-weight:100!important"));
+        assert!(SITE_THEME_SCRIPT.contains("border-radius:999px!important"));
+        assert!(page_guard_script().contains("__aliceCaptureActive"));
+        assert!(page_guard_script().contains("alice-theme"));
         assert!(FIND_SCRIPT.contains("font:100 13px"));
         assert!(FIND_SCRIPT.contains("border-radius:999px"));
         assert!(FIND_SCRIPT.contains("border-radius:50%"));
