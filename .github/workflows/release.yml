@@ -221,18 +221,22 @@ jobs:
         run: |
           set -euo pipefail
           TAG="${GITHUB_REF_NAME}"
-          NOTES="CHANGELOG.md"
+          VERSION="${TAG#v}"
+          NOTES="$(mktemp)"
+          # A release body is capped at 125,000 characters, so publish only the
+          # CHANGELOG section for this version (from its "## <version>" heading
+          # up to the next "## " heading).
+          awk -v prefix="## ${VERSION}" '
+            index($0, prefix) == 1 && (length($0) == length(prefix) || substr($0, length(prefix) + 1, 1) == " ") { on = 1 }
+            on && /^## / && index($0, prefix) != 1 { exit }
+            on { print }
+          ' CHANGELOG.md > "$NOTES"
+          if [ ! -s "$NOTES" ]; then
+            head -c 120000 CHANGELOG.md > "$NOTES" || true
+          fi
           if gh release view "$TAG" --json id >/dev/null 2>&1; then
             gh release upload "$TAG" dist/* --clobber
-            if [ -f "$NOTES" ]; then
-              gh release edit "$TAG" --title "Alice $TAG" --notes-file "$NOTES" --draft=false
-            else
-              gh release edit "$TAG" --draft=false
-            fi
+            gh release edit "$TAG" --title "Alice $TAG" --notes-file "$NOTES" --draft=false
           else
-            if [ -f "$NOTES" ]; then
-              gh release create "$TAG" dist/* --title "Alice $TAG" --notes-file "$NOTES"
-            else
-              gh release create "$TAG" dist/* --title "Alice $TAG" --generate-notes
-            fi
+            gh release create "$TAG" dist/* --title "Alice $TAG" --notes-file "$NOTES"
           fi
