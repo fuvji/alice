@@ -497,6 +497,10 @@ fn fetch_favicon_async(hwnd: HWND, host: String) {
                 unsafe {
                     PostMessageW(hwnd as HWND, WM_APP_ICONS, 0, 0);
                 }
+            } else if let Ok(mut failed) = failed_icons().lock() {
+                // A host with no usable icon is asked for once per session,
+                // not again after every navigation or URL change.
+                failed.insert(host.clone());
             }
             if let Ok(mut set) = PENDING.get_or_init(|| Mutex::new(HashSet::new())).lock() {
                 set.remove(&host);
@@ -504,10 +508,21 @@ fn fetch_favicon_async(hwnd: HWND, host: String) {
         });
 }
 
+/// Hosts whose icon fetch already failed in this session.
+fn failed_icons() -> &'static Mutex<HashSet<String>> {
+    static FAILED: OnceLock<Mutex<HashSet<String>>> = OnceLock::new();
+    FAILED.get_or_init(|| Mutex::new(HashSet::new()))
+}
+
 /// Load one cached site icon into the icon map, or queue a fetch for it.
 fn ensure_favicon(app: &mut App, host: &str, size: i32, missing: &mut Vec<String>) {
     if host.is_empty() || app.favicons.contains_key(host) {
         return;
+    }
+    if let Ok(failed) = failed_icons().lock() {
+        if failed.contains(host) {
+            return;
+        }
     }
     let path = favicon_cache_path(host);
     if path.is_file() {

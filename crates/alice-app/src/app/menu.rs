@@ -732,16 +732,21 @@ unsafe extern "system" fn popup_proc(hwnd: HWND, msg: u32, w: WPARAM, l: LPARAM)
             }
             WM_ACTIVATE => {
                 // Clicking anywhere else deactivates the popup; close without
-                // capturing that click, so it reaches what was clicked.
-                if (w & 0xffff) == 0 {
+                // capturing that click, so it reaches what was clicked. Mark
+                // the dismissal so a click on the Menu button only closes.
+                if (w & 0xffff) == 0 && app.menu.is_some() {
                     close(app, false);
+                    app.popup_dismissed = Some((GetTickCount64(), POPUP_MENU));
                 }
                 DefWindowProcW(hwnd, msg, w, l)
             }
             WM_KILLFOCUS => {
                 // Focus moved to another window: close without taking focus
                 // back from the window the user chose.
-                close(app, false);
+                if app.menu.is_some() {
+                    close(app, false);
+                    app.popup_dismissed = Some((GetTickCount64(), POPUP_MENU));
+                }
                 0
             }
             WM_CLOSE => {

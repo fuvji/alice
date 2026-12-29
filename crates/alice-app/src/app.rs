@@ -453,6 +453,10 @@ struct App {
     edit_press: Option<(i32, i32, i32)>,
     /// Loaded site icons (bookmark bar and tabs) keyed by host.
     favicons: HashMap<String, HICON>,
+    /// Popup that just closed itself because another window was activated:
+    /// tick of the close and popup kind. The next click on that popup's own
+    /// toolbar button is the click that dismissed it and must not reopen it.
+    popup_dismissed: Option<(u64, u8)>,
     check: check::Runtime,
 }
 
@@ -867,6 +871,7 @@ pub fn run() {
             menu_target: context_menu::Target::Page,
             default_zoom: prefs.zoom,
             favicons: HashMap::new(),
+            popup_dismissed: None,
             check: runtime,
         });
 
@@ -5019,8 +5024,8 @@ unsafe fn init_energy(app: &mut App) {
 }
 
 /// Give every descendant process the current energy state (`app.energy`).
-/// Awake clears both bits on the whole tree; rest and moderate set them. With
-/// `announce`, log how many child processes accepted the state.
+/// Awake and moderate set execution-speed throttling only; rest also ignores
+/// timer resolution. With `announce`, log how many child processes accepted it.
 unsafe fn apply_energy_tree(app: &mut App, announce: bool) {
     let state = app.energy;
     let applied = unsafe { set_tree_power_throttling(std::process::id(), state.flags()) };
@@ -5867,6 +5872,39 @@ unsafe fn tool_enabled(app: &App, tool: Tool) -> bool {
     }
 }
 
+/// Popup kinds tracked by `App.popup_dismissed`.
+const POPUP_MENU: u8 = 1;
+const POPUP_DOWNLOADS: u8 = 2;
+/// A popup that closed itself because its window was deactivated swallows the
+/// next click on its own toolbar button within this window (ms). Without
+/// this, the click that dismissed the popup would open it again at once.
+const POPUP_DISMISS_MS: u64 = 600;
+
+/// Pure rule behind `popup_dismiss_swallows`: the mark is for `kind` and is
+/// at most `POPUP_DISMISS_MS` old.
+fn dismiss_swallows(mark: Option<(u64, u8)>, kind: u8, now: u64) -> bool {
+    mark.is_some_and(|(at, closed)| {
+        closed == kind && now.saturating_sub(at) <= POPUP_DISMISS_MS
+    })
+}
+
+#[cfg(test)]
+#[test]
+fn popup_dismiss_mark_swallows_only_its_own_button_once() {
+    assert!(dismiss_swallows(Some((1_000, POPUP_MENU)), POPUP_MENU, 1_400));
+    assert!(!dismiss_swallows(Some((1_000, POPUP_MENU)), POPUP_DOWNLOADS, 1_100));
+    assert!(!dismiss_swallows(Some((1_000, POPUP_MENU)), POPUP_MENU, 1_601));
+    assert!(!dismiss_swallows(None, POPUP_MENU, 1_100));
+}
+
+/// True when the popup of `kind` just closed itself because the user clicked
+/// away, so the click that dismissed it must not reopen the popup. Always
+/// consumes the mark, so an unrelated click never gets swallowed later.
+fn popup_dismiss_swallows(app: &mut App, kind: u8) -> bool {
+    let now = unsafe { GetTickCount64() };
+    dismiss_swallows(app.popup_dismissed.take(), kind, now)
+}
+
 unsafe fn activate_tool(app: &mut App, tool: Tool) {
     if !tool_enabled(app, tool) {
         return;
@@ -5888,13 +5926,20 @@ unsafe fn activate_tool(app: &mut App, tool: Tool) {
         Tool::Star => toggle_bookmark(app),
         Tool::Download => {
             log("download button · clicked");
+            if popup_dismiss_swallows(app, POPUP_DOWNLOADS) {
+                return;
+            }
             if app.downloads_panel.is_some() {
                 downloads_panel::close(app, true);
             } else {
                 downloads_panel::show(app);
             }
         }
-        Tool::Menu => menu::show(app),
+        Tool::Menu => {
+            if !popup_dismiss_swallows(app, POPUP_MENU) {
+                menu::show(app);
+            }
+        }
     }
 }
 

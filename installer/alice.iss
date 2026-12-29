@@ -5,7 +5,7 @@
 
 #define MyAppName "Alice"
 #ifndef MyAppVersion
-#define MyAppVersion "1.2.0"
+#define MyAppVersion "1.3.1"
 #endif
 #define MyAppPublisher "fuvji"
 #define MyAppExeName "Alice.exe"
