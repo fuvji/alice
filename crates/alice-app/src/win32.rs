@@ -344,6 +344,8 @@ unsafe extern "system" {
     pub fn CallWindowProcW(proc_: WNDPROC, hwnd: HWND, msg: u32, w: WPARAM, l: LPARAM) -> LRESULT;
     pub fn SetWindowTextW(hwnd: HWND, text: *const u16) -> i32;
     pub fn GetWindowTextW(hwnd: HWND, buffer: *mut u16, max: i32) -> i32;
+    pub fn GetClassNameW(hwnd: HWND, buffer: *mut u16, max: i32) -> i32;
+    pub fn GetWindowThreadProcessId(hwnd: HWND, pid: *mut u32) -> u32;
     pub fn GetWindowTextLengthW(hwnd: HWND) -> i32;
     pub fn SetFocus(hwnd: HWND) -> HWND;
     pub fn GetFocus() -> HWND;

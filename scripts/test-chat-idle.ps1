@@ -258,16 +258,16 @@ try {
     $checks.Add(@{ Name = "chat tab never reloaded and the socket stayed open"; Ok = ($pageLoadsAfter -eq $pageLoadsBefore -and $events -notmatch "/event\?ws=(closed|error)") })
     $checks.Add(@{ Name = "page counter continued after return"; Ok = ($script:ticks.Count -gt $wakeTicks) })
     $wakeFlags = [PowerTree]::Flags($app.Id)
-    $checks.Add(@{ Name = "returning cleared efficiency mode and kept the chat connected"; Ok = ($woke -and $wakeFlags -eq 0 -and $wakeSeg -match "energy normal" -and $pageLoadsAfter -eq $pageLoadsBefore) })
+    $checks.Add(@{ Name = "returning kept efficiency mode without ignoring timers and kept the chat connected"; Ok = ($woke -and $wakeFlags -eq 1 -and $wakeSeg -match "(?m)^energy efficiency\r?$" -and $pageLoadsAfter -eq $pageLoadsBefore) })
     $kidUntil = [DateTime]::UtcNow.AddSeconds(8)
     $wakeKids = @()
     do {
         $wakeKids = @([PowerTree]::TreeFlags($app.Id))
-        $kidsAwake = ($wakeKids.Count -gt 0) -and (@($wakeKids | Where-Object { $_ -ne 0 }).Count -eq 0)
+        $kidsAwake = ($wakeKids.Count -gt 0) -and (@($wakeKids | Where-Object { $_ -ne 1 }).Count -eq 0)
         if ($kidsAwake) { break }
         Pump 150
     } while ([DateTime]::UtcNow -lt $kidUntil)
-    $checks.Add(@{ Name = "returning returned every WebView2 child process to normal speed"; Ok = ($woke -and $kidsAwake -and $wakeSeg -match "energy tree .* normal") })
+    $checks.Add(@{ Name = "returning kept every WebView2 child process in efficiency mode"; Ok = ($woke -and $kidsAwake -and $wakeSeg -match "energy tree .* efficiency") })
 
     foreach ($check in $checks) {
         if ($check.Ok) { Write-Output ("PASS  " + $check.Name) }

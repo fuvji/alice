@@ -280,10 +280,7 @@ pub(super) unsafe fn show(app: &mut App) {
             return;
         }
         let radius = sc(dpi, RADIUS);
-        let region = CreateRoundRectRgn(0, 0, width + 1, height + 1, radius * 2, radius * 2);
-        if !region.is_null() {
-            SetWindowRgn(hwnd, region, 1);
-        }
+        round_popup(hwnd, width, height, radius);
         let total = app.downloads.len();
         app.downloads_panel = Some(DownloadsPanel {
             hwnd,
@@ -301,7 +298,6 @@ pub(super) unsafe fn show(app: &mut App) {
         ShowWindow(hwnd, SW_SHOW);
         SetForegroundWindow(hwnd);
         SetFocus(hwnd);
-        SetCapture(hwnd);
         log(&format!("downloads panel · shown · {total} entries"));
     }
 }
@@ -311,11 +307,9 @@ pub(super) unsafe fn close(app: &mut App, restore_focus: bool) {
         return;
     };
     unsafe {
-        ReleaseCapture();
         DestroyWindow(panel.hwnd);
-        if restore_focus && !app.hwnd.is_null() && IsWindow(app.hwnd) != 0 {
-            SetForegroundWindow(app.hwnd);
-            SetFocus(app.hwnd);
+        if restore_focus {
+            restore_page_focus(app);
         }
         log("downloads panel · closed");
     }
@@ -739,6 +733,14 @@ unsafe extern "system" fn popup_proc(hwnd: HWND, msg: u32, w: WPARAM, l: LPARAM)
                     _ => {}
                 }
                 0
+            }
+            WM_ACTIVATE => {
+                // Clicking anywhere else deactivates the popup; close without
+                // capturing that click, so it reaches what was clicked.
+                if (w & 0xffff) == 0 {
+                    close(app, false);
+                }
+                DefWindowProcW(hwnd, msg, w, l)
             }
             WM_KILLFOCUS => {
                 // Focus moved to another window: close without taking focus

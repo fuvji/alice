@@ -166,7 +166,7 @@ fn build_rows(app: &App) -> Vec<Option<Row>> {
         })
     };
     let bookmarked = page_is_bookmarked(app);
-    vec![
+    let mut rows = vec![
         row(MENU_NEW_TAB, "New tab", "Ctrl+T", Icon::Plus, None),
         row(MENU_FIND, "Find in page", "Ctrl+F", Icon::Search, None),
         None,
@@ -226,6 +226,7 @@ fn build_rows(app: &App) -> Vec<Option<Row>> {
         ),
         None,
         row(MENU_SETTINGS, "Settings", "", Icon::Settings, None),
+        row(MENU_DEVTOOLS, "Developer tools", "F12", Icon::Code, None),
         row(
             MENU_DEFAULT,
             "Set as default browser",
@@ -233,18 +234,19 @@ fn build_rows(app: &App) -> Vec<Option<Row>> {
             Icon::Globe,
             None,
         ),
-        row(
+    ];
+    // Updates install on their own at launch and during rest; the menu only
+    // offers a restart once a verified update is downloaded.
+    if app.update_ready.is_some() {
+        rows.push(row(
             MENU_UPDATE,
-            if app.update_ready.is_some() {
-                "Install update & restart"
-            } else {
-                "Check for updates"
-            },
+            "Install update & restart",
             "",
             Icon::Reload,
             None,
-        ),
-    ]
+        ));
+    }
+    rows
 }
 
 unsafe fn register_class() -> bool {
@@ -342,10 +344,7 @@ pub(super) unsafe fn show(app: &mut App) {
             return;
         }
         let radius = sc(dpi, RADIUS);
-        let region = CreateRoundRectRgn(0, 0, width + 1, height + 1, radius * 2, radius * 2);
-        if !region.is_null() {
-            SetWindowRgn(hwnd, region, 1);
-        }
+        round_popup(hwnd, width, height, radius);
         app.menu = Some(Menu {
             hwnd,
             rows,
@@ -364,7 +363,6 @@ pub(super) unsafe fn show(app: &mut App) {
         ShowWindow(hwnd, SW_SHOW);
         SetForegroundWindow(hwnd);
         SetFocus(hwnd);
-        SetCapture(hwnd);
     }
 }
 
@@ -373,11 +371,9 @@ unsafe fn close(app: &mut App, restore_focus: bool) {
         return;
     };
     unsafe {
-        ReleaseCapture();
         DestroyWindow(menu.hwnd);
-        if restore_focus && !app.hwnd.is_null() && IsWindow(app.hwnd) != 0 {
-            SetForegroundWindow(app.hwnd);
-            SetFocus(app.hwnd);
+        if restore_focus {
+            restore_page_focus(app);
         }
     }
 }
@@ -733,6 +729,14 @@ unsafe extern "system" fn popup_proc(hwnd: HWND, msg: u32, w: WPARAM, l: LPARAM)
                     _ => {}
                 }
                 0
+            }
+            WM_ACTIVATE => {
+                // Clicking anywhere else deactivates the popup; close without
+                // capturing that click, so it reaches what was clicked.
+                if (w & 0xffff) == 0 {
+                    close(app, false);
+                }
+                DefWindowProcW(hwnd, msg, w, l)
             }
             WM_KILLFOCUS => {
                 // Focus moved to another window: close without taking focus

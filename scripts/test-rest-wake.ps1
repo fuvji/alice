@@ -292,16 +292,16 @@ try {
     $wakeSegment = if ($wakeLog.Length -ge $logOffset) { $wakeLog.Substring($logOffset) } else { $wakeLog }
     $checks.Add(@{ Name = "restore resumed the tab and woke the session"; Ok = ($restored -and $woke -and $wakeSegment -match "tab 1 resumed" -and $wakeSegment -match "session awake") })
     $wakeFlags = [PowerTree]::Flags($app.Id)
-    $checks.Add(@{ Name = "wake returned the process to normal speed"; Ok = ($woke -and $wakeFlags -eq 0 -and $wakeSegment -match "energy normal") })
+    $checks.Add(@{ Name = "wake kept efficiency mode without ignoring timers"; Ok = ($woke -and $wakeFlags -eq 1 -and $wakeSegment -match "(?m)^energy efficiency\r?$") })
     $kidUntil = [DateTime]::UtcNow.AddSeconds(8)
     $wakeKids = @()
     do {
         $wakeKids = @([PowerTree]::TreeFlags($app.Id))
-        $kidsAwake = ($wakeKids.Count -gt 0) -and (@($wakeKids | Where-Object { $_ -ne 0 }).Count -eq 0)
+        $kidsAwake = ($wakeKids.Count -gt 0) -and (@($wakeKids | Where-Object { $_ -ne 1 }).Count -eq 0)
         if ($kidsAwake) { break }
         Receive-Until 150
     } while ([DateTime]::UtcNow -lt $kidUntil)
-    $checks.Add(@{ Name = "wake returned every WebView2 child process to normal speed"; Ok = ($woke -and $kidsAwake -and $wakeSegment -match "energy tree .* normal") })
+    $checks.Add(@{ Name = "wake kept every WebView2 child process in efficiency mode"; Ok = ($woke -and $kidsAwake -and $wakeSegment -match "energy tree .* efficiency") })
 
     # Hold Alice in the foreground for 2.5 continuous seconds. If the desktop
     # steals focus, FocusKeeper takes it back; the hold timer restarts if the

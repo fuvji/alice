@@ -54,6 +54,7 @@ const IID_SETTINGS4: GUID = guid(0xcb56846c, 0x4168, 0x4d53, [0xb0, 0x4f, 0x03, 
 const IID_SETTINGS8: GUID = guid(0x9e6b0e8f, 0x86ad, 0x4e81, [0x81, 0x47, 0xa9, 0xb5, 0xed, 0xb6, 0x86, 0x50]);
 const IID_CORE_8: GUID = guid(0xe9632730, 0x6e1e, 0x43ab, [0xb7, 0xb8, 0x7b, 0x2c, 0x9e, 0x62, 0xe0, 0x94]);
 const IID_CORE_19: GUID = guid(0x6921f954, 0x79b0, 0x437f, [0xa9, 0x97, 0xc8, 0x58, 0x11, 0x89, 0x7c, 0x68]);
+const IID_CORE_18: GUID = guid(0x7a626017, 0x28be, 0x49b2, [0xb8, 0x65, 0x3b, 0xa2, 0xb3, 0x52, 0x2d, 0x90]);
 const IID_CORE_3: GUID = guid(0xa0d6df20, 0x3b92, 0x416d, [0xaa, 0x0c, 0x43, 0x7a, 0x9c, 0x72, 0x78, 0x57]);
 const IID_CORE_13: GUID = guid(0xf75f09a8, 0x667e, 0x4983, [0x88, 0xd6, 0xc8, 0x77, 0x3f, 0x31, 0x5e, 0x84]);
 const IID_PROFILE: GUID = guid(0x79110ad3, 0xcd5d, 0x4373, [0x8b, 0xc3, 0xc6, 0x06, 0x58, 0xf1, 0x7a, 0x5f]);
@@ -101,6 +102,7 @@ pub const EVENT_FRAME_DESTROYED: u32 = 12;
 pub const EVENT_DOWNLOAD_STARTING: u32 = 13;
 pub const EVENT_DOWNLOAD_STATE: u32 = 14;
 pub const EVENT_WEB_MESSAGE: u32 = 15;
+pub const EVENT_EXTERNAL_URI: u32 = 16;
 
 /// WebView2 permission kinds (COREWEBVIEW2_PERMISSION_KIND).
 pub const PERMISSION_MICROPHONE: i32 = 1;
@@ -339,7 +341,7 @@ pub struct CoreVtbl {
     pub get_document_title: unsafe extern "system" fn(*mut c_void, *mut *mut u16) -> Hr,
     pub _add_host_object_to_script: *const c_void,
     pub _remove_host_object_from_script: *const c_void,
-    pub _open_devtools_window: *const c_void,
+    pub open_devtools_window: unsafe extern "system" fn(*mut c_void) -> Hr,
     pub _add_contains_full_screen_element_changed: *const c_void,
     pub _remove_contains_full_screen_element_changed: *const c_void,
     pub _get_contains_full_screen_element: *const c_void,
@@ -1131,13 +1133,14 @@ pub unsafe fn settings_harden(settings: *mut c_void) {
     unsafe {
         // Web messages stay on for internal page links (alice: actions); the
         // host ignores every message from a tab that is not an internal page.
-        // No alert/confirm popups, no status bar, no devtools, no host objects.
-        // The engine context menu is off: pages send the right click to the
-        // host, which draws Alice's rounded menu instead.
+        // No alert/confirm popups, no status bar, no host objects. DevTools
+        // stay enabled for F12 and the menu. The engine context menu is off:
+        // pages send the right click to the host, which draws Alice's rounded
+        // menu instead.
         (vt.put_web_message)(settings, 1);
         (vt.put_script_dialogs)(settings, 0);
         (vt.put_status_bar)(settings, 0);
-        (vt.put_devtools)(settings, 0);
+        (vt.put_devtools)(settings, 1);
         (vt.put_context_menus)(settings, 0);
         (vt.put_host_objects)(settings, 0);
     }
@@ -1690,6 +1693,61 @@ pub unsafe fn core_add_audio_events(
         }
     }
     unsafe { com_release(object) };
+}
+
+/// ICoreWebView2_18::add_LaunchingExternalUriScheme. The handler cancels each
+/// external app launch, so a page cannot start an installed app or cover its
+/// player with WebView2's blocking "open this app?" prompt.
+pub unsafe fn core_add_external_uri_blocker(
+    core: *mut c_void,
+    app: *mut c_void,
+    tag: usize,
+    callback: EventCallback,
+) {
+    let object = unsafe { query_interface(core, &IID_CORE_18) };
+    if object.is_null() {
+        return;
+    }
+    let table = unsafe { *(object as *mut *const *const c_void) };
+    let handler = unsafe { event_handler(app, tag, EVENT_EXTERNAL_URI, callback) };
+    let add: unsafe extern "system" fn(*mut c_void, *mut EventHandler, *mut Token) -> Hr =
+        unsafe { std::mem::transmute(*table.add(117)) };
+    let mut token: Token = 0;
+    unsafe {
+        let _ = add(object, handler, &mut token);
+        com_release(object);
+    }
+}
+
+/// Read the URI and cancel the launch from LaunchingExternalUriScheme args.
+pub unsafe fn external_uri_block(args: *mut c_void) -> String {
+    #[repr(C)]
+    struct ArgsVtbl {
+        query_interface: *const c_void,
+        add_ref: *const c_void,
+        release: *const c_void,
+        get_uri: unsafe extern "system" fn(*mut c_void, *mut *mut u16) -> Hr,
+        get_origin: *const c_void,
+        get_user_initiated: *const c_void,
+        get_cancel: *const c_void,
+        put_cancel: unsafe extern "system" fn(*mut c_void, i32) -> Hr,
+    }
+    let vt = unsafe { vtbl::<ArgsVtbl>(args) };
+    let mut uri = std::ptr::null_mut();
+    unsafe {
+        (vt.get_uri)(args, &mut uri);
+        let text = crate::win32::take_com_string(uri);
+        (vt.put_cancel)(args, 1);
+        text
+    }
+}
+
+/// Open the WebView2 DevTools window of one view.
+pub unsafe fn core_open_devtools(core: *mut c_void) -> Hr {
+    if core.is_null() {
+        return -1;
+    }
+    unsafe { (vtbl::<CoreVtbl>(core).open_devtools_window)(core) }
 }
 
 /// ICoreWebView2_19::put_MemoryUsageTargetLevel. `low` asks the renderer to

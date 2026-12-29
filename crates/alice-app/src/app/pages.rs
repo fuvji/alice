@@ -835,7 +835,7 @@ pub(super) fn internal_page_html(app: &App, page: &str) -> String {
             };
             let body = format!(
                 "<h2>Protection</h2><div class=\"rows\">{}{}{}{}{}{}</div>\
-                 <h2>Browser</h2><div class=\"rows\">{}{}<div class=\"row\"><span class=\"label\">Default browser</span><a class=\"mini\" href=\"alice:settings?action=default\">Set default</a></div><div class=\"row\"><span class=\"copy\"><span class=\"label\">Updates</span>{}</span><a class=\"mini\" href=\"alice:settings?action=update\">Check now</a></div></div>\
+                 <h2>Browser</h2><div class=\"rows\">{}{}<div class=\"row\"><span class=\"label\">Default browser</span><a class=\"mini\" href=\"alice:settings?action=default\">Set default</a></div><div class=\"row\"><span class=\"copy\"><span class=\"label\">Updates</span>{}</span><span class=\"mini\">Auto</span></div></div>\
                  <h2>Session</h2><div class=\"stats\"><div class=\"stat\"><span>Host rules</span><span class=\"v\">{}</span></div><div class=\"stat\"><span>Site rules</span><span class=\"v\">{}</span></div><div class=\"stat\"><span>Blocked</span><span class=\"v\">{}</span></div><div class=\"stat\"><span>Requests</span><span class=\"v\">{}</span></div></div>\
                  <div class=\"actions\"><a class=\"mini\" href=\"alice:settings?clear=cache\">Wipe session cache</a></div>",
                 toggle_row("Block ads & trackers", "block_ads", app.settings.block_ads),

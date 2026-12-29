@@ -95,6 +95,10 @@ const UI_FONT_WEIGHT: i32 = FW_THIN;
 /// Focus loss, restore and minimize also run the governor at once through
 /// their window messages, so rest still starts within about a second.
 const TIMER_IDLE: usize = 1;
+/// Loading bar ticker: runs only while a web page loads or its bar fades.
+const TIMER_LOAD: usize = 3;
+const LOAD_TICK_MS: u32 = 16;
+const LOAD_FADE_MS: u64 = 220;
 const FAST_TICK_MS: u32 = 250;
 const IDLE_TICK_MS: u32 = 1_000;
 const REST_TICK_MS: u32 = 2_000;
@@ -133,9 +137,8 @@ const TAB_MAX: i32 = 176;
 /// Minimum comfortable tab width; narrower space switches to a tab window
 /// with an overflow chip.
 const TAB_MIN: i32 = 36;
-/// An active tab only keeps its close cross when it is this wide; narrower
-/// active tabs show their title and reveal the cross on hover.
-const TAB_CLOSE_MIN: i32 = 64;
+/// A tab shows its site icon (in the close button slot) from this width up.
+const TAB_ICON_MIN: i32 = 44;
 const OVERFLOW: i32 = 30;
 const SETTINGS_VERSION: u32 = 2;
 /// Smallest client width that keeps the compact bar readable.
@@ -184,7 +187,6 @@ const DL_PANEL_CLEAR: usize = 3;
 const DL_PANEL_OPEN: usize = 4;
 const UPDATE_RECHECK_MS: u64 = 6 * 60 * 60 * 1_000;
 const UPDATE_INSTALL_REST_MS: u64 = 4_000;
-const MB_ICONINFORMATION: u32 = 0x0000_0040;
 const MB_ICONWARNING: u32 = 0x0000_0030;
 
 const MENU_NEW_TAB: usize = 101;
@@ -199,7 +201,9 @@ const MENU_SETTINGS: usize = 111;
 const MENU_FIND: usize = 114;
 const MENU_UPDATE: usize = 116;
 const MENU_DEFAULT: usize = 117;
+const MENU_DEVTOOLS: usize = 118;
 const EM_SETMARGINS: u32 = 0xD3;
+const EM_CHARFROMPOS: u32 = 0xD7;
 
 const fn rgb(r: u8, g: u8, b: u8) -> u32 {
     ((b as u32) << 16) | ((g as u32) << 8) | (r as u32)
@@ -258,6 +262,8 @@ struct Tab {
     discarded: bool,
     /// A rebuild request for a released view is in flight.
     rebuilding: bool,
+    /// A top-level web document load is in progress in this tab.
+    loading: bool,
     /// The page is producing audio (ICoreWebView2_8 IsDocumentPlayingAudio).
     audible: bool,
     /// The whole view is muted (ICoreWebView2_8 IsMuted).
@@ -338,6 +344,17 @@ struct DownloadEntry {
     interrupted: bool,
     /// The user opened the file from the Downloads page or panel.
     checked: bool,
+}
+
+/// Loading bar state for the active tab: a thin iris pill on the bottom edge
+/// of the chrome, under the bookmark bar when it shows.
+#[derive(Default)]
+struct Loader {
+    progress: f32,
+    /// Tick when the finish fade ends; 0 while loading or idle.
+    done_at: u64,
+    /// The TAB_LOAD timer is running.
+    running: bool,
 }
 
 struct App {
@@ -429,7 +446,12 @@ struct App {
     menu_target: context_menu::Target,
     /// Zoom that new tabs start at; saved from the zoom controls only.
     default_zoom: f64,
-    /// Loaded bookmark favicons keyed by host.
+    /// Loading bar state of the active tab.
+    loader: Loader,
+    /// Address bar press that may become a drag selection: start x, start y
+    /// and the anchor character index under the press.
+    edit_press: Option<(i32, i32, i32)>,
+    /// Loaded site icons (bookmark bar and tabs) keyed by host.
     favicons: HashMap<String, HICON>,
     check: check::Runtime,
 }
@@ -437,7 +459,6 @@ struct App {
 struct UpdateMessage {
     result: update::CheckResult,
     prepared: Option<Result<PathBuf, String>>,
-    manual: bool,
 }
 
 /// Result posted from the image-save worker thread. `fallback` is the file
@@ -837,6 +858,8 @@ pub fn run() {
             update_retry_after: 0,
             update_ready: None,
             update_status: String::new(),
+            loader: Loader::default(),
+            edit_press: None,
             menu: None,
             downloads_panel: None,
             context_menu: None,
@@ -874,12 +897,13 @@ pub fn run() {
             purge_profile();
         }
         start_engine(&mut app);
+        init_energy(&mut app);
         app.auto_update = check == Check::None
             && std::env::var_os("ALICE_DATA_DIR").is_none()
             && std::env::var_os("ALICE_NO_UPDATE").is_none()
             && update::is_installed_build();
         if app.auto_update {
-            spawn_update_check(&mut app, false);
+            spawn_update_check(&mut app);
         }
 
         let mut msg: MSG = std::mem::zeroed();
@@ -1631,10 +1655,6 @@ unsafe fn apply_settings_command(app: &mut App, index: usize, uri: &str) {
                 register_default_browser();
                 open_default_apps();
             }
-            "update" => {
-                spawn_update_check(app, true);
-                refresh_internal_page(app, index, "alice:settings");
-            }
             "uninstall" => {
                 if uninstall_app() {
                     log("uninstaller started");
@@ -1952,8 +1972,8 @@ unsafe fn handle_menu_command(app: &mut App, command: usize) {
                     return;
                 }
             }
-            spawn_update_check(app, true);
         }
+        MENU_DEVTOOLS => open_devtools(app),
         MENU_ZOOM => zoom_control(app, 0),
         MENU_TOGGLE_ADS => {
             app.settings.block_ads = !app.settings.block_ads;
@@ -2813,14 +2833,12 @@ unsafe fn chrome_layout(app: &App, width: i32) -> ChromeLayout {
     )
 }
 
-fn close_visible(app: &App, hit: &TabHit, active: Option<usize>, hovered: bool) -> bool {
-    if hit.close.right <= hit.close.left || hit.close.bottom <= hit.close.top {
-        return false;
-    }
-    if hovered {
-        return true;
-    }
-    active == Some(hit.id) && (hit.rect.right - hit.rect.left) >= scaled(app, TAB_CLOSE_MIN)
+/// Every tab wide enough for the site icon shows it in the close button slot;
+/// pressing the icon closes the tab, exactly like the previous cross.
+fn close_visible(app: &App, hit: &TabHit, _active: Option<usize>, _hovered: bool) -> bool {
+    hit.close.right > hit.close.left
+        && hit.close.bottom > hit.close.top
+        && hit.rect.right - hit.rect.left >= scaled(app, TAB_ICON_MIN)
 }
 
 unsafe fn layout(app: &mut App) {
@@ -3286,16 +3304,32 @@ unsafe fn paint_chrome(app: &App, dc: HDC) {
             }
         }
         if show_close {
-            icons::draw(
-                dc,
-                Icon::Close,
-                &hit.close,
-                if close_hot || is_active {
-                    TEXT
-                } else {
-                    TEXT_DIM
-                },
-            );
+            // Site icon in the close button slot: press it to close the tab.
+            let host = tab.map(|tab| tab.host.as_str()).unwrap_or("");
+            let favicon = app
+                .favicons
+                .get(host)
+                .copied()
+                .filter(|icon| !icon.is_null());
+            let size = scaled(app, FAVICON);
+            let left = hit.close.left + ((hit.close.right - hit.close.left) - size) / 2;
+            let top = hit.close.top + ((hit.close.bottom - hit.close.top) - size) / 2;
+            let drew = favicon
+                .is_some_and(|icon| icons::draw_hicon_aa(dc, icon, left, top, size, size));
+            if !drew {
+                icons::draw(
+                    dc,
+                    Icon::Globe,
+                    &hit.close,
+                    if close_hot {
+                        TEXT
+                    } else if is_active {
+                        ICON_TEXT
+                    } else {
+                        TEXT_DIM
+                    },
+                );
+            }
         }
     }
 
@@ -3482,6 +3516,48 @@ unsafe fn paint_chrome(app: &App, dc: HDC) {
         }
         SelectObject(dc, old_font);
     }
+
+    // Loading bar: a 3 px iris pill on the bottom edge of the chrome (under
+    // the bookmark bar when shown). It fades into the edge on completion.
+    if app.loader.progress > 0.0 {
+        let bottom = bar_h + books_h;
+        let height = scaled(app, 3).max(2);
+        let full = RECT {
+            left: 0,
+            top: bottom - height,
+            right: client.right,
+            bottom,
+        };
+        let width = ((client.right as f32) * app.loader.progress).round() as i32;
+        if width > 0 {
+            let color = if app.loader.done_at != 0 {
+                let left = app.loader.done_at.saturating_sub(GetTickCount64());
+                let t = (left as f32 / LOAD_FADE_MS as f32).clamp(0.0, 1.0);
+                mix_color(ACCENT, if books_h > 0 { BOOKS_BG } else { BAR }, t)
+            } else {
+                ACCENT
+            };
+            let bar = RECT {
+                right: (full.left + width.max(height)).min(client.right),
+                ..full
+            };
+            if !icons::fill_round_aa(dc, &bar, color, height as f32 / 2.0) {
+                fill_round(dc, &bar, app.brush_accent, height / 2);
+            }
+            // A brighter head makes short loads easy to spot.
+            if width > height * 2 {
+                let head = RECT {
+                    left: bar.right - height,
+                    right: bar.right,
+                    ..full
+                };
+                let bright = mix_color(color, 0xffffff, 0.45);
+                if !icons::fill_round_aa(dc, &head, bright, height as f32 / 2.0) {
+                    fill_round(dc, &head, app.brush_accent, height / 2);
+                }
+            }
+        }
+    }
 }
 
 fn inside(rect: &RECT, x: i32, y: i32) -> bool {
@@ -3545,6 +3621,8 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, w: WPARAM, l: LPARAM) ->
                     let app = app();
                     if w == TIMER_IDLE {
                         idle_tick(app);
+                    } else if w == TIMER_LOAD {
+                        loader_tick(app);
                     } else if w == check::TIMER_CHECK {
                         check::on_tick(app);
                     }
@@ -3558,7 +3636,19 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, w: WPARAM, l: LPARAM) ->
                     // background probe at once. The governor still decides
                     // from the real foreground window, so WebView2 focus
                     // changes cannot bounce Alice in and out of rest.
-                    idle_tick(app());
+                    let app = app();
+                    let activated = (w & 0xffff) != 0;
+                    let was_resting = app.resting;
+                    idle_tick(app);
+                    // Coming back from rest: put focus into the resumed page,
+                    // unless the user was typing in the address bar.
+                    if activated
+                        && was_resting
+                        && GetFocus() != app.edit
+                        && active_index(app).is_some_and(|index| !app.tabs[index].url.is_empty())
+                    {
+                        focus_page(app);
+                    }
                 }
                 result
             }
@@ -4148,6 +4238,7 @@ unsafe fn new_tab_ex(
         sleep_since: None,
         discarded: false,
         rebuilding: false,
+        loading: false,
         audible: false,
         muted: false,
         media_capture: false,
@@ -4621,10 +4712,25 @@ unsafe fn activate_tab(app: &mut App, id: usize) {
     update_star(app);
     update_window_title(app);
     layout(app);
-    if app.tabs[index].url.is_empty() {
+    let empty = app.tabs[index].url.is_empty();
+    let loading = app.tabs[index].loading;
+    if empty {
         // New tabs focus the compact top search bar, not the centre of the
         // page, so typing starts a search at once.
         focus_address(app);
+        loader_reset(app);
+    } else {
+        if loading {
+            loader_start(app);
+        } else {
+            loader_reset(app);
+        }
+        // Hand the keyboard to the new page now, so the first click or key
+        // lands in the page without a priming click on the window.
+        let fg = GetForegroundWindow();
+        if fg == app.hwnd || GetWindow(fg, GW_OWNER) == app.hwnd {
+            focus_page(app);
+        }
     }
     // A newly hidden tab may already hold a call; refresh camera/microphone
     // state now so it is protected before its grace period ends.
@@ -4852,12 +4958,11 @@ fn reset_hidden_sleeps(tabs: &mut [Tab], active: Option<usize>, now: u64) {
     }
 }
 
-/// Process energy state for Windows efficiency mode (EcoQoS). Awake runs at
-/// normal speed. Moderate idle (a chat tab holds a live socket) and full rest
-/// ask Windows for efficiency mode, so the scheduler prefers low-power cores.
-/// Full rest also lets Windows ignore timer-resolution requests; moderate
-/// idle keeps timers untouched, so chat sockets and page timers answer as
-/// before.
+/// Process energy state for Windows efficiency mode (EcoQoS). Efficiency
+/// mode is always on, awake or not, so the scheduler prefers low-power cores
+/// at every moment. Moderate idle (a chat tab holds a live socket) and full
+/// rest keep timers untouched as before; full rest also lets Windows ignore
+/// timer-resolution requests.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Energy {
     Awake,
@@ -4869,8 +4974,7 @@ impl Energy {
     /// `PROCESS_POWER_THROTTLING_STATE.StateMask` for this state.
     fn flags(self) -> u32 {
         match self {
-            Energy::Awake => 0,
-            Energy::Moderate => PROCESS_POWER_THROTTLING_EXECUTION_SPEED,
+            Energy::Awake | Energy::Moderate => PROCESS_POWER_THROTTLING_EXECUTION_SPEED,
             Energy::Rest => {
                 PROCESS_POWER_THROTTLING_EXECUTION_SPEED
                     | PROCESS_POWER_THROTTLING_IGNORE_TIMER_RESOLUTION
@@ -4880,16 +4984,15 @@ impl Energy {
 
     fn label(self) -> &'static str {
         match self {
-            Energy::Awake => "normal",
+            Energy::Awake => "efficiency",
             Energy::Moderate => "efficiency · moderate",
             Energy::Rest => "efficiency · rest",
         }
     }
 }
 
-/// Ask Windows for efficiency mode (EcoQoS) or normal speed, for Alice and
-/// every WebView2 child process. A failed call leaves Alice at normal speed
-/// and logs it once per change.
+/// Ask Windows for the current efficiency mode (EcoQoS) state for Alice and
+/// every WebView2 child process. A failed call logs once per change.
 unsafe fn apply_energy(app: &mut App, state: Energy) {
     if app.energy == state {
         return;
@@ -4903,6 +5006,18 @@ unsafe fn apply_energy(app: &mut App, state: Energy) {
     unsafe { apply_energy_tree(app, true) };
 }
 
+/// Put Alice in efficiency mode at launch. `apply_energy` skips the first
+/// call because the state starts as Awake, so this sets the process and
+/// sweeps the tree once when the engine starts.
+unsafe fn init_energy(app: &mut App) {
+    if set_power_throttling(GetCurrentProcess(), Energy::Awake.flags()) {
+        log("energy efficiency");
+    } else {
+        log("energy mode unavailable");
+    }
+    unsafe { apply_energy_tree(app, true) };
+}
+
 /// Give every descendant process the current energy state (`app.energy`).
 /// Awake clears both bits on the whole tree; rest and moderate set them. With
 /// `announce`, log how many child processes accepted the state.
@@ -4910,17 +5025,9 @@ unsafe fn apply_energy_tree(app: &mut App, announce: bool) {
     let state = app.energy;
     let applied = unsafe { set_tree_power_throttling(std::process::id(), state.flags()) };
     if announce && applied > 0 {
-        let kind = match state {
-            Energy::Awake => "normal",
-            _ => "efficiency",
-        };
-        log(&format!("energy tree · {applied} processes · {kind}"));
+        log(&format!("energy tree · {applied} processes · efficiency"));
     }
-    app.energy_scan_at = if state == Energy::Awake {
-        0
-    } else {
-        GetTickCount64()
-    };
+    app.energy_scan_at = GetTickCount64();
 }
 
 /// Idle timer period for the current governor state. A quiet foreground
@@ -4958,6 +5065,134 @@ unsafe fn sync_idle_timer(app: &mut App) {
     }
 }
 
+/// Bottom strip the loading bar paints into.
+unsafe fn loader_rect(app: &App) -> RECT {
+    let mut client: RECT = std::mem::zeroed();
+    GetClientRect(app.hwnd, &mut client);
+    let bottom = scaled(app, BAR_H) + books_height(app);
+    let height = scaled(app, 3).max(2);
+    RECT {
+        left: 0,
+        top: bottom - height,
+        right: client.right,
+        bottom,
+    }
+}
+
+unsafe fn loader_start(app: &mut App) {
+    if app.loader.done_at != 0 || app.loader.progress <= 0.0 {
+        app.loader.progress = 0.08;
+    }
+    app.loader.done_at = 0;
+    if !app.loader.running {
+        app.loader.running = true;
+        SetTimer(app.hwnd, TIMER_LOAD, LOAD_TICK_MS, ptr::null_mut());
+    }
+    let rect = loader_rect(app);
+    InvalidateRect(app.hwnd, &rect, 0);
+}
+
+unsafe fn loader_finish(app: &mut App) {
+    if app.loader.done_at != 0 || app.loader.progress <= 0.0 {
+        return;
+    }
+    app.loader.progress = 1.0;
+    app.loader.done_at = GetTickCount64() + LOAD_FADE_MS;
+    let rect = loader_rect(app);
+    InvalidateRect(app.hwnd, &rect, 0);
+}
+
+/// Hide the bar at once and stop its timer (rest, empty tab, or a tab switch
+/// to a page that is not loading).
+unsafe fn loader_reset(app: &mut App) {
+    let dirty = app.loader.progress > 0.0 || app.loader.running;
+    app.loader.progress = 0.0;
+    app.loader.done_at = 0;
+    if app.loader.running {
+        app.loader.running = false;
+        KillTimer(app.hwnd, TIMER_LOAD);
+    }
+    if dirty {
+        let rect = loader_rect(app);
+        InvalidateRect(app.hwnd, &rect, 0);
+    }
+}
+
+unsafe fn loader_tick(app: &mut App) {
+    let now = GetTickCount64();
+    if app.loader.done_at != 0 {
+        if now >= app.loader.done_at {
+            app.loader.progress = 0.0;
+            app.loader.done_at = 0;
+            app.loader.running = false;
+            KillTimer(app.hwnd, TIMER_LOAD);
+        }
+    } else {
+        // Ease toward 94% and stall there until the page reports completion.
+        let p = app.loader.progress;
+        let step = ((0.94 - p) * 0.012).max(0.0012);
+        app.loader.progress = (p + step).min(0.94);
+    }
+    let rect = loader_rect(app);
+    InvalidateRect(app.hwnd, &rect, 0);
+}
+
+/// Mix two Alice colors (`0x00BBGGRR` from `rgb`) by `t` in 0..=1.
+fn mix_color(a: u32, b: u32, t: f32) -> u32 {
+    let t = t.clamp(0.0, 1.0);
+    let channel = |shift: u32| {
+        let x = ((a >> shift) & 0xff) as f32;
+        let y = ((b >> shift) & 0xff) as f32;
+        (x + (y - x) * t).round() as u32
+    };
+    (channel(16) << 16) | (channel(8) << 8) | channel(0)
+}
+
+/// Return keyboard focus to the page after a popup command, so the next
+/// click, wheel or key lands on the web content.
+unsafe fn restore_page_focus(app: &App) {
+    if !app.hwnd.is_null() && IsWindow(app.hwnd) != 0 {
+        SetForegroundWindow(app.hwnd);
+    }
+    focus_page(app);
+}
+
+/// Smooth popup corners: DWM rounds the window on Windows 11 with
+/// anti-aliasing. Older Windows falls back to a window region.
+pub(super) unsafe fn round_popup(hwnd: HWND, width: i32, height: i32, radius: i32) {
+    // DWMWA_WINDOW_CORNER_PREFERENCE (33) = DWMWCP_ROUND (2) on Windows 11.
+    // The symbol is looked up at runtime so older Windows builds fall back to
+    // a window region without a load-time dependency.
+    let mut rounded = false;
+    let dwm = wide("dwmapi.dll");
+    let module = GetModuleHandleW(dwm.as_ptr());
+    if !module.is_null() {
+        let address = GetProcAddress(module, b"DwmSetWindowAttribute\0".as_ptr());
+        if !address.is_null() {
+            let set_attribute: unsafe extern "system" fn(HWND, u32, *const c_void, u32) -> i32 =
+                std::mem::transmute(address);
+            let pref: i32 = 2;
+            rounded = set_attribute(hwnd, 33, &pref as *const i32 as *const c_void, 4) >= 0;
+        }
+    }
+    if !rounded {
+        let region = CreateRoundRectRgn(0, 0, width + 1, height + 1, radius * 2, radius * 2);
+        if !region.is_null() {
+            SetWindowRgn(hwnd, region, 1);
+        }
+    }
+}
+
+/// Open the WebView2 Developer Tools window for the active tab.
+unsafe fn open_devtools(app: &App) {
+    let core = active_core(app);
+    if core.is_null() {
+        return;
+    }
+    let hr = webview2::core_open_devtools(core);
+    log(&format!("developer tools · 0x{:08X}", hr as u32));
+}
+
 /// Enter full rest: mark the session asleep, ask Windows for efficiency mode
 /// and slow the governor to one tick per 2 s. The idle tick then hides every
 /// controller, lowers its memory target, suspends each tab through TrySuspend
@@ -4970,6 +5205,8 @@ unsafe fn enter_rest(app: &mut App) {
     app.moderate = false;
     app.rest_trimmed = false;
     app.resting_since = Some(GetTickCount64());
+    // A page that is still loading stops its bar ticker while asleep.
+    unsafe { loader_reset(app) };
     unsafe { apply_energy(app, Energy::Rest) };
     unsafe { sync_idle_timer(app) };
     log("session resting");
@@ -5013,6 +5250,10 @@ unsafe fn wake_rest(app: &mut App) {
         tab.last_active = now;
     }
     reset_hidden_sleeps(&mut app.tabs, active, now);
+    // Resume the loading bar if the active tab was still loading at rest.
+    if active.is_some_and(|index| app.tabs[index].loading) {
+        loader_start(app);
+    }
     log("session awake");
     InvalidateRect(app.hwnd, ptr::null(), 1);
 }
@@ -5043,6 +5284,27 @@ unsafe fn leave_moderate(app: &mut App) {
     log("session awake");
 }
 
+/// True when `fg` is a WebView2 top-level window of this Alice process tree,
+/// such as the Developer Tools window. Other browsers belong to other process
+/// trees and never match.
+unsafe fn webview_window_belongs(fg: HWND) -> bool {
+    if fg.is_null() {
+        return false;
+    }
+    let mut class = [0u16; 32];
+    let len = GetClassNameW(fg, class.as_mut_ptr(), class.len() as i32);
+    if len <= 0 {
+        return false;
+    }
+    let name = String::from_utf16_lossy(&class[..len as usize]);
+    if !name.starts_with("Chrome_WidgetWin") {
+        return false;
+    }
+    let mut pid = 0u32;
+    GetWindowThreadProcessId(fg, &mut pid);
+    pid != 0 && descendant_pids(std::process::id()).contains(&pid)
+}
+
 /// The idle governor. Every tick it:
 /// - keeps hidden tabs on the low memory target and suspends them after the
 ///   grace period (8 s foreground, at once in the background),
@@ -5062,8 +5324,13 @@ unsafe fn idle_tick(app: &mut App) {
     // devices. Owned foreground windows therefore keep Alice awake.
     let fg = GetForegroundWindow();
     let owned_dialog = !fg.is_null() && GetWindow(fg, GW_OWNER) == app.hwnd;
+    // The Developer Tools window is a WebView2 top-level window with no owner.
+    // While it is in front Alice stays awake, so the inspected page keeps
+    // running and never suspends mid-debug.
+    let webview_window = fg != app.hwnd && !owned_dialog && webview_window_belongs(fg);
     let foreground = fg == app.hwnd
         || owned_dialog
+        || webview_window
         || app.menu.is_some()
         || app.downloads_panel.is_some();
     // Isolated check runs and unattended proof scripts hold a foreground-like
@@ -5211,9 +5478,7 @@ unsafe fn idle_tick(app: &mut App) {
             log(&format!("rest trim · {trimmed} processes"));
         }
     }
-    if app.energy != Energy::Awake
-        && now.saturating_sub(app.energy_scan_at) >= ENERGY_RESCAN_MS
-    {
+    if now.saturating_sub(app.energy_scan_at) >= ENERGY_RESCAN_MS {
         unsafe { apply_energy_tree(app, false) };
     }
     unsafe { sync_idle_timer(app) };
@@ -5229,7 +5494,7 @@ unsafe fn idle_update(app: &mut App, now: u64) {
         && app.last_update_check != 0
         && now.saturating_sub(app.last_update_check) >= UPDATE_RECHECK_MS
     {
-        spawn_update_check(app, false);
+        spawn_update_check(app);
     }
     if !app.resting {
         return;
@@ -5303,7 +5568,8 @@ unsafe extern "system" fn on_suspend_result(app_ptr: *mut c_void, tag: usize, ok
 
 /// Check the latest GitHub release on a worker thread so the window never
 /// blocks on the network. Installed builds also download and verify the setup.
-unsafe fn spawn_update_check(app: &mut App, manual: bool) {
+/// The check runs on launch and every six hours; there is no manual button.
+unsafe fn spawn_update_check(app: &mut App) {
     if app.update_checking {
         return;
     }
@@ -5312,9 +5578,7 @@ unsafe fn spawn_update_check(app: &mut App, manual: bool) {
     let dir = app_dir().join("update");
     let prepare = app.auto_update;
     std::thread::spawn(move || {
-        if !manual {
-            std::thread::sleep(std::time::Duration::from_secs(3));
-        }
+        std::thread::sleep(std::time::Duration::from_secs(3));
         if prepare {
             update::write_log(&dir, "checking latest release");
         }
@@ -5333,70 +5597,41 @@ unsafe fn spawn_update_check(app: &mut App, manual: bool) {
             }
             _ => None,
         };
-        let message = Box::new(UpdateMessage {
-            result,
-            prepared,
-            manual,
-        });
+        let message = Box::new(UpdateMessage { result, prepared });
         let raw = Box::into_raw(message);
         PostMessageW(hwnd as HWND, WM_APP_UPDATE, raw as usize, 0);
     });
-}
-
-unsafe fn show_update_notice(app: &App, text: &str) {
-    let text = wide(text);
-    let title = wide("Alice update");
-    unsafe {
-        MessageBoxW(app.hwnd, text.as_ptr(), title.as_ptr(), MB_OK | MB_ICONINFORMATION);
-    }
 }
 
 unsafe fn handle_update_message(app: &mut App, raw: usize) {
     if raw == 0 {
         return;
     }
-    let UpdateMessage {
-        result,
-        prepared,
-        manual,
-    } = *Box::from_raw(raw as *mut UpdateMessage);
+    let UpdateMessage { result, prepared } = *Box::from_raw(raw as *mut UpdateMessage);
     app.update_checking = false;
     app.last_update_check = GetTickCount64();
     log(&format!("update check · {}", result.summary()));
     match result {
         update::CheckResult::UpToDate(version) => {
-            app.update_status = format!("Alice {version} is up to date.");
-            if manual {
-                show_update_notice(app, &app.update_status);
-            }
+            app.update_status = format!("Up to date · {version}");
         }
         update::CheckResult::Available(info) => {
             let version = info.tag.trim_start_matches(['v', 'V']).to_string();
             match prepared {
                 Some(Ok(path)) => {
                     app.update_ready = Some(path);
-                    app.update_status = format!(
-                        "Alice {version} is ready. It installs while Alice rests."
-                    );
+                    app.update_status = format!("Update {version} installs while Alice rests");
                 }
                 Some(Err(error)) => {
                     app.update_status = format!("Update {version} download failed: {error}");
                 }
                 None => {
-                    app.update_status = format!(
-                        "Alice {version} is available at github.com/fuvji/alice/releases/latest."
-                    );
+                    app.update_status = format!("Update {version} available");
                 }
-            }
-            if manual {
-                show_update_notice(app, &app.update_status);
             }
         }
         update::CheckResult::Error(error) => {
             app.update_status = format!("Update check failed: {error}");
-            if manual {
-                show_update_notice(app, &app.update_status);
-            }
         }
     }
     // A background check can finish while Settings is open; re-render it so
@@ -5544,6 +5779,11 @@ unsafe fn handle_shortcut(app: &mut App, key: i32, page_focus: bool) -> bool {
     }
     if key == VK_F5 || (ctrl && key == VK_R) {
         reload_active(app);
+        return true;
+    }
+    // F12 or Ctrl+Shift+I opens WebView2 Developer Tools for the active tab.
+    if key == 0x7B || (ctrl && shift && key == 0x49) {
+        open_devtools(app);
         return true;
     }
     if ctrl && shift && key == VK_T {
@@ -6247,6 +6487,56 @@ unsafe extern "system" fn edit_proc(hwnd: HWND, msg: u32, w: WPARAM, l: LPARAM) 
         {
             wake_rest(app());
         }
+        // A single click in the address bar selects the whole address at
+        // once. Holding the button and dragging then trims the selection
+        // from the clicked character, as in every other browser.
+        if msg == WM_LBUTTONDOWN && !APP.is_null() {
+            let x = (l as u32 & 0xffff) as i16 as i32;
+            let y = ((l as u32 >> 16) & 0xffff) as i16 as i32;
+            if GetFocus() != hwnd {
+                SetFocus(hwnd);
+            }
+            SendMessageW(hwnd, EM_SETSEL, 0, -1);
+            let len = get_text(hwnd).encode_utf16().count() as i32;
+            let hit = SendMessageW(hwnd, EM_CHARFROMPOS, 0, l) as i32;
+            let anchor = if hit < 0 {
+                0
+            } else {
+                (hit & 0xffff).clamp(0, len)
+            };
+            app().edit_press = Some((x, y, anchor));
+            SetCapture(hwnd);
+            return 0;
+        }
+        if msg == WM_MOUSEMOVE && !APP.is_null() {
+            if let Some((start_x, start_y, anchor)) = app().edit_press {
+                if w as u32 & MK_LBUTTON != 0 {
+                    let x = (l as u32 & 0xffff) as i16 as i32;
+                    let y = ((l as u32 >> 16) & 0xffff) as i16 as i32;
+                    if (x - start_x).abs() >= 3 || (y - start_y).abs() >= 3 {
+                        let len = get_text(hwnd).encode_utf16().count() as i32;
+                        let hit = SendMessageW(hwnd, EM_CHARFROMPOS, 0, l) as i32;
+                        if hit >= 0 {
+                            let current = (hit & 0xffff).clamp(0, len);
+                            SendMessageW(
+                                hwnd,
+                                EM_SETSEL,
+                                anchor.min(current) as usize,
+                                anchor.max(current) as isize,
+                            );
+                        }
+                    }
+                }
+                return 0;
+            }
+        }
+        if msg == WM_LBUTTONUP && !APP.is_null() && app().edit_press.take().is_some() {
+            ReleaseCapture();
+            return 0;
+        }
+        if msg == WM_CAPTURECHANGED && !APP.is_null() {
+            app().edit_press = None;
+        }
         if msg == WM_KEYDOWN {
             let key = w as i32;
             if key == VK_RETURN {
@@ -6933,6 +7223,10 @@ unsafe extern "system" fn controller_created(
         // about:blank origin. Other pages are ignored in the handler.
         webview2::core_add_web_message_received(core, app_ptr, tag, on_event);
 
+        // No page may start an external app or raise the engine's blocking
+        // "open this app?" prompt over its own content.
+        webview2::core_add_external_uri_blocker(core, app_ptr, tag, on_event);
+
         // Tab audio state drives the speaker button that toggles mute.
         webview2::core_add_audio_events(core, app_ptr, tag, on_event);
         let keep_muted = app.tabs[index].muted;
@@ -7059,10 +7353,19 @@ unsafe extern "system" fn on_event(
                         // A typed search or link from an internal page moves to
                         // a web page: give it the tab's web zoom.
                         apply_tab_zoom(app, index, &uri);
+                        let web = uri.starts_with("http") || uri.starts_with("file:");
+                        app.tabs[index].loading = web;
                         app.tabs[index].pending_document = uri;
+                        if is_active && web {
+                            loader_start(app);
+                        }
                     }
                     NavPolicy::Rewrite(destination) => {
                         app.tabs[index].set_url(destination.clone());
+                        app.tabs[index].loading = true;
+                        if is_active {
+                            loader_start(app);
+                        }
                         app.tabs[index].pending_document = destination.clone();
                         if is_active {
                             show_address(app, &destination);
@@ -7077,7 +7380,11 @@ unsafe extern "system" fn on_event(
                     }
                     NavPolicy::Block { host, reason } => {
                         app.tabs[index].pending_document.clear();
+                        app.tabs[index].loading = false;
                         webview2::nav_starting_cancel(args, true);
+                        if is_active {
+                            loader_finish(app);
+                        }
                         show_blocked(app, index, &host);
                         log(&format!("blocked document · {host} · {reason:?}"));
                     }
@@ -7114,6 +7421,10 @@ unsafe extern "system" fn on_event(
             }
             webview2::EVENT_NAVIGATION_COMPLETED => {
                 app.tabs[index].pending_document.clear();
+                app.tabs[index].loading = false;
+                if is_active {
+                    loader_finish(app);
+                }
                 update_star(app);
                 check::on_navigation(app, tag);
                 let core = app.tabs[index].core;
@@ -7129,6 +7440,7 @@ unsafe extern "system" fn on_event(
                 let source = webview2::core_source(sender);
                 if !source.is_empty() && source != "about:blank" {
                     app.tabs[index].set_url(source.clone());
+                    bookmark_ui::refresh_tab_icons(app);
                     if is_active {
                         if !app.edit_focused {
                             show_address(app, &source);
@@ -7330,6 +7642,12 @@ unsafe extern "system" fn on_event(
                     }
                 }
             }
+            webview2::EVENT_EXTERNAL_URI => {
+                // Never launch an external app from a page and never show the
+                // engine's blocking "open this app?" prompt over the page.
+                let uri = webview2::external_uri_block(args);
+                log(&format!("blocked external app · {uri}"));
+            }
             _ => {}
         }
     }
@@ -7514,9 +7832,12 @@ mod tests {
         assert_eq!(idle_interval_ms(false, false, true), 250);
         assert_eq!(idle_interval_ms(false, true, true), 1_000);
         assert_eq!(idle_interval_ms(true, false, true), 2_000);
-        // Efficiency mode: moderate idle throttles speed only; full rest also
-        // ignores timer resolution; awake clears both flags.
-        assert_eq!(Energy::Awake.flags(), 0);
+        // Efficiency mode is always on; full rest also ignores timer
+        // resolution.
+        assert_eq!(
+            Energy::Awake.flags(),
+            PROCESS_POWER_THROTTLING_EXECUTION_SPEED
+        );
         assert_eq!(
             Energy::Moderate.flags(),
             PROCESS_POWER_THROTTLING_EXECUTION_SPEED
@@ -7554,6 +7875,7 @@ mod tests {
             sleep_since,
             discarded: false,
             rebuilding: false,
+            loading: false,
             audible: false,
             muted: false,
             media_capture: false,

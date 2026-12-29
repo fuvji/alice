@@ -504,43 +504,72 @@ fn fetch_favicon_async(hwnd: HWND, host: String) {
         });
 }
 
-/// Load cached favicons for the bookmarks bar and fetch any missing hosts.
-/// Called at startup, after a bookmark changes and when a download finishes.
+/// Load one cached site icon into the icon map, or queue a fetch for it.
+fn ensure_favicon(app: &mut App, host: &str, size: i32, missing: &mut Vec<String>) {
+    if host.is_empty() || app.favicons.contains_key(host) {
+        return;
+    }
+    let path = favicon_cache_path(host);
+    if path.is_file() {
+        // The worker accepted the file at 16 and 32 px; fall back to 32 if
+        // this DPI's exact size is rejected, so a usable cache entry is never
+        // deleted and refetched in a loop.
+        let mut icon = load_icon_file(&path, size);
+        if icon.is_null() {
+            icon = load_icon_file(&path, 32);
+        }
+        if !icon.is_null() {
+            app.favicons.insert(host.to_string(), icon);
+            return;
+        }
+        // A corrupt cached file is dropped and fetched again.
+        let _ = fs::remove_file(&path);
+    }
+    if !missing.iter().any(|queued| queued == host) {
+        missing.push(host.to_string());
+    }
+}
+
+/// Load cached favicons for the bookmarks bar and the open tabs, and fetch
+/// any missing hosts. Called at startup, after a bookmark changes and when a
+/// fetch finishes.
 pub(super) fn refresh_favicons(app: &mut App) {
     let size = scaled(app, FAVICON);
     let mut missing: Vec<String> = Vec::new();
-    for bookmark in app.bookmarks.iter().take(24) {
-        let host = url_host(&bookmark.url);
-        if host.is_empty() || app.favicons.contains_key(&host) {
-            continue;
-        }
-        let path = favicon_cache_path(&host);
-        if path.is_file() {
-            // The worker accepted the file at 16 and 32 px; fall back to 32
-            // if this DPI's exact size is rejected, so a usable cache entry
-            // is never deleted and refetched in a loop.
-            let mut icon = load_icon_file(&path, size);
-            if icon.is_null() {
-                icon = load_icon_file(&path, 32);
-            }
-            if !icon.is_null() {
-                app.favicons.insert(host, icon);
-                continue;
-            }
-            // A corrupt cached file is dropped and fetched again.
-            let _ = fs::remove_file(&path);
-            if !missing.contains(&host) {
-                missing.push(host);
-            }
-        } else if !missing.contains(&host) {
-            missing.push(host);
-        }
+    let bookmark_hosts: Vec<String> = app
+        .bookmarks
+        .iter()
+        .take(24)
+        .map(|bookmark| url_host(&bookmark.url))
+        .collect();
+    let tab_hosts: Vec<String> = app.tabs.iter().map(|tab| tab.host.clone()).collect();
+    for host in bookmark_hosts.iter().chain(tab_hosts.iter()) {
+        ensure_favicon(app, host, size, &mut missing);
     }
     for host in missing {
         fetch_favicon_async(app.hwnd, host);
     }
     unsafe {
         InvalidateRect(app.hwnd, ptr::null(), 0);
+    }
+}
+
+/// Load site icons for the hosts of the open tabs after a navigation.
+pub(super) fn refresh_tab_icons(app: &mut App) {
+    let size = scaled(app, FAVICON);
+    let hosts: Vec<String> = app.tabs.iter().map(|tab| tab.host.clone()).collect();
+    let before = app.favicons.len();
+    let mut missing: Vec<String> = Vec::new();
+    for host in &hosts {
+        ensure_favicon(app, host, size, &mut missing);
+    }
+    for host in missing {
+        fetch_favicon_async(app.hwnd, host);
+    }
+    if app.favicons.len() != before {
+        unsafe {
+            InvalidateRect(app.hwnd, ptr::null(), 0);
+        }
     }
 }
 

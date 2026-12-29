@@ -44,6 +44,7 @@ pub enum Icon {
     Paste,
     SelectAll,
     Image,
+    Code,
 }
 
 #[repr(C)]
@@ -733,6 +734,19 @@ unsafe fn paint_shape(
                 point(x(10.6), y(15.1)),
                 point(x(16.2), y(9.4)),
             ]);
+        }
+        Icon::Code => {
+            lines(&[
+                point(x(8.4), y(7.2)),
+                point(x(3.6), y(12.0)),
+                point(x(8.4), y(16.8)),
+            ]);
+            lines(&[
+                point(x(15.6), y(7.2)),
+                point(x(20.4), y(12.0)),
+                point(x(15.6), y(16.8)),
+            ]);
+            line(13.6, 5.2, 10.4, 18.8);
         }
         Icon::Settings => {
             line(4.4, 7.4, 19.6, 7.4);

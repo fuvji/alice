@@ -302,10 +302,7 @@ pub(super) unsafe fn show(
             return;
         }
         let radius = sc(dpi, RADIUS);
-        let region = CreateRoundRectRgn(0, 0, width + 1, height + 1, radius * 2, radius * 2);
-        if !region.is_null() {
-            SetWindowRgn(hwnd, region, 1);
-        }
+        round_popup(hwnd, width, height, radius);
         let has_icons = rows.iter().flatten().any(|row| row.icon.is_some());
         app.menu_target = target;
         app.context_menu = Some(ContextMenu {
@@ -325,7 +322,6 @@ pub(super) unsafe fn show(
         ShowWindow(hwnd, SW_SHOW);
         SetForegroundWindow(hwnd);
         SetFocus(hwnd);
-        SetCapture(hwnd);
     }
 }
 
@@ -334,11 +330,13 @@ pub(super) unsafe fn close(app: &mut App, restore_focus: bool) {
         return;
     };
     unsafe {
-        ReleaseCapture();
         DestroyWindow(menu.hwnd);
-        if restore_focus && !app.hwnd.is_null() && IsWindow(app.hwnd) != 0 {
-            SetForegroundWindow(app.hwnd);
-            SetFocus(app.hwnd);
+        if restore_focus {
+            if app.menu_target == Target::Edit && !app.edit.is_null() && IsWindow(app.edit) != 0 {
+                SetFocus(app.edit);
+            } else {
+                restore_page_focus(app);
+            }
         }
     }
 }
@@ -632,6 +630,14 @@ unsafe extern "system" fn popup_proc(hwnd: HWND, msg: u32, w: WPARAM, l: LPARAM)
                     _ => {}
                 }
                 0
+            }
+            WM_ACTIVATE => {
+                // Clicking anywhere else deactivates the popup; close without
+                // capturing that click, so it reaches what was clicked.
+                if (w & 0xffff) == 0 {
+                    close(app, false);
+                }
+                DefWindowProcW(hwnd, msg, w, l)
             }
             WM_KILLFOCUS => {
                 // Focus moved to another window: close without taking focus
