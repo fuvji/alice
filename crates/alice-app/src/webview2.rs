@@ -1734,10 +1734,32 @@ pub unsafe fn core_add_audio_events(
     unsafe { com_release(object) };
 }
 
-/// ICoreWebView2_18::add_LaunchingExternalUriScheme. The handler cancels each
-/// external app launch, so a page cannot start an installed app or cover its
-/// player with WebView2's blocking "open this app?" prompt.
-pub unsafe fn core_add_external_uri_blocker(
+/// ICoreWebView2LaunchingExternalUriSchemeEventArgs vtable: IUnknown (3),
+/// get_Uri (3), get_InitiatingOrigin (4), get_IsUserInitiated (5),
+/// get_Cancel (6), put_Cancel (7).
+#[repr(C)]
+struct ExternalUriArgsVtbl {
+    query_interface: *const c_void,
+    add_ref: *const c_void,
+    release: *const c_void,
+    get_uri: unsafe extern "system" fn(*mut c_void, *mut *mut u16) -> Hr,
+    get_origin: unsafe extern "system" fn(*mut c_void, *mut *mut u16) -> Hr,
+    get_user_initiated: unsafe extern "system" fn(*mut c_void, *mut i32) -> Hr,
+    get_cancel: *const c_void,
+    put_cancel: unsafe extern "system" fn(*mut c_void, i32) -> Hr,
+}
+
+/// A page-initiated external URI launch reported by WebView2.
+pub struct ExternalUri {
+    pub uri: String,
+    pub origin: String,
+    pub user_initiated: bool,
+}
+
+/// ICoreWebView2_18::add_LaunchingExternalUriScheme. The handler decides each
+/// launch: it cancels the engine launch and its blocking "open this app?"
+/// prompt, then starts the Roblox launcher itself for a Roblox Play link.
+pub unsafe fn core_add_external_uri_handler(
     core: *mut c_void,
     app: *mut c_void,
     tag: usize,
@@ -1758,26 +1780,31 @@ pub unsafe fn core_add_external_uri_blocker(
     }
 }
 
-/// Read the URI and cancel the launch from LaunchingExternalUriScheme args.
-pub unsafe fn external_uri_block(args: *mut c_void) -> String {
-    #[repr(C)]
-    struct ArgsVtbl {
-        query_interface: *const c_void,
-        add_ref: *const c_void,
-        release: *const c_void,
-        get_uri: unsafe extern "system" fn(*mut c_void, *mut *mut u16) -> Hr,
-        get_origin: *const c_void,
-        get_user_initiated: *const c_void,
-        get_cancel: *const c_void,
-        put_cancel: unsafe extern "system" fn(*mut c_void, i32) -> Hr,
-    }
-    let vt = unsafe { vtbl::<ArgsVtbl>(args) };
+/// Read the URI, the initiating origin and the user-gesture flag from
+/// LaunchingExternalUriScheme args.
+pub unsafe fn external_uri_request(args: *mut c_void) -> ExternalUri {
+    let vt = unsafe { vtbl::<ExternalUriArgsVtbl>(args) };
     let mut uri = std::ptr::null_mut();
+    let mut origin = std::ptr::null_mut();
+    let mut user_initiated = 0i32;
     unsafe {
         (vt.get_uri)(args, &mut uri);
-        let text = crate::win32::take_com_string(uri);
+        (vt.get_origin)(args, &mut origin);
+        let _ = (vt.get_user_initiated)(args, &mut user_initiated);
+    }
+    ExternalUri {
+        uri: crate::win32::take_com_string(uri),
+        origin: crate::win32::take_com_string(origin),
+        user_initiated: user_initiated != 0,
+    }
+}
+
+/// Cancel the launch from LaunchingExternalUriScheme args (put_Cancel, slot 7).
+/// The engine then starts no app and shows no dialog.
+pub unsafe fn external_uri_cancel(args: *mut c_void) {
+    let vt = unsafe { vtbl::<ExternalUriArgsVtbl>(args) };
+    unsafe {
         (vt.put_cancel)(args, 1);
-        text
     }
 }
 

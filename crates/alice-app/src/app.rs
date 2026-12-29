@@ -29,6 +29,7 @@ use check::Check;
 mod bookmark_ui;
 mod context_menu;
 mod downloads_panel;
+mod external_app;
 mod image_save;
 mod media_fix;
 mod menu;
@@ -1854,11 +1855,12 @@ unsafe fn on_download_state(app: &mut App, id: usize, state: i32) {
     InvalidateRect(app.hwnd, ptr::null(), 0);
 }
 
-/// Open a folder or file with the system handler.
-fn shell_open(path: &str) {
-    let verb = wide("open");
-    let target = wide(path);
-    unsafe {
+/// Run a Windows shell verb (`open`) on a folder, file or URI. True when the
+/// handler started (`ShellExecuteW` returns a value above 32).
+fn shell_execute(verb: &str, target: &str) -> bool {
+    let verb = wide(verb);
+    let target = wide(target);
+    let result = unsafe {
         ShellExecuteW(
             ptr::null_mut(),
             verb.as_ptr(),
@@ -1866,8 +1868,20 @@ fn shell_open(path: &str) {
             ptr::null(),
             ptr::null(),
             SW_SHOWNORMAL,
-        );
-    }
+        )
+    };
+    result as isize > 32
+}
+
+/// Open a folder or file with the system handler.
+fn shell_open(path: &str) {
+    let _ = shell_execute("open", path);
+}
+
+/// Start the app registered for an external URI scheme (the Roblox launcher
+/// for `roblox:` and `roblox-player:` links).
+fn open_external_app(uri: &str) -> bool {
+    shell_execute("open", uri)
 }
 
 /// Parse a Downloads page or panel query. Page links use `action=folder` and
@@ -7553,9 +7567,10 @@ unsafe extern "system" fn controller_created(
         // about:blank origin. Other pages are ignored in the handler.
         webview2::core_add_web_message_received(core, app_ptr, tag, on_event);
 
-        // No page may start an external app or raise the engine's blocking
-        // "open this app?" prompt over its own content.
-        webview2::core_add_external_uri_blocker(core, app_ptr, tag, on_event);
+        // No page may raise the engine's blocking "open this app?" prompt over
+        // its own content. The handler cancels every launch and starts only
+        // the Roblox launcher for a Roblox Play link (see external_app.rs).
+        webview2::core_add_external_uri_handler(core, app_ptr, tag, on_event);
 
         // Tab audio state drives the speaker button that toggles mute.
         webview2::core_add_audio_events(core, app_ptr, tag, on_event);
@@ -7978,10 +7993,27 @@ unsafe extern "system" fn on_event(
                 }
             }
             webview2::EVENT_EXTERNAL_URI => {
-                // Never launch an external app from a page and never show the
-                // engine's blocking "open this app?" prompt over the page.
-                let uri = webview2::external_uri_block(args);
-                log(&format!("blocked external app · {uri}"));
+                // Cancel the engine launch and its blocking "open this app?"
+                // prompt in every case. A Roblox Play link from a roblox.com
+                // page starts the user's Roblox launcher directly; every other
+                // scheme and origin is blocked.
+                let request = webview2::external_uri_request(args);
+                webview2::external_uri_cancel(args);
+                if external_app::roblox_launch(&request.uri, &request.origin) {
+                    if open_external_app(&request.uri) {
+                        log(&format!(
+                            "launched external app · {} · from {} · user={}",
+                            request.uri, request.origin, request.user_initiated
+                        ));
+                    } else {
+                        log(&format!("external app launch failed · {}", request.uri));
+                    }
+                } else {
+                    log(&format!(
+                        "blocked external app · {} · from {}",
+                        request.uri, request.origin
+                    ));
+                }
             }
             _ => {}
         }

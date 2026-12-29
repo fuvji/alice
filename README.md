@@ -2,7 +2,7 @@
 
 **The quiet browser.** A Rust policy engine plus a native window on Windows, macOS and Linux that upgrades, strips and filters requests before they leave the machine — with smart idle for Discord and chat apps, built-in downloads, no history and a small dark UI. Alice opens maximized, filling the screen.
 
-`alice-core 1.3.2` · codename **Aurora** · Windows · macOS · Linux · [live site](https://fuvji.github.io/alice/)
+`alice-core 1.3.3` · codename **Aurora** · Windows · macOS · Linux · [live site](https://fuvji.github.io/alice/)
 
 ## Previews
 
