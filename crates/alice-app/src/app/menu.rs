@@ -735,8 +735,7 @@ unsafe extern "system" fn popup_proc(hwnd: HWND, msg: u32, w: WPARAM, l: LPARAM)
                 // capturing that click, so it reaches what was clicked. Mark
                 // the dismissal so a click on the Menu button only closes.
                 if (w & 0xffff) == 0 && app.menu.is_some() {
-                    close(app, false);
-                    app.popup_dismissed = Some((GetTickCount64(), POPUP_MENU));
+                    PostMessageW(hwnd, WM_APP_POPUP_DISMISS, 0, 0);
                 }
                 DefWindowProcW(hwnd, msg, w, l)
             }
@@ -744,6 +743,15 @@ unsafe extern "system" fn popup_proc(hwnd: HWND, msg: u32, w: WPARAM, l: LPARAM)
                 // Focus moved to another window: close without taking focus
                 // back from the window the user chose.
                 if app.menu.is_some() {
+                    PostMessageW(hwnd, WM_APP_POPUP_DISMISS, 0, 0);
+                }
+                0
+            }
+            WM_APP_POPUP_DISMISS => {
+                // Close after the activation finished, so the dismissing click
+                // still reaches the page or control that was clicked. If the
+                // menu was activated again in between, keep it open.
+                if app.menu.is_some() && GetForegroundWindow() != hwnd {
                     close(app, false);
                     app.popup_dismissed = Some((GetTickCount64(), POPUP_MENU));
                 }

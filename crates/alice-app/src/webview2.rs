@@ -398,16 +398,16 @@ pub struct WebResourceArgsVtbl {
     pub get_request: unsafe extern "system" fn(*mut c_void, *mut *mut c_void) -> Hr,
     pub get_response: *const c_void,
     pub put_response: unsafe extern "system" fn(*mut c_void, *mut c_void) -> Hr,
-    pub get_deferral: *const c_void,
+    pub get_deferral: unsafe extern "system" fn(*mut c_void, *mut *mut c_void) -> Hr,
 }
 
 #[repr(C)]
 pub struct WebResourceRequestVtbl {
     pub query_interface: *const c_void,
-    pub add_ref: *const c_void,
+    pub add_ref: unsafe extern "system" fn(*mut c_void) -> u32,
     pub release: *const c_void,
     pub get_uri: unsafe extern "system" fn(*mut c_void, *mut *mut u16) -> Hr,
-    pub put_uri: *const c_void,
+    pub put_uri: unsafe extern "system" fn(*mut c_void, *const u16) -> Hr,
     pub get_method: *const c_void,
     pub put_method: *const c_void,
     pub get_content: *const c_void,
@@ -1384,6 +1384,45 @@ pub unsafe fn web_resource_uri(args: *mut c_void) -> String {
         com_release(request);
         text
     }
+}
+
+/// Borrowed request object with one added reference, so a deferred rewrite can
+/// call `web_resource_put_uri` after the event handler returned.
+pub unsafe fn web_resource_request(args: *mut c_void) -> *mut c_void {
+    if args.is_null() {
+        return std::ptr::null_mut();
+    }
+    let mut request = std::ptr::null_mut();
+    unsafe {
+        (vtbl::<WebResourceArgsVtbl>(args).get_request)(args, &mut request);
+        if !request.is_null() {
+            (vtbl::<WebResourceRequestVtbl>(request).add_ref)(request);
+        }
+    }
+    request
+}
+
+/// Deferral (slot 6) that keeps the request open until `deferral_complete`.
+pub unsafe fn web_resource_deferral(args: *mut c_void) -> *mut c_void {
+    let mut deferral = std::ptr::null_mut();
+    if args.is_null() {
+        return deferral;
+    }
+    let hr = unsafe { (vtbl::<WebResourceArgsVtbl>(args).get_deferral)(args, &mut deferral) };
+    if hr < 0 {
+        std::ptr::null_mut()
+    } else {
+        deferral
+    }
+}
+
+/// Rewrite the request URI (request slot 4) before the network sends it.
+pub unsafe fn web_resource_put_uri(request: *mut c_void, uri: &str) -> bool {
+    if request.is_null() {
+        return false;
+    }
+    let wide = crate::win32::wide(uri);
+    unsafe { (vtbl::<WebResourceRequestVtbl>(request).put_uri)(request, wide.as_ptr()) >= 0 }
 }
 
 thread_local! {

@@ -632,17 +632,28 @@ unsafe extern "system" fn popup_proc(hwnd: HWND, msg: u32, w: WPARAM, l: LPARAM)
                 0
             }
             WM_ACTIVATE => {
-                // Clicking anywhere else deactivates the popup; close without
-                // capturing that click, so it reaches what was clicked.
+                // Clicking anywhere else deactivates the popup. Close it after
+                // the activation finishes, so the click that dismissed it is
+                // still delivered to the page or control that was clicked.
                 if (w & 0xffff) == 0 {
-                    close(app, false);
+                    PostMessageW(hwnd, WM_APP_POPUP_DISMISS, 0, 0);
                 }
                 DefWindowProcW(hwnd, msg, w, l)
             }
             WM_KILLFOCUS => {
                 // Focus moved to another window: close without taking focus
                 // back from the window the user chose.
-                close(app, false);
+                PostMessageW(hwnd, WM_APP_POPUP_DISMISS, 0, 0);
+                0
+            }
+            WM_APP_POPUP_DISMISS => {
+                // Destroying a window inside WM_ACTIVATE or WM_KILLFOCUS eats
+                // the click that caused it; the posted message runs after the
+                // activation completed and the click was routed. If the popup
+                // was activated again in between, keep it open.
+                if GetForegroundWindow() != hwnd {
+                    close(app, false);
+                }
                 0
             }
             WM_CLOSE => {

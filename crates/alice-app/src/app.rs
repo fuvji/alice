@@ -30,6 +30,7 @@ mod bookmark_ui;
 mod context_menu;
 mod downloads_panel;
 mod image_save;
+mod media_fix;
 mod menu;
 mod pages;
 mod wallpaper;
@@ -97,6 +98,7 @@ const UI_FONT_WEIGHT: i32 = FW_THIN;
 const TIMER_IDLE: usize = 1;
 /// Loading bar ticker: runs only while a web page loads or its bar fades.
 const TIMER_LOAD: usize = 3;
+const TIMER_DEVTOOLS: usize = 4;
 const LOAD_TICK_MS: u32 = 16;
 const LOAD_FADE_MS: u64 = 220;
 const FAST_TICK_MS: u32 = 250;
@@ -180,6 +182,10 @@ const WM_APP_DOWNLOADS_PANEL: u32 = 0x800F;
 const WM_APP_CONTEXT_MENU: u32 = 0x8010;
 const WM_APP_IMAGE_SAVED: u32 = 0x8011;
 const WM_APP_WALLPAPER: u32 = 0x8012;
+const WM_APP_MEDIA: u32 = 0x8013;
+/// Posted to an owned popup window to close it after the activation that
+/// dismissed it finished, so the click that dismissed it reaches the page.
+const WM_APP_POPUP_DISMISS: u32 = 0x80F0;
 /// Downloads panel actions posted from its popup window.
 const DL_PANEL_SHOW_ALL: usize = 1;
 const DL_PANEL_FOLDER: usize = 2;
@@ -457,6 +463,10 @@ struct App {
     /// tick of the close and popup kind. The next click on that popup's own
     /// toolbar button is the click that dismissed it and must not reopen it.
     popup_dismissed: Option<(u64, u8)>,
+    /// DevTools windows already dressed in Alice's frame and layout.
+    devtools_styled: Vec<isize>,
+    /// Ticks spent looking for a just-opened DevTools window.
+    devtools_tries: u32,
     check: check::Runtime,
 }
 
@@ -478,6 +488,16 @@ struct ImageSaveMessage {
 struct WallpaperMessage {
     url: String,
     result: Result<(u32, u32, PathBuf), String>,
+}
+
+/// Result posted from the Medal link resolver thread: the borrowed request and
+/// its WebView2 deferral plus the H.264 CDN target, when one was found.
+struct MediaResolve {
+    request: usize,
+    deferral: usize,
+    cdn: Option<String>,
+    original: String,
+    ms: u64,
 }
 
 struct TabHit {
@@ -872,6 +892,8 @@ pub fn run() {
             default_zoom: prefs.zoom,
             favicons: HashMap::new(),
             popup_dismissed: None,
+            devtools_styled: Vec::new(),
+            devtools_tries: 0,
             check: runtime,
         });
 
@@ -3628,6 +3650,8 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, w: WPARAM, l: LPARAM) ->
                         idle_tick(app);
                     } else if w == TIMER_LOAD {
                         loader_tick(app);
+                    } else if w == TIMER_DEVTOOLS {
+                        style_devtools_tick(app);
                     } else if w == check::TIMER_CHECK {
                         check::on_tick(app);
                     }
@@ -4057,6 +4081,12 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, w: WPARAM, l: LPARAM) ->
             WM_APP_WALLPAPER => {
                 if !APP.is_null() && w != 0 {
                     handle_wallpaper(app(), w);
+                }
+                0
+            }
+            WM_APP_MEDIA => {
+                if w != 0 {
+                    handle_media_resolve(w);
                 }
                 0
             }
@@ -5188,14 +5218,190 @@ pub(super) unsafe fn round_popup(hwnd: HWND, width: i32, height: i32, radius: i3
     }
 }
 
-/// Open the WebView2 Developer Tools window for the active tab.
-unsafe fn open_devtools(app: &App) {
+/// Open the WebView2 Developer Tools window for the active tab. The engine
+/// creates that window a moment later in its own process, so a short timer
+/// finds it and dresses it in Alice's frame, icon and layout.
+unsafe fn open_devtools(app: &mut App) {
     let core = active_core(app);
     if core.is_null() {
         return;
     }
     let hr = webview2::core_open_devtools(core);
     log(&format!("developer tools · 0x{:08X}", hr as u32));
+    if hr >= 0 {
+        app.devtools_tries = 0;
+        unsafe { SetTimer(app.hwnd, TIMER_DEVTOOLS, 60, ptr::null_mut()) };
+    }
+}
+
+/// Top-level windows of this Alice process tree that are visible DevTools
+/// windows (`Chrome_WidgetWin*` titled `DevTools ...`).
+struct DevtoolsSearch {
+    pids: Vec<u32>,
+    out: Vec<HWND>,
+}
+
+unsafe extern "system" fn collect_devtools(hwnd: HWND, lparam: LPARAM) -> i32 {
+    let search = unsafe { &mut *(lparam as *mut DevtoolsSearch) };
+    if unsafe { IsWindowVisible(hwnd) } == 0 {
+        return 1;
+    }
+    let mut class = [0u16; 32];
+    let len = unsafe { GetClassNameW(hwnd, class.as_mut_ptr(), class.len() as i32) };
+    if len <= 0 {
+        return 1;
+    }
+    let class = String::from_utf16_lossy(&class[..len as usize]);
+    if !class.starts_with("Chrome_WidgetWin") {
+        return 1;
+    }
+    let mut pid = 0u32;
+    unsafe { GetWindowThreadProcessId(hwnd, &mut pid) };
+    if pid == 0 || !search.pids.contains(&pid) {
+        return 1;
+    }
+    let title = unsafe { window_title(hwnd) };
+    if title.starts_with("DevTools") {
+        search.out.push(hwnd);
+    }
+    1
+}
+
+unsafe fn window_title(hwnd: HWND) -> String {
+    let mut buffer = [0u16; 128];
+    let len = unsafe { GetWindowTextW(hwnd, buffer.as_mut_ptr(), buffer.len() as i32) };
+    if len <= 0 {
+        return String::new();
+    }
+    String::from_utf16_lossy(&buffer[..len as usize])
+}
+
+/// One 60 ms step while a DevTools window is opening: style each new window
+/// once, then stop the timer when it appeared or after about two seconds.
+unsafe fn style_devtools_tick(app: &mut App) {
+    let mut search = DevtoolsSearch {
+        pids: unsafe { descendant_pids(std::process::id()) },
+        out: Vec::new(),
+    };
+    unsafe { EnumWindows(collect_devtools, &mut search as *mut DevtoolsSearch as LPARAM) };
+    let found = search.out;
+    app.devtools_styled.retain(|key| found.iter().any(|w| *w as isize == *key));
+    for &hwnd in &found {
+        let key = hwnd as isize;
+        if app.devtools_styled.contains(&key) {
+            continue;
+        }
+        unsafe { style_devtools_window(hwnd) };
+        app.devtools_styled.push(key);
+    }
+    app.devtools_tries += 1;
+    if !found.is_empty() || app.devtools_tries >= 100 {
+        unsafe { KillTimer(app.hwnd, TIMER_DEVTOOLS) };
+    }
+}
+
+/// Visible frame insets of a window: the DWM extended frame bounds minus the
+/// Win32 rectangle, which includes invisible resize borders.
+unsafe fn visible_frame_insets(hwnd: HWND) -> (i32, i32, i32, i32) {
+    unsafe {
+        let name = wide("dwmapi.dll");
+        let module = LoadLibraryW(name.as_ptr());
+        if module.is_null() {
+            return (0, 0, 0, 0);
+        }
+        let symbol = GetProcAddress(module, b"DwmGetWindowAttribute\0".as_ptr());
+        if symbol.is_null() {
+            return (0, 0, 0, 0);
+        }
+        let get: unsafe extern "system" fn(HWND, u32, *mut c_void, u32) -> i32 =
+            std::mem::transmute(symbol);
+        let mut window: RECT = std::mem::zeroed();
+        if GetWindowRect(hwnd, &mut window) == 0 {
+            return (0, 0, 0, 0);
+        }
+        let mut frame: RECT = std::mem::zeroed();
+        // DWMWA_EXTENDED_FRAME_BOUNDS (9) leaves out the invisible borders.
+        if get(
+            hwnd,
+            9,
+            &mut frame as *mut RECT as *mut c_void,
+            std::mem::size_of::<RECT>() as u32,
+        ) < 0
+        {
+            return (0, 0, 0, 0);
+        }
+        (
+            (frame.left - window.left).max(0),
+            (window.right - frame.right).max(0),
+            (frame.top - window.top).max(0),
+            (window.bottom - frame.bottom).max(0),
+        )
+    }
+}
+
+/// Dress a DevTools window like Alice: dark caption in the toolbar colour,
+/// hairline border, rounded corners, the Alice icon and a tall right-aligned
+/// panel on the work area of Alice's monitor with even 12 px margins.
+unsafe fn style_devtools_window(hwnd: HWND) {
+    unsafe { dark_frame(hwnd) };
+    if let Some(path) = ensure_icon() {
+        let (big, small) = window_icon_sizes();
+        let icon_big = unsafe { load_icon(Some(path.as_path()), big) };
+        let icon_small = unsafe { load_icon(Some(path.as_path()), small) };
+        unsafe {
+            if !icon_big.is_null() {
+                SendMessageW(hwnd, WM_SETICON, ICON_BIG, icon_big as isize);
+            }
+            if !icon_small.is_null() {
+                SendMessageW(hwnd, WM_SETICON, ICON_SMALL, icon_small as isize);
+            }
+        }
+    }
+    let monitor = unsafe { MonitorFromWindow(hwnd, MONITOR_DEFAULTTONEAREST) };
+    let mut info: MONITORINFO = unsafe { std::mem::zeroed() };
+    info.cb_size = std::mem::size_of::<MONITORINFO>() as u32;
+    if unsafe { GetMonitorInfoW(monitor, &mut info) } == 0 {
+        return;
+    }
+    let work = info.rc_work;
+    let work_w = (work.right - work.left).max(320);
+    let work_h = (work.bottom - work.top).max(320);
+    // Size the panel on the DevTools window's own monitor and DPI.
+    let dpi = unsafe { GetDpiForWindow(hwnd) }.max(96);
+    let margin = sc(dpi, 12);
+    let width = (work_w * 38 / 100)
+        .clamp(sc(dpi, 640), sc(dpi, 980))
+        .min((work_w - 2 * margin).max(sc(dpi, 320)));
+    let height = (work_h - 2 * margin).max(sc(dpi, 420));
+    let x = work.right - width - margin;
+    let y = work.top + margin;
+    // Win32 rectangles include invisible resize borders; size the visible
+    // frame (DWM extended bounds) so the margins look even on screen.
+    let (inset_left, inset_right, inset_top, inset_bottom) = unsafe { visible_frame_insets(hwnd) };
+    unsafe {
+        if IsZoomed(hwnd) != 0 || IsIconic(hwnd) != 0 {
+            ShowWindow(hwnd, SW_RESTORE);
+        }
+        SetWindowPos(
+            hwnd,
+            ptr::null_mut(),
+            x - inset_left,
+            y - inset_top,
+            width + inset_left + inset_right,
+            height + inset_top + inset_bottom,
+            SWP_NOZORDER | SWP_NOACTIVATE,
+        );
+    }
+    let mut placed: RECT = unsafe { std::mem::zeroed() };
+    unsafe { GetWindowRect(hwnd, &mut placed) };
+    log(&format!(
+        "developer tools · styled · {}x{} at {},{} · {}",
+        placed.right - placed.left,
+        placed.bottom - placed.top,
+        placed.left,
+        placed.top,
+        unsafe { window_title(hwnd) }
+    ));
 }
 
 /// Enter full rest: mark the session asleep, ask Windows for efficiency mode
@@ -5574,6 +5780,85 @@ unsafe extern "system" fn on_suspend_result(app_ptr: *mut c_void, tag: usize, ok
 /// Check the latest GitHub release on a worker thread so the window never
 /// blocks on the network. Installed builds also download and verify the setup.
 /// The check runs on launch and every six hours; there is no manual button.
+/// Point a Discord-proxied Medal video request at Medal's H.264 source. A
+/// cached signed CDN URL is applied at once; otherwise the request waits on a
+/// WebView2 deferral while the worker resolves the origin redirect. On any
+/// failure the request continues to Discord's proxy unchanged.
+unsafe fn rewrite_medal_video(hwnd: HWND, args: *mut c_void, original: String) {
+    if let Some(cdn) = media_fix::cached(&original, media_fix::now_secs()) {
+        let request = webview2::web_resource_request(args);
+        if !request.is_null() {
+            webview2::web_resource_put_uri(request, &cdn);
+            webview2::com_release(request);
+        }
+        return;
+    }
+    let request = webview2::web_resource_request(args);
+    let deferral = webview2::web_resource_deferral(args);
+    if request.is_null() || deferral.is_null() {
+        webview2::com_release(request);
+        webview2::deferral_complete(deferral);
+        webview2::com_release(deferral);
+        return;
+    }
+    let hwnd = hwnd as usize;
+    let request_ptr = request;
+    let deferral_ptr = deferral;
+    let request_addr = request as usize;
+    let deferral_addr = deferral as usize;
+    let spawned = std::thread::Builder::new()
+        .name("alice-media".to_string())
+        .spawn(move || {
+            let started = GetTickCount64();
+            let cdn = update::resolve_redirect(&original)
+                .ok()
+                .filter(|url| media_fix::valid_cdn(url));
+            let ms = GetTickCount64().saturating_sub(started);
+            let message = Box::new(MediaResolve {
+                request: request_addr,
+                deferral: deferral_addr,
+                cdn,
+                original,
+                ms,
+            });
+            let raw = Box::into_raw(message);
+            if PostMessageW(hwnd as HWND, WM_APP_MEDIA, raw as usize, 0) == 0 {
+                // The window is gone (shutdown). Do not touch WebView2 objects
+                // from this thread; drop the message and let shutdown clean up.
+                unsafe { drop(Box::from_raw(raw)) };
+            }
+        });
+    if spawned.is_err() {
+        // The worker could not start: let the request continue unchanged.
+        webview2::deferral_complete(deferral_ptr);
+        webview2::com_release(deferral_ptr);
+        webview2::com_release(request_ptr);
+    }
+}
+
+/// Finish a deferred Medal video request on the window thread: rewrite the URI
+/// to the resolved H.264 source when there is one, then release the request.
+unsafe fn handle_media_resolve(raw: usize) {
+    let message = *Box::from_raw(raw as *mut MediaResolve);
+    let request = message.request as *mut c_void;
+    let deferral = message.deferral as *mut c_void;
+    let mut outcome = "kept proxy";
+    if let Some(cdn) = message.cdn {
+        if webview2::web_resource_put_uri(request, &cdn) {
+            media_fix::remember(&message.original, &cdn, media_fix::now_secs());
+            outcome = "h264 source";
+        }
+    }
+    log(&format!(
+        "discord medal · {outcome} · {} · {} ms",
+        media_fix::clip_id(&message.original),
+        message.ms
+    ));
+    webview2::deferral_complete(deferral);
+    webview2::com_release(deferral);
+    webview2::com_release(request);
+}
+
 unsafe fn spawn_update_check(app: &mut App) {
     if app.update_checking {
         return;
@@ -7461,6 +7746,11 @@ unsafe extern "system" fn on_event(
                     }
                     SubresourcePolicy::Allow(plan) => {
                         webview2::web_resource_shape(args, &plan);
+                        if media_fix::is_discord_top(top) {
+                            if let Some(original) = media_fix::medal_social_url(&uri) {
+                                rewrite_medal_video(app.hwnd, args, original);
+                            }
+                        }
                     }
                 }
             }

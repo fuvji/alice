@@ -415,6 +415,12 @@ unsafe extern "system" {
     pub fn IsIconic(hwnd: HWND) -> i32;
     pub fn MonitorFromWindow(hwnd: HWND, flags: u32) -> HMONITOR;
     pub fn GetMonitorInfoW(monitor: HMONITOR, info: *mut MONITORINFO) -> i32;
+    pub fn EnumWindows(
+        callback: unsafe extern "system" fn(HWND, LPARAM) -> i32,
+        lparam: LPARAM,
+    ) -> i32;
+    pub fn IsWindowVisible(hwnd: HWND) -> i32;
+    pub fn IsZoomed(hwnd: HWND) -> i32;
 }
 
 #[link(name = "gdi32")]

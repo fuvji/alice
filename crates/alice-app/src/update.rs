@@ -264,6 +264,118 @@ pub fn http_get_any(url: &str, referer: &str, limit: usize) -> Result<(Vec<u8>, 
     )
 }
 
+/// Resolve one HTTPS redirect target without following it or reading a body.
+/// Used for Discord's proxied Medal videos: the origin answers with a 307 to
+/// the H.264 MP4 on Medal's CDN. Timeouts are short because a page request
+/// waits for the result. Only an HTTPS `Location` is returned.
+pub fn resolve_redirect(url: &str) -> Result<String, String> {
+    let target = parse_target(url, true)?;
+    let agent = wide(&format!("Alice/{} (Windows)", VERSION));
+    let session = unsafe { WinHttpOpen(agent.as_ptr(), 4, std::ptr::null(), std::ptr::null(), 0) };
+    let session = if session.is_null() {
+        unsafe { WinHttpOpen(agent.as_ptr(), 0, std::ptr::null(), std::ptr::null(), 0) }
+    } else {
+        session
+    };
+    if session.is_null() {
+        return Err("could not open an HTTP session".to_string());
+    }
+    let session = Handle(session);
+    unsafe {
+        WinHttpSetTimeouts(session.0, 3000, 3000, 3000, 5000);
+    }
+    let host_w = wide(&target.host);
+    let connect = Handle(unsafe { WinHttpConnect(session.0, host_w.as_ptr(), target.port, 0) });
+    if connect.0.is_null() {
+        return Err("could not connect".to_string());
+    }
+    let verb = wide("GET");
+    let target_w = wide(&target.path);
+    let request = Handle(unsafe {
+        WinHttpOpenRequest(
+            connect.0,
+            verb.as_ptr(),
+            target_w.as_ptr(),
+            std::ptr::null(),
+            std::ptr::null(),
+            std::ptr::null(),
+            0x0080_0000 | 0x0000_0100,
+        )
+    });
+    if request.0.is_null() {
+        return Err("could not create the request".to_string());
+    }
+    unsafe {
+        // WINHTTP_DISABLE_REDIRECTS (WINHTTP_OPTION_DISABLE_FEATURE = 63).
+        let mut disable: u32 = 2;
+        WinHttpSetOption(
+            request.0,
+            63,
+            &mut disable as *mut u32 as *mut c_void,
+            std::mem::size_of::<u32>() as u32,
+        );
+        let headers = wide(&format!("Accept: */*\r\nUser-Agent: Alice/{VERSION}\r\n"));
+        WinHttpAddRequestHeaders(request.0, headers.as_ptr(), u32::MAX, 0x2000_0000);
+        if WinHttpSendRequest(
+            request.0,
+            std::ptr::null(),
+            0,
+            std::ptr::null_mut(),
+            0,
+            0,
+            0,
+        ) == 0
+        {
+            return Err("could not send the request".to_string());
+        }
+        if WinHttpReceiveResponse(request.0, std::ptr::null_mut()) == 0 {
+            return Err("no response".to_string());
+        }
+    }
+    let mut status: u32 = 0;
+    let mut length = std::mem::size_of::<u32>() as u32;
+    let ok = unsafe {
+        WinHttpQueryHeaders(
+            request.0,
+            0x2000_0013,
+            std::ptr::null(),
+            &mut status as *mut u32 as *mut c_void,
+            &mut length,
+            std::ptr::null_mut(),
+        )
+    };
+    if ok == 0 {
+        return Err("HTTP status unavailable".to_string());
+    }
+    if !matches!(status, 301 | 302 | 303 | 307 | 308) {
+        return Err(format!("HTTP {status}"));
+    }
+    // WINHTTP_QUERY_LOCATION = 33.
+    let mut buffer = [0u16; 1024];
+    let mut size = (buffer.len() * 2) as u32;
+    let got = unsafe {
+        WinHttpQueryHeaders(
+            request.0,
+            33,
+            std::ptr::null(),
+            buffer.as_mut_ptr() as *mut c_void,
+            &mut size,
+            std::ptr::null_mut(),
+        )
+    };
+    if got == 0 {
+        return Err("redirect target missing".to_string());
+    }
+    let units = (size as usize / 2).min(buffer.len());
+    let location = String::from_utf16_lossy(&buffer[..units])
+        .trim_matches(|ch: char| ch == '\0' || ch.is_whitespace())
+        .to_string();
+    if !location.starts_with("https://") {
+        return Err("redirect left HTTPS".to_string());
+    }
+    Ok(location)
+}
+
 /// One WinHTTP GET for every caller: updates, favicon probes and Save image.
 /// A loopback host skips any proxy; other hosts use the system proxy when
 /// there is one and fall back to direct access. Only status 200 is accepted,
