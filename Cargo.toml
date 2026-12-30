@@ -1,9 +1,9 @@
 [workspace]
 resolver = "2"
-members = ["crates/alice-core", "crates/alice-shell", "crates/alice-app"]
+members = ["crates/alice-core", "crates/alice-shell", "crates/alice-app", "crates/alice-icon-resource"]
 
 [workspace.package]
-version = "1.6.0"
+version = "1.6.1"
 edition = "2021"
 license = "LicenseRef-Proprietary"
 authors = ["alice contributors"]
@@ -11,6 +11,7 @@ repository = "https://github.com/fuvji/alice"
 
 [workspace.dependencies]
 alice-core = { path = "crates/alice-core" }
+alice-icon-resource = { path = "crates/alice-icon-resource" }
 
 # The whole point: no runtime, no JIT, no background daemons.
 # Fat LTO + one codegen unit + symbol stripping keeps the shipped binary small.

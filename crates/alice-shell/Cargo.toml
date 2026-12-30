@@ -12,5 +12,8 @@ default-run = "alice"
 name = "alice"
 path = "src/main.rs"
 
+[build-dependencies]
+alice-icon-resource.workspace = true
+
 [dependencies]
 alice-core.workspace = true

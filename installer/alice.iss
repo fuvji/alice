@@ -5,7 +5,7 @@
 
 #define MyAppName "Alice"
 #ifndef MyAppVersion
-#define MyAppVersion "1.6.0"
+#define MyAppVersion "1.6.1"
 #endif
 #define MyAppPublisher "fuvji"
 #define MyAppExeName "Alice.exe"
@@ -69,9 +69,12 @@ Source: "..\LICENSE"; DestDir: "{app}"; Flags: ignoreversion
 Source: "..\README.md"; DestDir: "{app}"; Flags: ignoreversion
 
 [Icons]
-Name: "{group}\Alice"; Filename: "{app}\Alice.exe"; IconFilename: "{app}\alice.ico"; Comment: "Alice - fast, quiet, private"
-Name: "{group}\Uninstall Alice"; Filename: "{uninstallexe}"; IconFilename: "{app}\alice.ico"; Comment: "Remove Alice and its profile data"
-Name: "{userdesktop}\Alice"; Filename: "{app}\Alice.exe"; IconFilename: "{app}\alice.ico"; Comment: "Alice - fast, quiet, private"; Tasks: desktopicon
+; Shortcuts read the icon embedded in Alice.exe, so Start, search, Explorer
+; and the uninstaller all show the same icon without depending on the loose
+; alice.ico file (still installed for older builds and manual use).
+Name: "{group}\Alice"; Filename: "{app}\Alice.exe"; IconFilename: "{app}\Alice.exe"; Comment: "Alice - fast, quiet, private"
+Name: "{group}\Uninstall Alice"; Filename: "{uninstallexe}"; IconFilename: "{app}\Alice.exe"; Comment: "Remove Alice and its profile data"
+Name: "{userdesktop}\Alice"; Filename: "{app}\Alice.exe"; IconFilename: "{app}\Alice.exe"; Comment: "Alice - fast, quiet, private"; Tasks: desktopicon
 
 [Registry]
 Root: HKCU; Subkey: "Software\Microsoft\Windows\CurrentVersion\App Paths\Alice.exe"; ValueType: string; ValueName: ""; ValueData: "{app}\Alice.exe"; Flags: uninsdeletekey

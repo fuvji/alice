@@ -40,7 +40,9 @@ $shortcut = $shell.CreateShortcut($shortcutPath)
 $shortcut.TargetPath = $installed
 $shortcut.WorkingDirectory = $appDir
 $shortcut.Description = "Alice - fast, quiet, private"
-$shortcut.IconLocation = (Join-Path $appDir "alice.ico") + ",0"
+# Icon 0 is the icon embedded in Alice.exe, so Start, search and Explorer
+# read one source and do not depend on the loose alice.ico file.
+$shortcut.IconLocation = $installed + ",0"
 $shortcut.Save()
 
 # Desktop shortcut, so Alice starts from the desktop without a terminal.
@@ -54,7 +56,7 @@ if (-not $NoDesktop) {
         $link.TargetPath = $installed
         $link.WorkingDirectory = $appDir
         $link.Description = "Alice - fast, quiet, private"
-        $link.IconLocation = (Join-Path $appDir "alice.ico") + ",0"
+        $link.IconLocation = $installed + ",0"
         $link.Save()
     }
 }

@@ -6,6 +6,8 @@
 - Windows: Win32 + WebView2 Runtime (Windows 10/11) for `alice-app`; Inno Setup 6 (`ISCC.exe`) only for `Alice-Setup.exe`.
 - macOS/Linux: builds `alice-core` and `alice` (CLI + native window); `alice-app` compiles as a stub.
 
+On x86_64 Windows the build scripts of `alice-app` and `alice-shell` call the build-only crate `alice-icon-resource` to link `runtime/alice.ico` into `Alice.exe` and `alice.exe` (shipped as `alice-cli.exe`) as a real `RT_ICON` + `RT_GROUP_ICON` resource (a small COFF object written by the crate; no `windres` or `rc.exe` is needed). Other targets skip it. After a release build, `"$FREEBUFF_BUN" scripts/test-icon-resource.mjs` (or `node`) checks the embedded frames against `runtime/alice.ico`; `scripts/verify.sh` runs the same harness.
+
 ## Commands
 
 ```bash

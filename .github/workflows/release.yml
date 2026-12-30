@@ -32,6 +32,9 @@ jobs:
       - name: Build release
         run: cargo build --release --workspace
 
+      - name: Icon resource
+        run: node scripts/test-icon-resource.mjs
+
       - name: Engine self-check
         run: .\target\release\alice.exe --self-check
 

@@ -1,0 +1,10 @@
+[package]
+name = "alice-icon-resource"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+authors.workspace = true
+repository.workspace = true
+description = "Build-time Windows icon resource object writer for Alice's executables."
+
+[dependencies]

@@ -11,5 +11,8 @@ description = "Alice native browser window: own toolbar, WebView2 content."
 name = "alice-app"
 path = "src/main.rs"
 
+[build-dependencies]
+alice-icon-resource.workspace = true
+
 [target.'cfg(windows)'.dependencies]
 alice-core.workspace = true
