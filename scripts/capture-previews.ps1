@@ -374,12 +374,69 @@ function Set-Address([IntPtr]$Main, [string]$Text) {
     Start-Sleep -Milliseconds 90
 }
 
+function Ensure-Client([IntPtr]$Main) {
+    # A person on the desktop can maximize or snap the capture window between
+    # steps; put the client area back to the preview size before every click
+    # and shot so coordinates and the saved 1280 x 800 frames stay valid.
+    $r = New-Object PreviewNative+RECT
+    if ([PreviewNative]::GetClientRect($Main, [ref]$r) -and (($r.Right - $r.Left) -ne $width -or ($r.Bottom - $r.Top) -ne $height)) {
+        $null = Set-ClientArea $Main $width $height
+        Pump 250
+    }
+}
+
+function Test-ClientSize([IntPtr]$Main) {
+    $r = New-Object PreviewNative+RECT
+    return ([PreviewNative]::GetClientRect($Main, [ref]$r) -and (($r.Right - $r.Left) -eq $width) -and (($r.Bottom - $r.Top) -eq $height))
+}
+
 function Take([IntPtr]$Main, [int]$ProcessId, [string]$Name) {
-    Park-Cursor
-    if (-not (Focus-Main $Main)) { throw "Alice did not come to the foreground for $Name" }
-    Pump 450
-    if (-not (Test-OurForeground $ProcessId)) { throw "another window took the foreground before $Name" }
-    Save-ClientShot $Main $Name
+    for ($attempt = 0; $attempt -lt 8; $attempt++) {
+        Ensure-Client $Main
+        Park-Cursor
+        if (-not (Focus-Main $Main)) { Start-Sleep -Milliseconds 200; continue }
+        Pump 350
+        if ((Test-ClientSize $Main) -and (Test-OurForeground $ProcessId)) {
+            Save-ClientShot $Main $Name
+            return
+        }
+    }
+    throw "another window took the foreground before $Name"
+}
+
+# Open one owned popup with a real click and save the frame. A person on the
+# desktop can resize or activate the capture window at any moment, so every
+# attempt re-checks the client size and foreground right before saving and
+# retries from a clean click when something moved.
+function Capture-Popup([IntPtr]$Main, [int]$ProcessId, [int]$X, [int]$Y, [string]$Class, [string]$Name, [string]$Label, [switch]$Right, [string]$LogPattern = "") {
+    for ($attempt = 0; $attempt -lt 8; $attempt++) {
+        Ensure-Client $Main
+        if (-not (Focus-Main $Main)) { Start-Sleep -Milliseconds 200; continue }
+        Ensure-Client $Main
+        if (-not (Test-ClientSize $Main)) { continue }
+        Park-Cursor
+        Start-Sleep -Milliseconds 150
+        if (-not (Test-ClientSize $Main) -or [PreviewNative]::GetForegroundWindow() -ne $Main) { continue }
+        Click-Client $Main $X $Y -Right:$Right
+        $popup = Wait-Window $Class $ProcessId 2000
+        if ($popup -eq [IntPtr]::Zero) { continue }
+        Pump 250
+        if ($LogPattern -ne "") {
+            if (-not (Wait-Log $logPath $LogPattern 1 1500)) {
+                Tap-Escape
+                Start-Sleep -Milliseconds 200
+                continue
+            }
+        }
+        Park-Cursor
+        if ((Test-ClientSize $Main) -and (Test-OurForeground $ProcessId)) {
+            Save-ClientShot $Main $Name
+            return
+        }
+        Tap-Escape
+        Start-Sleep -Milliseconds 250
+    }
+    throw "$Label did not capture at ${width}x${height}"
 }
 
 $data = Join-Path $env:TEMP ("alice-preview-data-" + [guid]::NewGuid().ToString("N"))
@@ -436,15 +493,9 @@ try {
     Set-Address $main $journalUrl
     if (-not (Wait-Hit "/journal" 1 12000)) { throw "the journal fixture did not load" }
     Pump 1000
-    if (-not (Focus-Main $main)) { throw "Alice did not come to the foreground" }
-    # The CTA pill spans client x 188..328, y 380..422; right-click its right
+    # The CTA pill spans client x 188..328, y 376..418; right-click its right
     # half to open the rounded link menu at the pointer.
-    Click-Client $main 306 401 -Right
-    $menu = Wait-Window "AliceContextWindow" $app.Id 3000
-    if ($menu -eq [IntPtr]::Zero) { throw "the link context menu did not open" }
-    Pump 250
-    if (-not (Test-OurForeground $app.Id)) { throw "another window took the foreground before browsing.png" }
-    Save-ClientShot $main "browsing.png"
+    Capture-Popup $main $app.Id 306 398 "AliceContextWindow" "browsing.png" "the link context menu" -Right
     Tap-Escape
     Start-Sleep -Milliseconds 250
 
@@ -456,14 +507,7 @@ try {
     if (-not (Wait-Hit "/photo" 1 12000)) { throw "the photo fixture did not load" }
     $null = Wait-Hit "/art/aurora.svg" 1 8000
     Pump 1000
-    if (-not (Focus-Main $main)) { throw "Alice did not come to the foreground" }
-    Click-Client $main 500 330 -Right
-    $pictureMenu = Wait-Window "AliceContextWindow" $app.Id 3000
-    if ($pictureMenu -eq [IntPtr]::Zero) { throw "the image context menu did not open" }
-    if (-not (Wait-Log $logPath "context menu . shown . \d+x233" 1 3000)) { throw "the image menu did not show four image rows" }
-    Pump 250
-    if (-not (Test-OurForeground $app.Id)) { throw "another window took the foreground before picture.png" }
-    Save-ClientShot $main "picture.png"
+    Capture-Popup $main $app.Id 500 330 "AliceContextWindow" "picture.png" "the image context menu" -Right -LogPattern "context menu . shown . \d+x233"
     Tap-Escape
     Start-Sleep -Milliseconds 250
 
@@ -484,24 +528,18 @@ try {
     Set-Address $main $journalUrl
     if (-not (Wait-Hit "/journal" 2 12000)) { throw "the journal fixture did not reload" }
     Pump 1000
-    if (-not (Focus-Main $main)) { throw "Alice did not come to the foreground" }
-
-    # The download button sits directly left of Menu at 96 DPI: width - 51.
-    Click-Client $main ($width - 51) 18
-    $panel = Wait-Window "AliceDownloadsWindow" $app.Id 4000
-    if ($panel -eq [IntPtr]::Zero) { throw "the downloads panel did not open" }
-    Pump 350
-    if (-not (Test-OurForeground $app.Id)) { throw "another window took the foreground before downloads.png" }
-    Save-ClientShot $main "downloads.png"
+    # Each download opens the panel by itself, so it is normally already open
+    # with the three finished files. Keep it (and its focus) when it is; on a
+    # busy desktop another window can steal the foreground, so retry the
+    # toolbar click (only while Alice itself owns the foreground).
+    # Three finished downloads are already listed; the download button sits
+    # directly left of Menu at 96 DPI (width - 51) and opens the panel.
+    Capture-Popup $main $app.Id ($width - 51) 18 "AliceDownloadsWindow" "downloads.png" "the downloads panel"
     Tap-Escape
     Start-Sleep -Milliseconds 300
 
-    Click-Client $main ($width - 20) 18
-    $popup = Wait-Window "AliceMenuWindow" $app.Id 3000
-    if ($popup -eq [IntPtr]::Zero) { throw "the main menu did not open" }
-    Pump 300
-    if (-not (Test-OurForeground $app.Id)) { throw "another window took the foreground before menu.png" }
-    Save-ClientShot $main "menu.png"
+    # Menu sits at the right end of the bar: right padding + half a button.
+    Capture-Popup $main $app.Id ($width - 20) 18 "AliceMenuWindow" "menu.png" "the main menu"
     Tap-Escape
     Start-Sleep -Milliseconds 250
     $completed = $true

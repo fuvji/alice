@@ -146,8 +146,10 @@ pub struct DRAWITEMSTRUCT {
 pub const CS_HREDRAW: u32 = 0x0002;
 pub const CS_VREDRAW: u32 = 0x0001;
 pub const CS_DROPSHADOW: u32 = 0x0002_0000;
+pub const CS_DBLCLKS: u32 = 0x0008;
 pub const WS_OVERLAPPEDWINDOW: u32 = 0x00CF_0000;
 pub const WS_POPUP: u32 = 0x8000_0000;
+pub const WS_EX_NOACTIVATE: u32 = 0x0800_0000;
 pub const WS_EX_TOOLWINDOW: u32 = 0x0000_0080;
 pub const WS_CAPTION: u32 = 0x00C0_0000;
 pub const WS_SYSMENU: u32 = 0x0008_0000;
@@ -167,6 +169,7 @@ pub const BS_OWNERDRAW: u32 = 0x0000_000B;
 pub const BS_FLAT: u32 = 0x0000_8000;
 pub const CW_USEDEFAULT: i32 = 0x8000_0000u32 as i32;
 pub const SW_SHOW: i32 = 5;
+pub const SW_SHOWNOACTIVATE: i32 = 4;
 pub const SW_SHOWMAXIMIZED: i32 = 3;
 pub const SW_MAXIMIZE: i32 = 3;
 pub const SW_HIDE: i32 = 0;
@@ -199,9 +202,11 @@ pub const WM_KEYDOWN: u32 = 0x0100;
 pub const WM_CHAR: u32 = 0x0102;
 pub const WM_LBUTTONDOWN: u32 = 0x0201;
 pub const WM_LBUTTONUP: u32 = 0x0202;
+pub const WM_LBUTTONDBLCLK: u32 = 0x0203;
 pub const WM_RBUTTONDOWN: u32 = 0x0204;
 pub const WM_RBUTTONUP: u32 = 0x0205;
 pub const WM_MOUSEMOVE: u32 = 0x0200;
+pub const WM_MOUSEWHEEL: u32 = 0x020A;
 pub const WM_COPYDATA: u32 = 0x004A;
 pub const WM_CAPTURECHANGED: u32 = 0x0215;
 pub const WM_MOUSELEAVE: u32 = 0x02A3;
@@ -233,6 +238,8 @@ pub const ODS_SELECTED: u32 = 0x0001;
 pub const ODS_DISABLED: u32 = 0x0004;
 pub const DT_CENTER: u32 = 0x0001;
 pub const DT_VCENTER: u32 = 0x0004;
+pub const DT_TOP: u32 = 0x0000;
+pub const DT_BOTTOM: u32 = 0x0008;
 pub const DT_SINGLELINE: u32 = 0x0020;
 pub const DT_LEFT: u32 = 0x0000;
 pub const DT_RIGHT: u32 = 0x0002;
@@ -251,6 +258,8 @@ pub const VK_RETURN: i32 = 0x0D;
 pub const VK_ESCAPE: i32 = 0x1B;
 pub const VK_UP: i32 = 0x26;
 pub const VK_DOWN: i32 = 0x28;
+pub const VK_END: i32 = 0x23;
+pub const VK_HOME: i32 = 0x24;
 pub const VK_SHIFT: i32 = 0x10;
 pub const VK_TAB: i32 = 0x09;
 pub const VK_LEFT: i32 = 0x25;
@@ -284,6 +293,15 @@ pub const S_OK: HRESULT = 0;
 
 pub const MB_OK: u32 = 0x0000;
 pub const MB_ICONERROR: u32 = 0x0010;
+
+#[repr(C)]
+pub struct ICONINFO {
+    pub f_icon: i32,
+    pub x_hotspot: u32,
+    pub y_hotspot: u32,
+    pub hbm_mask: *mut c_void,
+    pub hbm_color: *mut c_void,
+}
 
 #[repr(C)]
 pub struct GUID {
@@ -320,6 +338,7 @@ unsafe extern "system" {
     pub fn DestroyWindow(hwnd: HWND) -> i32;
     pub fn LoadCursorW(instance: HINSTANCE, name: *const u16) -> HCURSOR;
     pub fn DestroyIcon(icon: HICON) -> i32;
+    pub fn CreateIconIndirect(info: *const ICONINFO) -> HICON;
     pub fn CreateIconFromResourceEx(
         bits: *const u8,
         size: u32,
@@ -387,6 +406,7 @@ unsafe extern "system" {
     pub fn GetWindowRect(hwnd: HWND, rect: *mut RECT) -> i32;
     pub fn GetWindow(hwnd: HWND, command: u32) -> HWND;
     pub fn ClientToScreen(hwnd: HWND, point: *mut POINT) -> i32;
+    pub fn ScreenToClient(hwnd: HWND, point: *mut POINT) -> i32;
     pub fn TrackMouseEvent(track: *mut TRACKMOUSEEVENT) -> i32;
     pub fn AdjustWindowRectEx(rect: *mut RECT, style: u32, menu: i32, ex_style: u32) -> i32;
     pub fn IsDialogMessageW(hwnd: HWND, msg: *mut MSG) -> i32;
@@ -433,6 +453,15 @@ unsafe extern "system" {
         callback: unsafe extern "system" fn(HWND, LPARAM) -> i32,
         lparam: LPARAM,
     ) -> i32;
+    pub fn SetWindowsHookExW(
+        id_hook: i32,
+        proc_: *mut c_void,
+        instance: HINSTANCE,
+        thread_id: u32,
+    ) -> *mut c_void;
+    pub fn UnhookWindowsHookEx(hook: *mut c_void) -> i32;
+    pub fn CallNextHookEx(hook: *mut c_void, code: i32, w: WPARAM, l: LPARAM) -> LRESULT;
+    pub fn GetAsyncKeyState(key: i32) -> i16;
     pub fn IsWindowVisible(hwnd: HWND) -> i32;
     pub fn IsZoomed(hwnd: HWND) -> i32;
 }
@@ -475,6 +504,21 @@ unsafe extern "system" {
     pub fn DeleteObject(object: *mut c_void) -> i32;
     pub fn CreateCompatibleDC(dc: HDC) -> HDC;
     pub fn CreateCompatibleBitmap(dc: HDC, width: i32, height: i32) -> *mut c_void;
+    pub fn CreateBitmap(
+        width: i32,
+        height: i32,
+        planes: u32,
+        bit_count: u32,
+        bits: *const c_void,
+    ) -> *mut c_void;
+    pub fn CreateDIBSection(
+        dc: HDC,
+        info: *const c_void,
+        usage: u32,
+        bits: *mut *mut c_void,
+        section: *mut c_void,
+        offset: u32,
+    ) -> *mut c_void;
     pub fn BitBlt(
         dst: HDC,
         x: i32,
@@ -587,6 +631,18 @@ unsafe extern "system" {
     pub fn CoUninitialize();
     pub fn CoTaskMemAlloc(bytes: usize) -> *mut c_void;
     pub fn CoTaskMemFree(ptr: *mut c_void);
+    pub fn CoCreateInstance(
+        clsid: *const c_void,
+        outer: *mut c_void,
+        context: u32,
+        iid: *const c_void,
+        out: *mut *mut c_void,
+    ) -> HRESULT;
+}
+
+#[link(name = "oleaut32")]
+unsafe extern "system" {
+    pub fn SysFreeString(bstr: *mut u16);
 }
 
 pub const COINIT_APARTMENTTHREADED: u32 = 0x2;

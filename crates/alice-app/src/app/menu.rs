@@ -366,7 +366,7 @@ pub(super) unsafe fn show(app: &mut App) {
     }
 }
 
-unsafe fn close(app: &mut App, restore_focus: bool) {
+pub(super) unsafe fn close(app: &mut App, restore_focus: bool) {
     let Some(menu) = app.menu.take() else {
         return;
     };

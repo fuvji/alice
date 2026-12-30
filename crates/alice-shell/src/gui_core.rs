@@ -1137,6 +1137,33 @@ impl Core {
                 fx.push(Effect::SyncChrome);
             }
             _ => {
+                if let Some(value) = arg.strip_prefix("reveal:") {
+                    if let Ok(index) = value.parse::<usize>() {
+                        if let Some(item) = self.downloads.get(index) {
+                            if !item.active {
+                                let folder = std::path::Path::new(&item.path)
+                                    .parent()
+                                    .map(|path| path.to_string_lossy().to_string())
+                                    .unwrap_or_else(|| item.path.clone());
+                                self.downloads_open = false;
+                                fx.push(Effect::OpenExternal(folder));
+                                fx.push(Effect::SyncChrome);
+                            }
+                        }
+                    }
+                    return;
+                }
+                if let Some(value) = arg.strip_prefix("dismiss:") {
+                    if let Ok(index) = value.parse::<usize>() {
+                        if self.downloads.get(index).is_some_and(|item| !item.active) {
+                            self.downloads.remove(index);
+                            self.downloads_open = false;
+                            self.refresh_internal("alice:downloads", fx);
+                            fx.push(Effect::SyncChrome);
+                        }
+                    }
+                    return;
+                }
                 if let Some(value) = arg.strip_prefix("open:") {
                     if let Ok(index) = value.parse::<usize>() {
                         let path = if let Some(item) = self.downloads.get_mut(index) {
@@ -1404,7 +1431,7 @@ impl Core {
                 };
                 // A running transfer is not clickable yet, so it cannot be
                 // opened or checked before the file is complete.
-                let name = if item.active {
+                let name = if item.active || item.interrupted {
                     format!("<span class=\"link\">{}</span>", escape_html(&item.name))
                 } else {
                     format!(
@@ -1412,8 +1439,38 @@ impl Core {
                         escape_html(&item.name)
                     )
                 };
+                let size = fs::metadata(&item.path).ok().map(|meta| meta.len()).unwrap_or(0);
+                let meta = if item.active {
+                    "<span class=\"dl-sub\">In progress</span>".to_string()
+                } else if item.interrupted {
+                    if size > 0 {
+                        format!("<span class=\"dl-sub\">{}</span>", human_size(size))
+                    } else {
+                        String::new()
+                    }
+                } else {
+                    format!("<span class=\"dl-sub\">Done \u{b7} {}</span>", human_size(size))
+                };
+                let bar = if item.active {
+                    "<div class=\"dlbar\"><i></i></div>"
+                } else {
+                    ""
+                };
+                let mut actions = String::new();
+                if !item.active {
+                    if item.interrupted && size == 0 {
+                        // No partial file to show.
+                    } else if std::path::Path::new(&item.path).is_file() {
+                        actions.push_str(&format!(
+                            "<button class=\"mini\" data-cmd=\"dl:reveal:{index}\">Show in folder</button>"
+                        ));
+                    }
+                    actions.push_str(&format!(
+                        "<button class=\"mini\" data-cmd=\"dl:dismiss:{index}\">Dismiss</button>"
+                    ));
+                }
                 list.push_str(&format!(
-                    "<div class=\"item\">{name}{badge}<span class=\"u\">{}</span></div>",
+                    "<div class=\"item dl-item\"><div class=\"dlmain\">{name}{badge}{meta}<span class=\"u\">{}</span>{bar}</div><div class=\"dlacts\">{actions}</div></div>",
                     escape_html(&item.path),
                 ));
             }
@@ -1479,6 +1536,25 @@ impl Core {
 pub struct RecentFile {
     pub name: String,
     pub path: String,
+}
+
+/// Short human-readable file size (B, KB, MB, GB, TB).
+pub fn human_size(bytes: u64) -> String {
+    const UNITS: [&str; 5] = ["B", "KB", "MB", "GB", "TB"];
+    if bytes < 1024 {
+        return format!("{bytes} B");
+    }
+    let mut value = bytes as f64;
+    let mut unit = 0usize;
+    while value >= 1024.0 && unit + 1 < UNITS.len() {
+        value /= 1024.0;
+        unit += 1;
+    }
+    if value >= 100.0 {
+        format!("{value:.0} {}", UNITS[unit])
+    } else {
+        format!("{value:.1} {}", UNITS[unit])
+    }
 }
 
 /// Newest files in the downloads folder, capped at 30.
@@ -1931,12 +2007,13 @@ button{{font:inherit;color:inherit;background:none;border:0;text-align:left;curs
 .item .mini{{flex:none;padding:6px 14px}}
 .dl-state{{flex:none;font-size:11px;letter-spacing:.04em;border-radius:999px;padding:3px 10px;border:1px solid rgba(154,164,255,.28);color:#c7cdff;background:rgba(124,140,255,.12)}}
 .dl-state.active{{color:#fff;background:rgba(124,140,255,.85);border-color:rgba(124,140,255,.95)}}.dl-state.interrupted{{color:#ffd0c4;border-color:rgba(255,154,128,.32);background:rgba(255,120,96,.12)}}
+.dl-item{{align-items:flex-start;gap:12px}}.dlmain{{flex:1;min-width:0;display:flex;flex-direction:column;gap:4px}}.dlacts{{display:flex;gap:6px;flex:none;flex-wrap:wrap;justify-content:flex-end}}.dlmain .link{{flex:none;width:auto;max-width:100%}}.dlmain .u{{max-width:100%}}.dl-sub{{color:#b8bcc9;font-size:12px;font-variant-numeric:tabular-nums}}.dlbar{{position:relative;height:4px;border-radius:999px;background:rgba(255,255,255,.08);overflow:hidden;margin-top:4px}}.dlbar i{{position:absolute;left:0;top:0;bottom:0;width:32%;border-radius:999px;background:#7c8cff;animation:dlslide 1.3s ease-in-out infinite alternate}}@keyframes dlslide{{from{{left:0}}to{{left:68%}}}}
 .editform{{display:flex;flex-wrap:wrap;gap:8px;align-items:center;padding:12px 16px;border-bottom:1px solid rgba(255,255,255,.055);background:rgba(255,255,255,.02)}}
 .editform[hidden]{{display:none}}
 .editform input{{font:inherit;font-size:13px;color:#f4f5f8;background:rgba(255,255,255,.05);border:1px solid rgba(255,255,255,.12);border-radius:999px;padding:7px 12px;min-width:0;flex:1 1 160px}}
 .editform input:focus{{outline:2px solid #9aa4ff;outline-offset:1px}}
 @media (max-width:560px){{.stats{{grid-template-columns:1fr 1fr}}}}
-@media (prefers-reduced-motion:reduce){{*{{transition:none!important;animation:none!important}}}}
+@media (prefers-reduced-motion:reduce){{*{{transition:none!important;animation:none!important}}.dlbar i{{animation:none!important;left:0!important;width:100%!important;opacity:.4}}}}
 </style></head><body><main><div class="brand"><span>{mark}</span><span class="name">Alice</span></div><h1>{title}</h1>{body}</main>
 <script>
 document.addEventListener('click',function(e){{

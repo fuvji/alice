@@ -7,6 +7,7 @@
 
 use std::ffi::c_void;
 use std::ptr;
+use std::sync::Condvar;
 
 use alice_core::{engine, resolve, resolve_with, Resolution};
 
@@ -70,11 +71,15 @@ fn favicon_cache_path(host: &str) -> PathBuf {
     favicon_dir().join(favicon_file_name(host))
 }
 
-/// Candidate favicon URLs for a bookmark host: the root icon first, then the
-/// `www.` host for a bare two-label domain (many sites serve the icon only
-/// there). Subdomains and multi-label suffixes keep one request.
+/// Candidate icon URLs for a host, in quality order: the Apple touch icon
+/// first (usually 120-180 px logo art), then the root favicon and the `www.`
+/// host for a bare two-label domain (many sites serve the icon only there).
+/// Subdomains and multi-label suffixes keep one favicon request.
 pub(super) fn favicon_urls(host: &str) -> Vec<String> {
-    let mut urls = vec![format!("https://{host}/favicon.ico")];
+    let mut urls = vec![
+        format!("https://{host}/apple-touch-icon.png"),
+        format!("https://{host}/favicon.ico"),
+    ];
     let bare_domain = !host.starts_with("www.") && host.split('.').count() == 2;
     if bare_domain {
         urls.push(format!("https://www.{host}/favicon.ico"));
@@ -82,28 +87,39 @@ pub(super) fn favicon_urls(host: &str) -> Vec<String> {
     urls
 }
 
-/// Load a cached icon file; null when Windows rejects it. The ICO frame
-/// nearest the target pixel size (the smallest frame at or above `size`, up
-/// to 256 px) is loaded through `CreateIconFromResourceEx`, so the paint code
-/// can draw it with GDI+ high-quality filtering instead of the low-grade
-/// stretch of `LoadImage`. Falls back to `LoadImage` at `size` when the
-/// container cannot be parsed.
+/// Minimum source frame that already looks crisp at 16 px. Below it the
+/// worker also asks the page head, the manifest and the icon service for
+/// higher-resolution art.
+const GOOD_ICON: u32 = 48;
+
+/// One-time cache migration: icons cached by older builds are usually 16 px
+/// frames. Drop them once so every host fetches the high-resolution art, then
+/// leave a marker so the clean-up never runs again.
+fn prepare_favicon_cache() {
+    static READY: OnceLock<()> = OnceLock::new();
+    READY.get_or_init(|| {
+        let dir = favicon_dir();
+        if dir.join(".v2").is_file() {
+            return;
+        }
+        if let Ok(entries) = fs::read_dir(&dir) {
+            for entry in entries.flatten() {
+                if entry.path().is_file() {
+                    let _ = fs::remove_file(entry.path());
+                }
+            }
+        }
+        if fs::create_dir_all(&dir).is_ok() {
+            let _ = fs::write(dir.join(".v2"), "high-resolution site icons\n");
+        }
+    });
+}
+
+/// Load a cached icon file already scaled to `size` pixels; null when the
+/// file is not a usable icon. The largest ICO frame is box-filtered down with
+/// premultiplied alpha, so the returned HICON is ready for an exact-size blit.
 fn load_icon_file(path: &std::path::Path, size: i32) -> HICON {
-    let best = unsafe { icons::load_icon_best(path, size) };
-    if !best.is_null() {
-        return best;
-    }
-    let wide_path = wide(&path.to_string_lossy());
-    unsafe {
-        LoadImageW(
-            ptr::null_mut(),
-            wide_path.as_ptr(),
-            IMAGE_ICON,
-            size,
-            size,
-            LR_LOADFROMFILE,
-        ) as HICON
-    }
+    unsafe { icons::favicon_icon(path, size) }
 }
 
 /// A complete ICO container: one reserved-zero header, 1–64 directory entries
@@ -294,11 +310,12 @@ pub(super) fn resolve_icon_url(base: &str, href: &str) -> Option<String> {
 }
 
 /// Icon candidates declared by a page head, plus the web app manifest URL.
-/// Mask icons are skipped because LoadImage cannot draw them as a chip icon.
+/// Mask icons and SVG art are skipped (the ICO cache cannot hold them), and
+/// the rest is ordered by the size the page declares so large art wins.
 pub(super) fn parse_icon_links(html: &str, host: &str) -> (Vec<String>, Option<String>) {
     let base = format!("https://{host}/");
     let lower = html.to_ascii_lowercase();
-    let mut icons: Vec<String> = Vec::new();
+    let mut scored: Vec<(u32, String)> = Vec::new();
     let mut manifest: Option<String> = None;
     let mut from = 0usize;
     while let Some(offset) = lower[from..].find("<link") {
@@ -324,9 +341,26 @@ pub(super) fn parse_icon_links(html: &str, host: &str) -> (Vec<String>, Option<S
                             || word == "shortcut"
                     })
                 {
+                    let kind = tag_attr(tag, ltag, "type")
+                        .unwrap_or_default()
+                        .to_ascii_lowercase();
+                    if kind.contains("svg") || is_svg_icon(&href) {
+                        from = end + 1;
+                        continue;
+                    }
                     if let Some(url) = resolve_icon_url(&base, &href) {
-                        if !icons.contains(&url) && icons.len() < 6 {
-                            icons.push(url);
+                        if !scored.iter().any(|(_, seen)| seen == &url) {
+                            let mut score = tag_attr(tag, ltag, "sizes")
+                                .map(|sizes| largest_icon_size(&sizes))
+                                .unwrap_or(0);
+                            if rel.split_whitespace().any(|word| {
+                                word == "apple-touch-icon"
+                                    || word == "apple-touch-icon-precomposed"
+                            }) {
+                                score = score.max(180);
+                            }
+                            // Undeclared sizes fall behind explicitly sized art.
+                            scored.push((if score == 0 { 16 } else { score }, url));
                         }
                     }
                 }
@@ -334,10 +368,52 @@ pub(super) fn parse_icon_links(html: &str, host: &str) -> (Vec<String>, Option<S
         }
         from = end + 1;
     }
+    scored.sort_by(|a, b| b.0.cmp(&a.0));
+    let icons = scored.into_iter().take(6).map(|(_, url)| url).collect();
     (icons, manifest)
 }
 
-/// Icon sources from a web app manifest, resolved against the manifest URL.
+/// Largest `NNxNN` dimension in a `sizes` attribute or manifest icon entry,
+/// capped at 1024. `any` and unparsable text score zero.
+fn largest_icon_size(text: &str) -> u32 {
+    let bytes = text.as_bytes();
+    let mut best = 0u32;
+    let mut at = 0usize;
+    while at < bytes.len() {
+        if !bytes[at].is_ascii_digit() {
+            at += 1;
+            continue;
+        }
+        let start = at;
+        while at < bytes.len() && bytes[at].is_ascii_digit() {
+            at += 1;
+        }
+        if at < bytes.len() && (bytes[at] == b'x' || bytes[at] == b'X') {
+            let width: u32 = text[start..at].parse().unwrap_or(0);
+            let mut next = at + 1;
+            let height_start = next;
+            while next < bytes.len() && bytes[next].is_ascii_digit() {
+                next += 1;
+            }
+            if next > height_start {
+                let height: u32 = text[height_start..next].parse().unwrap_or(0);
+                best = best.max(width.min(height).min(1024));
+                at = next;
+            }
+        }
+    }
+    best
+}
+
+/// True when an icon URL points at SVG art, which the ICO cache cannot hold.
+fn is_svg_icon(href: &str) -> bool {
+    let lower = href.trim().to_ascii_lowercase();
+    let path = lower.split(['?', '#']).next().unwrap_or("");
+    path.ends_with(".svg") || path.ends_with(".svgz")
+}
+
+/// Icon sources from a web app manifest, resolved against the manifest URL and
+/// ordered by declared size (largest first); SVG entries are skipped.
 pub(super) fn manifest_icons(json: &str, manifest_url: &str) -> Vec<String> {
     let Some(key) = json.find("\"icons\"") else {
         return Vec::new();
@@ -368,8 +444,8 @@ pub(super) fn manifest_icons(json: &str, manifest_url: &str) -> Vec<String> {
         }
         scan += 1;
     }
-    let block = &json[start..end];
-    let mut out: Vec<String> = Vec::new();
+    let block = &json[start..end.min(json.len())];
+    let mut scored: Vec<(u32, String)> = Vec::new();
     let mut from = 0usize;
     while let Some(offset) = block[from..].find("\"src\"") {
         let after = from + offset + 5;
@@ -385,19 +461,24 @@ pub(super) fn manifest_icons(json: &str, manifest_url: &str) -> Vec<String> {
             break;
         };
         let src = &value[1..1 + close];
-        if let Some(url) = resolve_icon_url(manifest_url, src) {
-            if !out.contains(&url) && out.len() < 4 {
-                out.push(url);
+        let look = &block[after..block.len().min(after + 240)];
+        if !look.to_ascii_lowercase().contains("svg") && !is_svg_icon(src) {
+            if let Some(url) = resolve_icon_url(manifest_url, src) {
+                if !scored.iter().any(|(_, seen)| seen == &url) {
+                    scored.push((largest_icon_size(look), url));
+                }
             }
         }
         from = after + colon + 1;
     }
-    out
+    scored.sort_by(|a, b| b.0.cmp(&a.0));
+    scored.into_iter().take(4).map(|(_, url)| url).collect()
 }
 
-/// Extra icon candidates from the site's own HTML and manifest. This is the
-/// fallback for hosts with no usable /favicon.ico (Discord and Gemini, for
-/// example, declare PNG icons in their page head).
+/// Extra icon candidates from the site's own HTML and manifest, largest
+/// declared art first. This is the upgrade path for hosts whose root favicon
+/// is only 16 or 32 px (Discord and Gemini, for example, declare PNG icons in
+/// their page head).
 fn page_icon_urls(host: &str) -> Vec<String> {
     let mut urls: Vec<String> = Vec::new();
     let Ok(bytes) = update::http_get_prefix(&format!("https://{host}/"), 256 * 1024) else {
@@ -424,8 +505,19 @@ fn page_icon_urls(host: &str) -> Vec<String> {
     urls
 }
 
-/// Download candidates in order and cache the first usable icon as ICO.
-fn save_icon_from_urls(dir: &std::path::Path, host: &str, urls: &[String]) -> bool {
+/// Largest ICO frame side of a complete container (0 = not an icon).
+fn icon_quality(container: &[u8]) -> u32 {
+    icons::ico_largest_frame(container).map_or(0, |(side, _)| side)
+}
+
+/// Download candidates in order and cache the first usable icon whose source
+/// frame is larger than `floor` pixels. Returns the stored frame size.
+fn save_icon_from_urls(
+    dir: &std::path::Path,
+    host: &str,
+    urls: &[String],
+    floor: u32,
+) -> Option<u32> {
     for url in urls {
         let Some(data) = update::http_get(url, 512 * 1024)
             .ok()
@@ -433,12 +525,16 @@ fn save_icon_from_urls(dir: &std::path::Path, host: &str, urls: &[String]) -> bo
         else {
             continue;
         };
+        let quality = icon_quality(&data);
+        if quality <= floor {
+            continue;
+        }
         let tmp = dir.join(format!("{}.part", favicon_file_name(host)));
         if fs::write(&tmp, &data).is_err() {
             let _ = fs::remove_file(&tmp);
             continue;
         }
-        // A valid container can still hold an image LoadImage rejects. Check
+        // A valid container can still hold an image the loader rejects. Check
         // the sizes the window may ask for here, so the window thread never
         // deletes and refetches the same unusable icon in a loop. A rejected
         // candidate falls through to the next URL.
@@ -452,18 +548,24 @@ fn save_icon_from_urls(dir: &std::path::Path, host: &str, urls: &[String]) -> bo
             }
         });
         if usable && fs::rename(&tmp, favicon_cache_path(host)).is_ok() {
-            return true;
+            return Some(quality);
         }
         let _ = fs::remove_file(&tmp);
     }
-    false
+    None
 }
 
-/// Download one site's favicon in the background, validate the icon and make
-/// sure Windows can load it before caching it under the app data folder. The
-/// root icon is tried first; page head and manifest icons cover sites that
-/// only serve PNG icons, then DuckDuckGo's icon file as a last resort. The
-/// window thread loads the cached file later.
+/// Hosts whose cache file was written since the window thread last looked.
+fn updated_icons() -> &'static Mutex<HashSet<String>> {
+    static UPDATED: OnceLock<Mutex<HashSet<String>>> = OnceLock::new();
+    UPDATED.get_or_init(|| Mutex::new(HashSet::new()))
+}
+
+/// Download one site's icon in the background, validate it and make sure it
+/// decodes before caching it under the app data folder. The Apple touch icon
+/// and the root favicon come first; when the result is still small, page head
+/// and manifest icons are tried for higher-resolution art, then DuckDuckGo's
+/// icon file as a last resort. The window thread loads the cached file later.
 fn fetch_favicon_async(hwnd: HWND, host: String) {
     static PENDING: OnceLock<Mutex<HashSet<String>>> = OnceLock::new();
     {
@@ -478,34 +580,85 @@ fn fetch_favicon_async(hwnd: HWND, host: String) {
     let _ = std::thread::Builder::new()
         .name("alice-favicon".to_string())
         .spawn(move || {
-            let dir = favicon_dir();
-            let mut saved = false;
-            if fs::create_dir_all(&dir).is_ok() {
-                let roots = favicon_urls(&host);
-                if save_icon_from_urls(&dir, &host, &roots) {
-                    saved = true;
-                } else {
-                    let mut candidates = page_icon_urls(&host);
-                    // Last resort for sites that declare no usable icon (for
-                    // example gmail.com, whose root page redirects to a sign-in
-                    // page without icon links): DuckDuckGo's public icon file.
-                    candidates.push(format!("https://icons.duckduckgo.com/ip3/{host}.ico"));
-                    saved = save_icon_from_urls(&dir, &host, &candidates);
-                }
-            }
-            if saved {
-                unsafe {
-                    PostMessageW(hwnd as HWND, WM_APP_ICONS, 0, 0);
-                }
-            } else if let Ok(mut failed) = failed_icons().lock() {
-                // A host with no usable icon is asked for once per session,
-                // not again after every navigation or URL change.
-                failed.insert(host.clone());
+            // Network work waits for a slot, so a fresh cache with many
+            // bookmarks and tabs does not start every fetch at once.
+            if let Some(_slot) = FaviconSlot::acquire() {
+                fetch_favicon_now(hwnd as HWND, &host);
             }
             if let Ok(mut set) = PENDING.get_or_init(|| Mutex::new(HashSet::new())).lock() {
                 set.remove(&host);
             }
         });
+}
+
+/// At most this many `alice-favicon` workers run network work at once.
+const MAX_FAVICON_WORKERS: usize = 4;
+
+fn favicon_slots() -> &'static (Mutex<usize>, Condvar) {
+    static SLOTS: OnceLock<(Mutex<usize>, Condvar)> = OnceLock::new();
+    SLOTS.get_or_init(|| (Mutex::new(0), Condvar::new()))
+}
+
+/// One occupied favicon worker slot, released on drop.
+struct FaviconSlot;
+
+impl FaviconSlot {
+    fn acquire() -> Option<FaviconSlot> {
+        let (lock, ready) = favicon_slots();
+        let mut active = lock.lock().ok()?;
+        while *active >= MAX_FAVICON_WORKERS {
+            active = ready.wait(active).ok()?;
+        }
+        *active += 1;
+        Some(FaviconSlot)
+    }
+}
+
+impl Drop for FaviconSlot {
+    fn drop(&mut self) {
+        let (lock, ready) = favicon_slots();
+        if let Ok(mut active) = lock.lock() {
+            *active = active.saturating_sub(1);
+        }
+        ready.notify_one();
+    }
+}
+
+/// Network work of one icon fetch: Apple touch icon and root favicon first,
+/// then the page head and manifest, and DuckDuckGo's icon file only when the
+/// site gave nothing at 32 px or larger. Runs on an `alice-favicon` worker.
+fn fetch_favicon_now(hwnd: HWND, host: &str) {
+    let dir = favicon_dir();
+    let mut saved: Option<u32> = None;
+    if fs::create_dir_all(&dir).is_ok() {
+        saved = save_icon_from_urls(&dir, host, &favicon_urls(host), 0);
+        if saved.map_or(true, |quality| quality < GOOD_ICON) {
+            let floor = saved.unwrap_or(0);
+            let mut candidates = page_icon_urls(host);
+            candidates.retain(|url| !url.ends_with("/favicon.ico"));
+            // Last resort for sites that declare no usable icon (for example
+            // gmail.com, whose root page redirects to a sign-in page without
+            // icon links): DuckDuckGo's public icon file.
+            if floor < 32 {
+                candidates.push(format!("https://icons.duckduckgo.com/ip3/{host}.ico"));
+            }
+            if let Some(quality) = save_icon_from_urls(&dir, host, &candidates, floor) {
+                saved = Some(quality);
+            }
+        }
+    }
+    if saved.is_some() {
+        if let Ok(mut set) = updated_icons().lock() {
+            set.insert(host.to_string());
+        }
+        unsafe {
+            PostMessageW(hwnd, WM_APP_ICONS, 0, 0);
+        }
+    } else if let Ok(mut failed) = failed_icons().lock() {
+        // A host with no usable icon is asked for once per session,
+        // not again after every navigation or URL change.
+        failed.insert(host.to_string());
+    }
 }
 
 /// Hosts whose icon fetch already failed in this session.
@@ -515,13 +668,27 @@ fn failed_icons() -> &'static Mutex<HashSet<String>> {
 }
 
 /// Load one cached site icon into the icon map, or queue a fetch for it.
-fn ensure_favicon(app: &mut App, host: &str, size: i32, missing: &mut Vec<String>) {
-    if host.is_empty() || app.favicons.contains_key(host) {
-        return;
+/// Returns true when the icon map changed. A host whose fresh cache file was
+/// just written reloads even when it already had a (smaller) icon.
+fn ensure_favicon(app: &mut App, host: &str, size: i32, missing: &mut Vec<String>) -> bool {
+    if host.is_empty() {
+        return false;
+    }
+    if let Ok(mut updated) = updated_icons().lock() {
+        if updated.remove(host) {
+            if let Some(old) = app.favicons.remove(host) {
+                if !old.is_null() {
+                    unsafe { DestroyIcon(old) };
+                }
+            }
+        }
+    }
+    if app.favicons.contains_key(host) {
+        return false;
     }
     if let Ok(failed) = failed_icons().lock() {
         if failed.contains(host) {
-            return;
+            return false;
         }
     }
     let path = favicon_cache_path(host);
@@ -535,7 +702,7 @@ fn ensure_favicon(app: &mut App, host: &str, size: i32, missing: &mut Vec<String
         }
         if !icon.is_null() {
             app.favicons.insert(host.to_string(), icon);
-            return;
+            return true;
         }
         // A corrupt cached file is dropped and fetched again.
         let _ = fs::remove_file(&path);
@@ -543,12 +710,14 @@ fn ensure_favicon(app: &mut App, host: &str, size: i32, missing: &mut Vec<String
     if !missing.iter().any(|queued| queued == host) {
         missing.push(host.to_string());
     }
+    false
 }
 
 /// Load cached favicons for the bookmarks bar and the open tabs, and fetch
 /// any missing hosts. Called at startup, after a bookmark changes and when a
 /// fetch finishes.
 pub(super) fn refresh_favicons(app: &mut App) {
+    prepare_favicon_cache();
     let size = scaled(app, FAVICON);
     let mut missing: Vec<String> = Vec::new();
     let bookmark_hosts: Vec<String> = app
@@ -571,17 +740,18 @@ pub(super) fn refresh_favicons(app: &mut App) {
 
 /// Load site icons for the hosts of the open tabs after a navigation.
 pub(super) fn refresh_tab_icons(app: &mut App) {
+    prepare_favicon_cache();
     let size = scaled(app, FAVICON);
     let hosts: Vec<String> = app.tabs.iter().map(|tab| tab.host.clone()).collect();
-    let before = app.favicons.len();
+    let mut changed = false;
     let mut missing: Vec<String> = Vec::new();
     for host in &hosts {
-        ensure_favicon(app, host, size, &mut missing);
+        changed |= ensure_favicon(app, host, size, &mut missing);
     }
     for host in missing {
         fetch_favicon_async(app.hwnd, host);
     }
-    if app.favicons.len() != before {
+    if changed {
         unsafe {
             InvalidateRect(app.hwnd, ptr::null(), 0);
         }

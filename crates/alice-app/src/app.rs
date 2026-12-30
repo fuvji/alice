@@ -28,8 +28,8 @@ mod check;
 use check::Check;
 mod bookmark_ui;
 mod context_menu;
-mod download_toast;
 mod downloads_panel;
+mod hid_chooser;
 mod external_app;
 mod image_save;
 mod media_fix;
@@ -50,7 +50,9 @@ const ICON: &[u8] = include_bytes!("../../../runtime/alice.ico");
 // follow Helium's compact constants: 28 px fields and buttons, 3 px base
 // padding, thin type and pill radii.
 const BAR_H: i32 = 36;
-const BOOKS: i32 = 28;
+/// Slim bookmarks row under the bar; it has no strip fill of its own, so the
+/// icons and thin labels float directly on the window background.
+const BOOKS: i32 = 24;
 const BUTTON: i32 = 28;
 const GAP: i32 = 3;
 const PAD: i32 = 6;
@@ -101,6 +103,16 @@ const TIMER_IDLE: usize = 1;
 /// Loading bar ticker: runs only while a web page loads or its bar fades.
 const TIMER_LOAD: usize = 3;
 const TIMER_DEVTOOLS: usize = 4;
+/// Downloads ticker: 10 Hz while a download is active and a downloads view
+/// is visible, so speed, ETA and progress bars stay live (and indeterminate
+/// bars move) without touching the page when no one is looking.
+const TIMER_DOWNLOAD: usize = 5;
+const DOWNLOAD_TICK_MS: u32 = 100;
+/// No bytes for this long while active means the transfer is stalled.
+const DOWNLOAD_STALL_MS: u64 = 4_000;
+/// Fallback completion delay after all expected bytes arrived while WebView2
+/// still reports IN_PROGRESS without a StateChanged event.
+const DOWNLOAD_COMPLETE_FALLBACK_MS: u64 = 600;
 const LOAD_TICK_MS: u32 = 16;
 const LOAD_FADE_MS: u64 = 220;
 const FAST_TICK_MS: u32 = 250;
@@ -157,7 +169,6 @@ const MIN_CLIENT_H: i32 = 360;
 
 const BG: u32 = rgb(0x0f, 0x10, 0x14);
 const BAR: u32 = rgb(0x15, 0x16, 0x1b);
-const BOOKS_BG: u32 = rgb(0x12, 0x13, 0x18);
 const BUTTON_BG: u32 = rgb(0x21, 0x23, 0x2a);
 const BUTTON_HOT: u32 = rgb(0x2d, 0x30, 0x39);
 const BUTTON_PRESS: u32 = rgb(0x39, 0x3d, 0x49);
@@ -169,6 +180,7 @@ const ICON_TEXT: u32 = rgb(0xc8, 0xcd, 0xda);
 const ACCENT: u32 = rgb(0x7c, 0x8c, 0xff);
 /// Soft accent wash behind the download button while a download is active.
 const ACCENT_SOFT: u32 = rgb(0x25, 0x29, 0x4b);
+const WARN: u32 = rgb(0xff, 0x8a, 0x78);
 const LINE: u32 = rgb(0x23, 0x25, 0x2c);
 const FIELD_LINE: u32 = rgb(0x31, 0x34, 0x3f);
 const ACTIVE_TAB: u32 = rgb(0x25, 0x28, 0x31);
@@ -191,9 +203,10 @@ const WM_APP_CONTEXT_MENU: u32 = 0x8010;
 const WM_APP_IMAGE_SAVED: u32 = 0x8011;
 const WM_APP_WALLPAPER: u32 = 0x8012;
 const WM_APP_MEDIA: u32 = 0x8013;
-const WM_APP_DOWNLOAD_TOAST: u32 = 0x8014;
 /// A download ended; close any kept tab views that have nothing left to track.
 const WM_APP_ORPHAN_DONE: u32 = 0x8015;
+/// Progress events coalesce into one downloads repaint on the window thread.
+const WM_APP_DOWNLOAD_TICK: u32 = 0x8016;
 /// Posted to an owned popup window to close it after the activation that
 /// dismissed it finished, so the click that dismissed it reaches the page.
 const WM_APP_POPUP_DISMISS: u32 = 0x80F0;
@@ -202,6 +215,11 @@ const DL_PANEL_SHOW_ALL: usize = 1;
 const DL_PANEL_FOLDER: usize = 2;
 const DL_PANEL_CLEAR: usize = 3;
 const DL_PANEL_OPEN: usize = 4;
+const DL_PANEL_PAUSE: usize = 5;
+const DL_PANEL_RESUME: usize = 6;
+const DL_PANEL_CANCEL: usize = 7;
+const DL_PANEL_REVEAL: usize = 8;
+const DL_PANEL_DISMISS: usize = 9;
 const UPDATE_RECHECK_MS: u64 = 6 * 60 * 60 * 1_000;
 const UPDATE_INSTALL_REST_MS: u64 = 4_000;
 const MB_ICONWARNING: u32 = 0x0000_0030;
@@ -353,7 +371,7 @@ struct Bookmark {
 
 /// One file saved through the engine this session. Downloads are not written
 /// to disk as a list, so nothing about past browsing is kept.
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq)]
 struct DownloadEntry {
     id: usize,
     name: String,
@@ -366,11 +384,68 @@ struct DownloadEntry {
     interrupted: bool,
     /// The user opened the file from the Downloads page or panel.
     checked: bool,
+    /// The user paused the transfer (WebView2 keeps State = in progress).
+    paused: bool,
+    /// WebView2 can resume the transfer after an interruption.
+    can_resume: bool,
+    /// COREWEBVIEW2_DOWNLOAD_INTERRUPT_REASON; 0 while nothing failed.
+    interrupt_reason: i32,
+    /// Bytes received so far and expected total (0 when the server gave none).
+    received: u64,
+    total: u64,
+    /// Smoothed bytes per second, sampled from received bytes over time.
+    speed_bps: f64,
+    sample_at: u64,
+    sample_bytes: u64,
+    /// Tick when the received byte count last grew; detects a stalled link.
+    progress_at: u64,
+    started_at: u64,
+    ended_at: u64,
+    /// Retained ICoreWebView2DownloadOperation pointer for pause/resume/cancel.
+    operation: usize,
+    uri: String,
+    logged_percent: u32,
+}
+
+impl DownloadEntry {
+    fn new(id: usize, name: String, path: String, tab: usize, active: bool, now: u64) -> Self {
+        DownloadEntry {
+            id,
+            name,
+            path,
+            tab,
+            active,
+            interrupted: false,
+            checked: false,
+            paused: false,
+            can_resume: false,
+            interrupt_reason: 0,
+            received: 0,
+            total: 0,
+            speed_bps: 0.0,
+            sample_at: now,
+            sample_bytes: 0,
+            progress_at: now,
+            started_at: now,
+            ended_at: 0,
+            operation: 0,
+            uri: String::new(),
+            logged_percent: 0,
+        }
+    }
+
+    fn percent(&self) -> Option<u32> {
+        if self.total == 0 {
+            None
+        } else {
+            Some(((self.received.min(self.total) as u128 * 100) / self.total as u128) as u32)
+        }
+    }
 }
 
 /// A closed tab's view, kept alive but hidden while downloads it started are
 /// still running. Closing the controller stops its download state events, so
-/// the toast and toolbar icon would stay on "Downloading…" for a file that
+/// the panel and toolbar icon would stay on "Downloading…" for a file that
 /// already finished. The view is released once its last download settles.
 struct OrphanTab {
     tab: usize,
@@ -424,7 +499,9 @@ struct App {
     brush_line: HBRUSH,
     brush_field_line: HBRUSH,
     brush_tab: HBRUSH,
-    brush_books: HBRUSH,
+    /// Last client rect given to the address EDIT, so every chrome paint can
+    /// keep it in sync with the pill when the toolbar geometry changes.
+    edit_rect: RECT,
     tabs: Vec<Tab>,
     active: usize,
     next_tab: usize,
@@ -437,6 +514,12 @@ struct App {
     bookmarks: Vec<Bookmark>,
     downloads: Vec<DownloadEntry>,
     next_download: usize,
+    /// A progress callback already queued one WM_APP_DOWNLOAD_TICK.
+    download_tick_posted: bool,
+    /// TIMER_DOWNLOAD is running.
+    download_timer_on: bool,
+    /// Terminal COM operations released after their callback returns.
+    retired_ops: Vec<usize>,
     /// Closed tabs whose views stay alive while their downloads run.
     orphan_tabs: Vec<OrphanTab>,
     /// Fullscreen: the window is a borderless topmost popup that covers the
@@ -489,8 +572,10 @@ struct App {
     menu: Option<menu::Menu>,
     /// Open Chromium-style downloads panel popup, if any.
     downloads_panel: Option<downloads_panel::DownloadsPanel>,
-    /// Short-lived download toast in the bottom-right corner, if any.
-    download_toast: Option<download_toast::DownloadToast>,
+    /// Alice-styled WebHID chooser replacing WebView2's native dialog, if any.
+    hid_chooser: Option<hid_chooser::HidChooser>,
+    /// Native HID chooser restored after a fallback; never adopt it again.
+    hid_ignored: HWND,
     /// Open rounded right-click menu popup, if any.
     context_menu: Option<context_menu::ContextMenu>,
     /// What the open page context menu acts on (selection, link, image).
@@ -898,7 +983,12 @@ pub fn run() {
             brush_line: CreateSolidBrush(LINE),
             brush_field_line: CreateSolidBrush(FIELD_LINE),
             brush_tab: CreateSolidBrush(ACTIVE_TAB),
-            brush_books: CreateSolidBrush(BOOKS_BG),
+            edit_rect: RECT {
+                left: 0,
+                top: 0,
+                right: 0,
+                bottom: 0,
+            },
             tabs: Vec::new(),
             active: usize::MAX,
             next_tab: 1,
@@ -909,6 +999,9 @@ pub fn run() {
             bookmarks,
             downloads: Vec::new(),
             next_download: 1,
+            download_tick_posted: false,
+            download_timer_on: false,
+            retired_ops: Vec::new(),
             orphan_tabs: Vec::new(),
             fullscreen: false,
             fullscreen_from_page: false,
@@ -937,7 +1030,8 @@ pub fn run() {
             edit_press: None,
             menu: None,
             downloads_panel: None,
-            download_toast: None,
+            hid_chooser: None,
+            hid_ignored: ptr::null_mut(),
             context_menu: None,
             page_menu: PageMenuContext::default(),
             menu_target: context_menu::Target::Page,
@@ -1861,34 +1955,508 @@ fn log_download_icon(app: &App, reason: &str) {
     log(&format!("download icon · {state} · {reason}"));
 }
 
+fn format_bytes(bytes: u64) -> String {
+    const UNITS: [&str; 5] = ["B", "KB", "MB", "GB", "TB"];
+    if bytes < 1024 {
+        return format!("{bytes} B");
+    }
+    let mut value = bytes as f64;
+    let mut unit = 0usize;
+    while value >= 1024.0 && unit + 1 < UNITS.len() {
+        value /= 1024.0;
+        unit += 1;
+    }
+    if value >= 100.0 {
+        format!("{value:.0} {}", UNITS[unit])
+    } else {
+        format!("{value:.1} {}", UNITS[unit])
+    }
+}
+
+fn format_speed(bytes_per_second: f64) -> String {
+    if !bytes_per_second.is_finite() || bytes_per_second <= 0.5 {
+        "0 B/s".to_string()
+    } else {
+        format!("{}/s", format_bytes(bytes_per_second.round() as u64))
+    }
+}
+
+fn format_eta(seconds: u64) -> String {
+    if seconds <= 1 {
+        "almost done".to_string()
+    } else if seconds < 60 {
+        format!("{seconds} s left")
+    } else if seconds < 3600 {
+        format!("{} min {} s left", seconds / 60, seconds % 60)
+    } else {
+        format!("{} h {} min left", seconds / 3600, (seconds % 3600) / 60)
+    }
+}
+
+fn download_size(entry: &DownloadEntry) -> u64 {
+    entry.total.max(entry.received)
+}
+
+fn download_size_text(entry: &DownloadEntry) -> String {
+    if entry.total > 0 {
+        format!(
+            "{} of {}",
+            format_bytes(entry.received.min(entry.total)),
+            format_bytes(entry.total)
+        )
+    } else {
+        format_bytes(entry.received)
+    }
+}
+
+fn download_interrupt_label(reason: i32) -> &'static str {
+    match reason {
+        1 => "File error",
+        2 => "Access denied",
+        3 => "Disk full",
+        4..=6 => "File error",
+        7 => "File busy",
+        8 => "Blocked by policy",
+        9 => "Security check failed",
+        10 => "Incomplete file",
+        11 => "File changed",
+        12 => "Network error",
+        13 => "Network timeout",
+        14 => "Disconnected",
+        15 => "Server down",
+        16 => "Network error",
+        17 => "Server error",
+        18 => "Cannot resume",
+        19 => "Bad content",
+        20 => "Unauthorized",
+        21 => "Certificate error",
+        22 => "Forbidden",
+        23 => "Server error",
+        24 => "Incomplete file",
+        25 => "Redirect blocked",
+        26 => "Canceled",
+        27 => "Interrupted",
+        28 => "Paused",
+        29 => "Interrupted",
+        _ => "Interrupted",
+    }
+}
+
+fn download_is_stalled(entry: &DownloadEntry, now: u64) -> bool {
+    entry.active && !entry.paused && now.saturating_sub(entry.progress_at) >= DOWNLOAD_STALL_MS
+}
+
+fn download_speed_at(entry: &DownloadEntry, now: u64) -> f64 {
+    if !entry.active || entry.paused || download_is_stalled(entry, now) {
+        0.0
+    } else {
+        entry.speed_bps
+    }
+}
+
+fn download_eta_secs(entry: &DownloadEntry, now: u64) -> Option<u64> {
+    if !entry.active || entry.paused || entry.total <= entry.received {
+        return None;
+    }
+    let speed = download_speed_at(entry, now);
+    if speed <= 1.0 {
+        return None;
+    }
+    Some((((entry.total - entry.received) as f64 / speed).ceil() as u64).max(1))
+}
+
+fn download_state_label(entry: &DownloadEntry) -> &'static str {
+    if entry.active {
+        if entry.paused {
+            "Paused"
+        } else {
+            "Downloading"
+        }
+    } else if entry.interrupted {
+        if entry.interrupt_reason == 26 {
+            "Canceled"
+        } else {
+            "Interrupted"
+        }
+    } else {
+        "Done"
+    }
+}
+
+fn download_badge_class(entry: &DownloadEntry) -> &'static str {
+    if entry.active {
+        if entry.paused {
+            "active paused"
+        } else {
+            "active"
+        }
+    } else if entry.interrupted {
+        "interrupted"
+    } else {
+        "new"
+    }
+}
+
+/// Short status line under a file name in the downloads panel.
+fn download_status_short(entry: &DownloadEntry, now: u64) -> String {
+    if entry.active {
+        if entry.paused {
+            return match entry.percent() {
+                Some(pct) => format!("Paused · {pct}% · {}", download_size_text(entry)),
+                None => format!("Paused · {}", format_bytes(entry.received)),
+            };
+        }
+        if download_is_stalled(entry, now) {
+            return match entry.percent() {
+                Some(pct) => format!("{pct}% · Stalled"),
+                None => format!("{} · Stalled", format_bytes(entry.received)),
+            };
+        }
+        let speed = download_speed_at(entry, now);
+        if let Some(pct) = entry.percent() {
+            if speed > 0.5 {
+                return match download_eta_secs(entry, now) {
+                    Some(eta) => format!("{pct}% · {} · {}", format_speed(speed), format_eta(eta)),
+                    None => format!("{pct}% · {}", format_speed(speed)),
+                };
+            }
+            if entry.received == 0 {
+                return format!("0% · {}", format_bytes(entry.total));
+            }
+            return format!("{pct}% · {}", download_size_text(entry));
+        }
+        if entry.received == 0 {
+            return "Starting\u{2026}".to_string();
+        }
+        return if speed > 0.5 {
+            format!("{} · {}", format_bytes(entry.received), format_speed(speed))
+        } else {
+            format_bytes(entry.received)
+        };
+    }
+    if entry.interrupted {
+        if entry.interrupt_reason == 26 {
+            return "Canceled".to_string();
+        }
+        let label = download_interrupt_label(entry.interrupt_reason);
+        if entry.received > 0 {
+            return format!("{label} · {}", format_bytes(entry.received));
+        }
+        return label.to_string();
+    }
+    if entry.checked {
+        format!("Opened · {}", format_bytes(download_size(entry)))
+    } else {
+        format!("Done · {}", format_bytes(download_size(entry)))
+    }
+}
+
+/// Longer status line for the full Downloads page.
+fn download_status_long(entry: &DownloadEntry, now: u64) -> String {
+    if entry.active {
+        if entry.paused {
+            return format!("Paused · {}", download_size_text(entry));
+        }
+        if download_is_stalled(entry, now) {
+            return format!("Stalled · {}", download_size_text(entry));
+        }
+        let speed = download_speed_at(entry, now);
+        if entry.received == 0 && speed <= 0.5 {
+            return "Starting\u{2026}".to_string();
+        }
+        if speed > 0.5 {
+            return match download_eta_secs(entry, now) {
+                Some(eta) => format!("{} · {} · {}", download_size_text(entry), format_speed(speed), format_eta(eta)),
+                None => format!("{} · {}", download_size_text(entry), format_speed(speed)),
+            };
+        }
+        return download_size_text(entry);
+    }
+    if entry.interrupted {
+        let label = download_interrupt_label(entry.interrupt_reason);
+        if entry.received > 0 {
+            return format!("{label} · {}", format_bytes(entry.received));
+        }
+        return label.to_string();
+    }
+    if entry.checked {
+        format!("Opened · {}", format_bytes(download_size(entry)))
+    } else {
+        format!("Done · {}", format_bytes(download_size(entry)))
+    }
+}
+
+/// Combined progress of active downloads for the toolbar button. `None`
+/// means at least one transfer has no known total (indeterminate bar).
+fn download_overall_progress(downloads: &[DownloadEntry]) -> (Option<f32>, bool) {
+    let active: Vec<&DownloadEntry> = downloads.iter().filter(|entry| entry.active).collect();
+    if active.is_empty() {
+        return (None, false);
+    }
+    let paused = active.iter().all(|entry| entry.paused);
+    if active.iter().any(|entry| entry.total == 0) {
+        return (None, paused);
+    }
+    let received: u128 = active.iter().map(|entry| entry.received.min(entry.total) as u128).sum();
+    let total: u128 = active.iter().map(|entry| entry.total as u128).sum();
+    if total == 0 {
+        (None, paused)
+    } else {
+        (Some((received as f32 / total as f32).clamp(0.0, 1.0)), paused)
+    }
+}
+
+/// Update bytes and speed from one sample. Speed is an exponential moving
+/// average over samples at least 180 ms apart, so WebView2's bursty byte
+/// events still produce a steady, readable number.
+fn download_apply_bytes(entry: &mut DownloadEntry, received: i64, total: i64, now: u64) {
+    let received = received.max(0) as u64;
+    let total = if total > 0 { total as u64 } else { 0 };
+    if total > 0 {
+        entry.total = total;
+    }
+    if received > entry.received {
+        entry.received = received;
+        entry.progress_at = now;
+    }
+    if entry.paused || !entry.active {
+        entry.sample_at = now;
+        entry.sample_bytes = entry.received;
+        entry.speed_bps = 0.0;
+        return;
+    }
+    // Start the speed clock at the first bytes, so an early burst is not
+    // divided by time that passed before any data arrived.
+    if entry.speed_bps <= 0.5 && entry.sample_bytes == 0 && entry.received > 0 {
+        entry.sample_at = now;
+        entry.sample_bytes = entry.received;
+        return;
+    }
+    let dt = now.saturating_sub(entry.sample_at);
+    if dt >= 180 {
+        let delta = entry.received.saturating_sub(entry.sample_bytes);
+        let instant = delta as f64 * 1000.0 / dt as f64;
+        if entry.speed_bps <= 0.5 {
+            entry.speed_bps = instant;
+        } else {
+            entry.speed_bps = entry.speed_bps * 0.62 + instant * 0.38;
+        }
+        if instant < 0.5 && now.saturating_sub(entry.progress_at) >= DOWNLOAD_STALL_MS {
+            entry.speed_bps = 0.0;
+        }
+        entry.sample_at = now;
+        entry.sample_bytes = entry.received;
+    }
+}
+
+fn log_download_milestone(entry: &mut DownloadEntry, now: u64) {
+    let Some(pct) = entry.percent() else {
+        return;
+    };
+    let milestone = if pct >= 100 {
+        100
+    } else if pct >= 75 {
+        75
+    } else if pct >= 50 {
+        50
+    } else if pct >= 25 {
+        25
+    } else {
+        0
+    };
+    if milestone > entry.logged_percent {
+        entry.logged_percent = milestone;
+        let speed = download_speed_at(entry, now);
+        log(&format!(
+            "download progress · {} · {pct}% · {} · {}",
+            entry.name,
+            download_size_text(entry),
+            format_speed(speed)
+        ));
+    }
+}
+
+fn downloads_need_live_tick(app: &App) -> bool {
+    // The toolbar button shows a live progress strip whenever a transfer is
+    // running, so the 10 Hz ticker runs only while at least one is active. It
+    // stops as soon as the last transfer ends.
+    downloads_active(app)
+}
+
+/// Run the 10 Hz downloads ticker only while a transfer is active. No
+/// transfers, no timer.
+unsafe fn sync_download_timer(app: &mut App) {
+    let want = downloads_need_live_tick(app);
+    if want == app.download_timer_on {
+        return;
+    }
+    app.download_timer_on = want;
+    if want {
+        SetTimer(app.hwnd, TIMER_DOWNLOAD, DOWNLOAD_TICK_MS, ptr::null_mut());
+    } else {
+        KillTimer(app.hwnd, TIMER_DOWNLOAD);
+    }
+}
+
+unsafe fn drain_retired_download_ops(app: &mut App) {
+    for operation in app.retired_ops.drain(..) {
+        webview2::com_release(operation as *mut c_void);
+    }
+}
+
 unsafe fn refresh_downloads_tabs(app: &mut App) {
+    let body = pages::downloads_page_body(app);
+    let script = format!(
+        "(function(){{var h=document.getElementById('dl-body');if(!h)return;var b={};if(window.__aliceDownloadsBody)window.__aliceDownloadsBody(b);else h.innerHTML=b;}})()",
+        pages::js_string(&body)
+    );
     for at in 0..app.tabs.len() {
-        if app.tabs[at].url.starts_with("alice:downloads") {
-            refresh_internal_page(app, at, "alice:downloads");
+        if app.tabs[at].url.starts_with("alice:downloads") && !app.tabs[at].core.is_null() {
+            webview2::core_execute_script(app.tabs[at].core, &script);
         }
     }
 }
 
+unsafe fn push_downloads_progress(app: &App) {
+    let script = pages::downloads_progress_script(app);
+    for at in 0..app.tabs.len() {
+        if app.tabs[at].url.starts_with("alice:downloads") && !app.tabs[at].core.is_null() {
+            webview2::core_execute_script(app.tabs[at].core, &script);
+        }
+    }
+}
+
+/// Repaint every live downloads view. `structural` replaces the Downloads
+/// page body (state, buttons, rows); otherwise only progress text and bars
+/// change, so focus and scroll stay where the user left them.
+unsafe fn refresh_download_ui(app: &mut App, structural: bool) {
+    if structural {
+        refresh_downloads_tabs(app);
+    } else {
+        push_downloads_progress(app);
+    }
+    downloads_panel::refresh(app);
+    InvalidateRect(app.hwnd, ptr::null(), 0);
+    sync_download_timer(app);
+}
+
 /// Download state callback (`state`: 0 in progress, 1 interrupted,
-/// 2 completed, -1 tracking unavailable): update the entry and repaint the
-/// toolbar so the icon turns neutral when the transfer ends.
-unsafe fn on_download_state(app: &mut App, id: usize, state: i32) {
+/// 2 completed, -1 tracking unavailable): update the entry, its speed, size
+/// and controls, then repaint every downloads view.
+unsafe fn on_download_state(app: &mut App, id: usize, operation: *mut c_void, state: i32) {
+    let now = GetTickCount64();
     let mut changed = false;
     let mut name = String::new();
     let mut active = false;
+    let mut retire = 0usize;
+    let mut paused_event = false;
+    let mut interrupt_label = "Interrupted";
     if let Some(entry) = app.downloads.iter_mut().find(|entry| entry.id == id) {
         let was_active = entry.active;
         let was_interrupted = entry.interrupted;
-        entry.active = state == 0;
-        // Only state 1 is interrupted; progress (0), completion (2) and an
-        // untracked transfer (-1) clear it, so a later completion never stays
-        // marked Interrupted.
-        entry.interrupted = state == 1;
+        let was_paused = entry.paused;
+        let mut reason_code = 0i32;
+        if !operation.is_null() {
+            let (bytes, total) = webview2::download_bytes(operation);
+            download_apply_bytes(entry, bytes, total, now);
+            if entry.uri.is_empty() {
+                entry.uri = webview2::download_uri(operation);
+            }
+            entry.can_resume = webview2::download_can_resume(operation);
+            reason_code = webview2::download_interrupt_reason(operation);
+        }
+        match state {
+            0 => {
+                entry.active = true;
+                entry.interrupted = false;
+                entry.paused = false;
+                entry.interrupt_reason = 0;
+            }
+            1 if reason_code == 28 => {
+                // WebView2 reports a user pause as INTERRUPTED with
+                // USER_PAUSED. Keep the row active and paused so Resume and
+                // Cancel stay available and the toolbar keeps its progress.
+                entry.active = true;
+                entry.interrupted = false;
+                entry.paused = true;
+                entry.can_resume = true;
+                paused_event = true;
+            }
+            1 => {
+                entry.active = false;
+                entry.interrupted = true;
+                entry.paused = false;
+                entry.ended_at = now;
+                entry.speed_bps = 0.0;
+                entry.interrupt_reason = reason_code;
+                interrupt_label = download_interrupt_label(reason_code);
+            }
+            2 => {
+                entry.active = false;
+                entry.interrupted = false;
+                entry.paused = false;
+                entry.ended_at = now;
+                entry.speed_bps = 0.0;
+                entry.can_resume = false;
+                entry.interrupt_reason = 0;
+                if let Ok(meta) = fs::metadata(&entry.path) {
+                    let len = meta.len();
+                    if len > 0 {
+                        entry.received = len;
+                        entry.total = if entry.total > 0 {
+                            entry.total.max(len)
+                        } else {
+                            len
+                        };
+                    }
+                }
+                if entry.received == 0 && entry.total > 0 {
+                    entry.received = entry.total;
+                }
+            }
+            _ => {
+                entry.active = false;
+                entry.interrupted = false;
+                entry.paused = false;
+                entry.ended_at = now;
+                entry.speed_bps = 0.0;
+            }
+        }
+        // Completed, canceled and non-resumable interrupted operations no
+        // longer need the COM pointer. Release after the callback returns.
+        if !entry.active && !(state == 1 && entry.can_resume) {
+            retire = std::mem::replace(&mut entry.operation, 0);
+        }
         active = entry.active;
-        changed = was_active != active || was_interrupted != entry.interrupted;
+        changed = was_active != active
+            || was_interrupted != entry.interrupted
+            || was_paused != entry.paused;
         if changed {
             name = entry.name.clone();
         }
+        if state == 2 && entry.received > 0 {
+            let size = format_bytes(entry.received);
+            let elapsed = entry.ended_at.saturating_sub(entry.started_at);
+            if changed {
+                log(&format!(
+                    "download stats · {name} · {size} · {elapsed} ms"
+                ));
+            }
+        }
+    }
+    if retire != 0 {
+        app.retired_ops.push(retire);
+    }
+    if !app.retired_ops.is_empty() && !app.download_tick_posted {
+        // Release retired operations just outside the engine callback.
+        app.download_tick_posted = true;
+        PostMessageW(app.hwnd, WM_APP_DOWNLOAD_TICK, 0, 0);
+    }
+    if paused_event {
+        if changed {
+            refresh_download_ui(app, true);
+        }
+        return;
     }
     if !changed {
         return;
@@ -1907,19 +2475,105 @@ unsafe fn on_download_state(app: &mut App, id: usize, state: i32) {
     } else if state == 2 {
         log(&format!("download complete · {name}"));
     } else if state == 1 {
-        log(&format!("download interrupted · {name}"));
+        log(&format!("download interrupted · {name} · {interrupt_label}"));
     } else {
         log(&format!("download state unknown · {name}"));
     }
     log_download_icon(app, reason);
-    download_toast::update(app, id, state);
-    refresh_downloads_tabs(app);
-    downloads_panel::refresh(app);
-    InvalidateRect(app.hwnd, ptr::null(), 0);
+    refresh_download_ui(app, true);
     if !active && !app.orphan_tabs.is_empty() {
         // Release kept views outside the engine callback that reported this.
         PostMessageW(app.hwnd, WM_APP_ORPHAN_DONE, 0, 0);
     }
+}
+
+/// BytesReceivedChanged callback: update the sample and coalesce one repaint
+/// on the window queue, so a fast link cannot flood the UI thread.
+unsafe fn on_download_progress(app: &mut App, id: usize, operation: *mut c_void) {
+    let now = GetTickCount64();
+    if let Some(entry) = app.downloads.iter_mut().find(|entry| entry.id == id) {
+        if !entry.active {
+            return;
+        }
+        let (bytes, total) = webview2::download_bytes(operation);
+        download_apply_bytes(entry, bytes, total, now);
+        log_download_milestone(entry, now);
+    }
+    if !app.download_tick_posted {
+        app.download_tick_posted = true;
+        PostMessageW(app.hwnd, WM_APP_DOWNLOAD_TICK, 0, 0);
+    }
+}
+
+/// 10 Hz downloads tick. Polls bytes and state as a safety net beside the
+/// engine events, decays speed when bytes stop, retires finished COM objects
+/// and repaints live views.
+unsafe fn download_tick(app: &mut App) {
+    let now = GetTickCount64();
+    drain_retired_download_ops(app);
+    let mut transitions: Vec<(usize, *mut c_void, i32)> = Vec::new();
+    for entry in &mut app.downloads {
+        if !entry.active {
+            continue;
+        }
+        if entry.operation != 0 {
+            let operation = entry.operation as *mut c_void;
+            let (bytes, total) = webview2::download_bytes(operation);
+            download_apply_bytes(entry, bytes, total, now);
+            log_download_milestone(entry, now);
+            let state = webview2::download_state(operation);
+            if state == 0 {
+                if entry.paused {
+                    // Paused transfers report state 0 only after an external
+                    // resume; WebView2 keeps them in INTERRUPTED/USER_PAUSED.
+                    // Nothing to do here; the Pause state is already shown.
+                } else if entry.total > 0
+                    && entry.received >= entry.total
+                    && now.saturating_sub(entry.progress_at) >= DOWNLOAD_COMPLETE_FALLBACK_MS
+                {
+                    // WebView2 sometimes never raises StateChanged after a
+                    // tiny or script-started download reaches 100%. All bytes
+                    // are in and the count has not moved for the grace
+                    // period, so finish the entry through the normal path
+                    // (the real StateChanged is ignored as a duplicate).
+                    transitions.push((entry.id, ptr::null_mut(), 2));
+                }
+            } else if state == 1 {
+                let reason = webview2::download_interrupt_reason(operation);
+                // A paused transfer keeps reporting INTERRUPTED/USER_PAUSED;
+                // do not replay that transition every tick.
+                if !(entry.paused && reason == 28) {
+                    transitions.push((entry.id, operation, state));
+                }
+            } else {
+                transitions.push((entry.id, operation, state));
+            }
+        } else {
+            // Untracked transfers still age out their speed/stall state.
+            if !entry.paused {
+                let dt = now.saturating_sub(entry.sample_at);
+                if dt >= 180 {
+                    let delta = entry.received.saturating_sub(entry.sample_bytes);
+                    let instant = delta as f64 * 1000.0 / dt as f64;
+                    entry.speed_bps = entry.speed_bps * 0.62 + instant * 0.38;
+                    if now.saturating_sub(entry.progress_at) >= DOWNLOAD_STALL_MS {
+                        entry.speed_bps = 0.0;
+                    }
+                    entry.sample_at = now;
+                    entry.sample_bytes = entry.received;
+                }
+            }
+        }
+    }
+    if transitions.is_empty() {
+        refresh_download_ui(app, false);
+    } else {
+        for (id, operation, state) in transitions {
+            on_download_state(app, id, operation, state);
+        }
+    }
+    drain_retired_download_ops(app);
+    sync_download_timer(app);
 }
 
 /// Run a Windows shell verb (`open`) on a folder, file or URI. True when the
@@ -1940,6 +2594,24 @@ fn shell_execute(verb: &str, target: &str) -> bool {
     result as isize > 32
 }
 
+/// Run a Windows shell verb with parameters. True when the handler started.
+fn shell_execute_params(verb: &str, target: &str, params: &str) -> bool {
+    let verb = wide(verb);
+    let target = wide(target);
+    let params = wide(params);
+    let result = unsafe {
+        ShellExecuteW(
+            ptr::null_mut(),
+            verb.as_ptr(),
+            target.as_ptr(),
+            params.as_ptr(),
+            ptr::null(),
+            SW_SHOWNORMAL,
+        )
+    };
+    result as isize > 32
+}
+
 /// Open a folder or file with the system handler.
 fn shell_open(path: &str) {
     let _ = shell_execute("open", path);
@@ -1951,16 +2623,25 @@ fn open_external_app(uri: &str) -> bool {
     shell_execute("open", uri)
 }
 
-/// Parse a Downloads page or panel query. Page links use `action=folder` and
-/// `action=clear`; `open=<id>` and the short typed forms (`folder`, `clear`)
-/// work the same way.
+/// Parse a Downloads page or panel query. `action=folder`, `action=pause&id=3`,
+/// `open=7` and the short typed forms (`folder`, `clear`, `pause=3`) all work.
 fn download_query(query: &str) -> (&str, &str) {
-    let (key, value) = query.split_once('=').unwrap_or((query, ""));
-    if key == "action" {
-        (value.split('&').next().unwrap_or(""), "")
-    } else {
-        (key, value)
+    let mut action = "";
+    let mut value = "";
+    for pair in query.split('&') {
+        let (key, val) = pair.split_once('=').unwrap_or((pair, ""));
+        if key == "action" {
+            action = val;
+        } else if key == "id" {
+            value = val;
+        } else if action.is_empty() {
+            action = key;
+            value = val;
+        } else if value.is_empty() {
+            value = val;
+        }
     }
+    (action, value)
 }
 
 /// Open the Downloads folder in the system file manager and log it.
@@ -1971,101 +2652,300 @@ fn open_download_folder() {
     shell_open(&dir.to_string_lossy());
 }
 
+/// Select one saved file in Explorer (Show in folder). Falls back to opening
+/// the downloads folder when the file is gone or Explorer refuses the call.
+fn reveal_in_folder(path: &str) -> bool {
+    if !std::path::Path::new(path).is_file() {
+        return false;
+    }
+    shell_execute_params("open", "explorer.exe", &format!("/select,\"{path}\""))
+}
+
+fn reveal_download_entry(app: &App, id: usize) -> bool {
+    let Some(entry) = app
+        .downloads
+        .iter()
+        .find(|entry| entry.id == id && !entry.active)
+    else {
+        return false;
+    };
+    let name = entry.name.clone();
+    let path = entry.path.clone();
+    if reveal_in_folder(&path) {
+        log(&format!("download revealed · {name} · {path}"));
+    } else {
+        log(&format!("download missing · {name} · {path}"));
+        open_download_folder();
+    }
+    true
+}
+
+/// Release the COM operations of entries that leave the list. Only inactive
+/// entries are removed, so no callback is using these objects.
+fn release_entry_operation(entry: &DownloadEntry) -> usize {
+    entry.operation
+}
+
 /// Clear the in-memory download list, hide the button when nothing is pending
 /// and close an open, now empty panel. Files on disk stay untouched. Active
 /// transfers stay tracked: dropping them would hide the toolbar icon, freeze
-/// the toast and let a kept view of a closed tab be released before its file
+/// the panel and let a kept view of a closed tab be released before its file
 /// is written.
 unsafe fn clear_downloads(app: &mut App) {
-    app.downloads.retain(|entry| entry.active);
+    let mut released = Vec::new();
+    app.downloads.retain(|entry| {
+        if entry.active {
+            true
+        } else {
+            let op = release_entry_operation(entry);
+            if op != 0 {
+                released.push(op);
+            }
+            false
+        }
+    });
+    for operation in released {
+        webview2::com_release(operation as *mut c_void);
+    }
     if !downloads_active(app) {
-        download_toast::close(app);
         if !app.orphan_tabs.is_empty() {
             PostMessageW(app.hwnd, WM_APP_ORPHAN_DONE, 0, 0);
         }
     }
     log("downloads cleared");
     log_download_icon(app, "clear");
-    downloads_panel::refresh(app);
+    refresh_download_ui(app, true);
 }
 
-/// Open a finished download with the system handler, mark it checked and log
-/// it. An active transfer is never opened or checked, so a partial file cannot
-/// hide the button before it is complete; unknown ids are ignored.
+/// Remove one finished, interrupted or canceled entry from the list.
+unsafe fn dismiss_download(app: &mut App, id: usize) {
+    let removed = app
+        .downloads
+        .iter()
+        .position(|entry| entry.id == id && !entry.active);
+    if let Some(index) = removed {
+        let entry = app.downloads.remove(index);
+        if entry.operation != 0 {
+            webview2::com_release(entry.operation as *mut c_void);
+        }
+        log(&format!("download dismissed · {}", entry.name));
+        log_download_icon(app, "dismiss");
+        refresh_download_ui(app, true);
+    }
+}
+
+/// Open a completed download with the system handler, mark it checked and log
+/// it. An active, interrupted or canceled transfer is never opened or checked,
+/// so a partial file cannot hide the button before it is complete. A file
+/// removed from disk opens its folder instead.
 unsafe fn open_download_entry(app: &mut App, id: usize) {
     let found = app
         .downloads
-        .iter_mut()
-        .find(|entry| entry.id == id && !entry.active)
-        .map(|entry| {
-            let first_check = !entry.checked;
-            entry.checked = true;
-            (first_check, entry.name.clone(), entry.path.clone())
-        });
-    if let Some((first_check, name, path)) = found {
-        shell_open(&path);
-        log(&format!("download checked · {name} · {path}"));
-        if first_check {
-            log_download_icon(app, "checked");
+        .iter()
+        .find(|entry| entry.id == id && !entry.active && !entry.interrupted)
+        .map(|entry| (entry.name.clone(), entry.path.clone(), entry.checked));
+    let Some((name, path, checked)) = found else {
+        return;
+    };
+    if !std::path::Path::new(&path).is_file() {
+        log(&format!("download missing · {name} · {path}"));
+        open_download_folder();
+        return;
+    }
+    if let Some(entry) = app.downloads.iter_mut().find(|entry| entry.id == id) {
+        entry.checked = true;
+    }
+    shell_open(&path);
+    log(&format!("download checked · {name} · {path}"));
+    if !checked {
+        log_download_icon(app, "checked");
+    }
+}
+
+/// Copy the source address of a download, like Helium's download menu.
+fn copy_download_link(app: &App, id: usize) {
+    let Some(entry) = app.downloads.iter().find(|entry| entry.id == id) else {
+        return;
+    };
+    if entry.uri.is_empty() {
+        return;
+    }
+    if bookmark_ui::copy_to_clipboard(&entry.uri) {
+        log(&format!("download link copied · {}", entry.name));
+    } else {
+        log("download link copy failed · clipboard busy");
+    }
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum DownloadAction {
+    Pause,
+    Resume,
+    Cancel,
+}
+
+/// Pause, resume or cancel one running download through its retained COM
+/// operation. Pause and Resume keep the operation and update the row at once
+/// because WebView2 does not raise StateChanged for a pause.
+unsafe fn change_download_state(app: &mut App, id: usize, action: DownloadAction) {
+    let now = GetTickCount64();
+    match action {
+        DownloadAction::Pause => {
+            let mut paused_name = None;
+            if let Some(entry) = app
+                .downloads
+                .iter_mut()
+                .find(|entry| entry.id == id && entry.active && !entry.paused)
+            {
+                if entry.operation == 0 {
+                    log(&format!("download pause unavailable · {}", entry.name));
+                } else {
+                    let hr = webview2::download_pause(entry.operation as *mut c_void);
+                    if hr >= 0 {
+                        entry.paused = true;
+                        entry.speed_bps = 0.0;
+                        entry.sample_at = now;
+                        entry.sample_bytes = entry.received;
+                        paused_name = Some(entry.name.clone());
+                    } else {
+                        log(&format!("download pause failed · {} · 0x{:08X}", entry.name, hr as u32));
+                    }
+                }
+            }
+            if let Some(name) = paused_name {
+                log(&format!("download paused · {name}"));
+            }
+        }
+        DownloadAction::Resume => {
+            let mut resumed_name = None;
+            if let Some(entry) = app.downloads.iter_mut().find(|entry| {
+                entry.id == id
+                    && entry.operation != 0
+                    && ((entry.active && entry.paused) || (entry.interrupted && entry.can_resume))
+            }) {
+                let was_active = entry.active;
+                let was_paused = entry.paused;
+                let hr = webview2::download_resume(entry.operation as *mut c_void);
+                if hr >= 0 {
+                    // A synchronous StateChanged callback already flips the
+                    // state and logs the resume; otherwise log it here.
+                    let logged_by_callback =
+                        (!was_active && entry.active) || (was_paused && !entry.paused);
+                    entry.paused = false;
+                    entry.interrupted = false;
+                    entry.active = true;
+                    entry.ended_at = 0;
+                    entry.progress_at = now;
+                    entry.sample_at = now;
+                    entry.sample_bytes = entry.received;
+                    entry.speed_bps = 0.0;
+                    entry.interrupt_reason = 0;
+                    if !logged_by_callback {
+                        resumed_name = Some(entry.name.clone());
+                    }
+                } else {
+                    log(&format!("download resume failed · {} · 0x{:08X}", entry.name, hr as u32));
+                }
+            }
+            if let Some(name) = resumed_name {
+                log(&format!("download resumed · {name}"));
+            }
+        }
+        DownloadAction::Cancel => {
+            let mut name = None;
+            if let Some(entry) = app
+                .downloads
+                .iter_mut()
+                .find(|entry| entry.id == id && entry.active && entry.operation != 0)
+            {
+                let hr = webview2::download_cancel(entry.operation as *mut c_void);
+                if hr >= 0 {
+                    name = Some(entry.name.clone());
+                } else {
+                    log(&format!("download cancel failed · {} · 0x{:08X}", entry.name, hr as u32));
+                }
+            }
+            if let Some(name) = name {
+                log(&format!("download canceled · {name}"));
+            }
         }
     }
+    refresh_download_ui(app, true);
 }
 
-/// Run the toast's click action after the toast closed: open a finished file,
-/// or show the downloads panel while its transfer is still active.
-unsafe fn handle_download_toast(app: &mut App, id: usize) {
-    let finished = app
-        .downloads
-        .iter()
-        .any(|entry| entry.id == id && !entry.active);
-    if finished {
-        open_download_entry(app, id);
-        refresh_downloads_views(app);
-    } else {
-        downloads_panel::show(app);
-    }
-}
-
-/// Repaint the toolbar and refresh every open downloads view.
-unsafe fn refresh_downloads_views(app: &mut App) {
-    refresh_downloads_tabs(app);
-    InvalidateRect(app.hwnd, ptr::null(), 0);
-}
-
-/// Apply an action from the downloads page: open the download folder in the
-/// system file manager, open (and so check) a finished download, or clear the
-/// session list.
+/// Apply an action from the downloads page: open, reveal, pause, resume,
+/// cancel, dismiss, copy the link, or clear the session list.
 unsafe fn apply_downloads_command(app: &mut App, uri: &str) {
     let Some(query) = uri.strip_prefix("alice:downloads?") else {
         return;
     };
     let (action, value) = download_query(query);
+    let id = value.parse::<usize>().ok();
     match action {
         "folder" => open_download_folder(),
         "clear" => clear_downloads(app),
+        "dismiss" => {
+            if let Some(id) = id {
+                dismiss_download(app, id);
+            }
+        }
         "open" => {
-            if let Ok(id) = value.parse::<usize>() {
+            if let Some(id) = id {
                 open_download_entry(app, id);
+            }
+        }
+        "reveal" => {
+            if let Some(id) = id {
+                reveal_download_entry(app, id);
+            }
+        }
+        "pause" => {
+            if let Some(id) = id {
+                change_download_state(app, id, DownloadAction::Pause);
+            }
+        }
+        "resume" => {
+            if let Some(id) = id {
+                change_download_state(app, id, DownloadAction::Resume);
+            }
+        }
+        "cancel" => {
+            if let Some(id) = id {
+                change_download_state(app, id, DownloadAction::Cancel);
+            }
+        }
+        "copy" => {
+            if let Some(id) = id {
+                copy_download_link(app, id);
             }
         }
         _ => return,
     }
-    refresh_downloads_views(app);
+    refresh_download_ui(app, true);
 }
 
-/// Run an action chosen in the downloads panel after the popup closed.
+/// Run an action chosen in the downloads panel after the popup closed (or,
+/// for pause/resume/cancel, while it stays open).
 unsafe fn handle_downloads_panel_command(app: &mut App, code: usize, id: usize) {
     match code {
         DL_PANEL_SHOW_ALL => open_internal(app, "alice:downloads"),
-        DL_PANEL_FOLDER => open_download_folder(),
-        DL_PANEL_CLEAR => {
-            clear_downloads(app);
-            refresh_downloads_views(app);
+        DL_PANEL_FOLDER => {
+            open_download_folder();
+            refresh_download_ui(app, true);
         }
+        DL_PANEL_CLEAR => clear_downloads(app),
         DL_PANEL_OPEN => {
             open_download_entry(app, id);
-            refresh_downloads_views(app);
+            refresh_download_ui(app, true);
         }
+        DL_PANEL_PAUSE => change_download_state(app, id, DownloadAction::Pause),
+        DL_PANEL_RESUME => change_download_state(app, id, DownloadAction::Resume),
+        DL_PANEL_CANCEL => change_download_state(app, id, DownloadAction::Cancel),
+        DL_PANEL_REVEAL => {
+            reveal_download_entry(app, id);
+            refresh_download_ui(app, true);
+        }
+        DL_PANEL_DISMISS => dismiss_download(app, id),
         _ => {}
     }
 }
@@ -2150,10 +3030,12 @@ struct ChipMetrics {
 }
 
 fn chip_metrics(has_icon: bool, dpi: u32) -> ChipMetrics {
+    // No chip background at rest: icon and label sit closer to the left edge
+    // and the label keeps only a small right pad before the hover pill ends.
     ChipMetrics {
-        icon_left: sc(dpi, if has_icon { 8 } else { 10 }),
-        text_left: sc(dpi, if has_icon { 30 } else { 21 }),
-        text_right: sc(dpi, 9),
+        icon_left: sc(dpi, if has_icon { 5 } else { 11 }),
+        text_left: sc(dpi, 24),
+        text_right: sc(dpi, 7),
     }
 }
 
@@ -2162,7 +3044,7 @@ fn chip_metrics(has_icon: bool, dpi: u32) -> ChipMetrics {
 /// a compact round icon-only chip.
 fn bookmark_chip_width_for(label_width: i32, has_icon: bool, dpi: u32) -> i32 {
     if label_width <= 0 {
-        return sc(dpi, 30);
+        return sc(dpi, 26);
     }
     let metrics = chip_metrics(has_icon, dpi);
     // 1 px slack keeps GDI ellipsis from clipping a label that fits exactly.
@@ -2198,9 +3080,9 @@ unsafe fn bookmark_text_width(app: &App, label: &str) -> i32 {
 
 fn book_hits(app: &App, width: i32) -> Vec<BookHit> {
     let pad = scaled(app, PAD);
-    let gap = scaled(app, 4);
-    let top = scaled(app, BAR_H + 3);
-    let bottom = top + scaled(app, BOOKS - 6);
+    let gap = scaled(app, 2);
+    let top = scaled(app, BAR_H + 2);
+    let bottom = top + scaled(app, BOOKS - 4);
     let mut hits = Vec::with_capacity(app.bookmarks.len());
     let mut x = pad;
     for (index, bookmark) in app.bookmarks.iter().take(24).enumerate() {
@@ -2579,9 +3461,14 @@ where
     let field_width = if available >= natural_tabs + gap + min_field {
         (available - gap - natural_tabs).min(sc(dpi, FIELD_MAX))
     } else {
+        // Ratio mode for crowded bars: two fifths of the free space, never
+        // below 120 px and never above the FIELD_MAX cap. Without the cap a
+        // 1920 px window with ten tabs grew the pill to 700 px and snapped
+        // back to 300 px on the next tab change.
         ((available - gap) * 2 / 5)
             .max(sc(dpi, 120))
             .min((available - gap - new_width).max(1))
+            .min(sc(dpi, FIELD_MAX))
             .max(1)
     };
     let edit = RECT {
@@ -2973,6 +3860,62 @@ fn close_visible(app: &App, hit: &TabHit, _active: Option<usize>, _hovered: bool
         && hit.rect.right - hit.rect.left >= scaled(app, TAB_ICON_MIN)
 }
 
+/// Move the child EDIT into the painted address pill, ending before the inline
+/// star. Runs from `layout` and from every chrome paint, so a pill whose width
+/// changed (tab count, zoom pill, download button) can never leave the EDIT
+/// wider than the pill or under the star. The left edge is inset past the
+/// pill's curved border and focus ring so the square EDIT background never
+/// covers the rounded end or spills outside it.
+/// Client rect for the address EDIT inside `bar`: the centered text band, inset
+/// from the pill's curved left end and ending one pixel before the star.
+fn edit_rect(bar: &Toolbar, dpi: u32) -> RECT {
+    let field = bar.edit.bottom - bar.edit.top;
+    let band = sc(dpi, EDIT_BAND).min(field);
+    let top = bar.edit.top + (field - band) / 2;
+    let edit_right = if bar.star.right > bar.star.left {
+        bar.star.left - sc(dpi, 1)
+    } else {
+        bar.edit.right
+    };
+    let inset = sc(dpi, 8).min((edit_right - bar.edit.left).max(2) / 4);
+    let edit_left = bar.edit.left + inset;
+    let width = (edit_right - edit_left).max(1);
+    RECT {
+        left: edit_left,
+        top,
+        right: edit_left + width,
+        bottom: top + band,
+    }
+}
+
+unsafe fn place_edit(app: &mut App, bar: &Toolbar) {
+    if app.edit.is_null() {
+        return;
+    }
+    let rect = edit_rect(bar, app.dpi);
+    if rect.left == app.edit_rect.left
+        && rect.top == app.edit_rect.top
+        && rect.right == app.edit_rect.right
+        && rect.bottom == app.edit_rect.bottom
+    {
+        return;
+    }
+    app.edit_rect = rect;
+    MoveWindow(
+        app.edit,
+        rect.left,
+        rect.top,
+        rect.right - rect.left,
+        rect.bottom - rect.top,
+        1,
+    );
+    // Margins are relative to the inset EDIT: 8 + 2 keeps text 10 px from the
+    // pill edge. The right margin keeps a long address clear of the star.
+    let margin = scaled(app, 2);
+    let margins = margin as isize | ((margin as isize) << 16);
+    SendMessageW(app.edit, EM_SETMARGINS, 3, margins);
+}
+
 unsafe fn layout(app: &mut App) {
     let mut client: RECT = std::mem::zeroed();
     if GetClientRect(app.hwnd, &mut client) == 0 {
@@ -2997,32 +3940,7 @@ unsafe fn layout(app: &mut App) {
     }
     let bar = chrome_layout(app, client.right).bar;
     let bar_h = scaled(app, BAR_H);
-
-    if !app.edit.is_null() {
-        let field = bar.edit.bottom - bar.edit.top;
-        let band = scaled(app, EDIT_BAND).min(field);
-        let top = bar.edit.top + (field - band) / 2;
-        // The child EDIT stops before the inline star button; the parent owns
-        // the star area and paints the full pill behind both. The left edge is
-        // inset past the pill's curved border and focus ring so the square
-        // EDIT background never covers the rounded end or spills outside it.
-        let edit_right = if bar.star.right > bar.star.left {
-            bar.star.left - scaled(app, 1)
-        } else {
-            bar.edit.right
-        };
-        let inset = scaled(app, 8).min((edit_right - bar.edit.left).max(2) / 4);
-        let edit_left = bar.edit.left + inset;
-        let width = (edit_right - edit_left).max(1);
-        MoveWindow(app.edit, edit_left, top, width, band, 1);
-        // Margin is relative to the inset EDIT: 8 + 2 keeps text 10 px from
-        // the pill edge, exactly where it sat before the inset.
-        let left_margin = scaled(app, 2);
-        let right_margin = scaled(app, 2);
-        let margins = left_margin as isize | ((right_margin as isize) << 16);
-        // Set both margins so a long address stops before the star.
-        SendMessageW(app.edit, EM_SETMARGINS, 3, margins);
-    }
+    place_edit(app, &bar);
 
     if let Some(index) = active_index(app) {
         let controller = app.tabs[index].controller;
@@ -3240,7 +4158,7 @@ unsafe fn paint(hwnd: HWND) {
         EndPaint(hwnd, &paint);
         return;
     }
-    let app: &App = &*APP;
+    let app: &mut App = &mut *APP;
     let buffer = &mut *std::ptr::addr_of_mut!(MAIN_BUFFER);
     if !buffer.paint(hwnd, &paint, |memory| paint_chrome(app, memory)) {
         paint_chrome(app, dc);
@@ -3248,7 +4166,75 @@ unsafe fn paint(hwnd: HWND) {
     EndPaint(hwnd, &paint);
 }
 
-unsafe fn paint_chrome(app: &App, dc: HDC) {
+/// Draw a thin rounded progress track with real progress. An active transfer
+/// with no total gets a moving segment (never a frozen fixed fill); paused
+/// fills turn neutral and failed fills turn warm.
+unsafe fn paint_download_bar(
+    dc: HDC,
+    track: &RECT,
+    percent: Option<f32>,
+    active: bool,
+    paused: bool,
+    failed: bool,
+    now: u64,
+    track_brush: HBRUSH,
+) {
+    let height = (track.bottom - track.top).max(2);
+    let radius = (height / 2).max(1);
+    if !icons::fill_round_aa(dc, track, BUTTON_BG, radius as f32) {
+        fill_round(dc, track, track_brush, radius);
+    }
+    let span = track.right - track.left;
+    if span <= 2 {
+        return;
+    }
+    let color = if failed {
+        WARN
+    } else if paused {
+        TEXT_DIM
+    } else {
+        ACCENT
+    };
+    let fill_rect = if let Some(progress) = percent {
+        let frac = progress.clamp(0.0, 1.0);
+        let width = if failed { (span as f32 * frac) as i32 } else { (span as f32 * frac).max(if frac > 0.0 { 1.0 } else { 0.0 }) as i32 };
+        if width <= 0 {
+            None
+        } else {
+            Some(RECT {
+                left: track.left,
+                top: track.top,
+                right: track.left + width.min(span),
+                bottom: track.bottom,
+            })
+        }
+    } else if active && !paused {
+        let phase = (now % 1400) as f32 / 1400.0;
+        let bounce = 1.0 - (2.0 * phase - 1.0).abs();
+        let segment = ((span as f32) * 0.32).max(4.0).min(span as f32);
+        let travel = (span as f32 - segment).max(0.0);
+        let left = track.left + (travel * bounce) as i32;
+        Some(RECT {
+            left,
+            top: track.top,
+            right: left + segment as i32,
+            bottom: track.bottom,
+        })
+    } else {
+        None
+    };
+    if let Some(rect) = fill_rect {
+        let brush = unsafe { CreateSolidBrush(color) };
+        if !icons::fill_round_aa(dc, &rect, color, radius as f32) {
+            fill_round(dc, &rect, brush, radius);
+        }
+        unsafe {
+            DeleteObject(brush as *mut c_void);
+        }
+    }
+}
+
+unsafe fn paint_chrome(app: &mut App, dc: HDC) {
     let mut client: RECT = std::mem::zeroed();
     GetClientRect(app.hwnd, &mut client);
     if client.right <= 0 || client.bottom <= 0 {
@@ -3278,6 +4264,9 @@ unsafe fn paint_chrome(app: &App, dc: HDC) {
 
     let chrome = chrome_layout(app, client.right);
     let bar = chrome.bar;
+    // The pill, star and tabs are laid out from scratch on every paint; keep
+    // the EDIT on the same rect so a stale width can never cover the star.
+    place_edit(app, &bar);
     let icon_size = scaled(app, GLYPH);
     // The parent paints the full pill behind the centered edit band. GDI+
     // draws the outline and fill anti-aliased with true circular ends; the
@@ -3305,13 +4294,15 @@ unsafe fn paint_chrome(app: &App, dc: HDC) {
     }
     let show_download = downloads_visible(app);
     let download_active = downloads_active(app);
+    // One bookmark check per paint: it parses the active URL and scans the list.
+    let bookmarked = page_is_bookmarked(app);
     for (tool, icon) in [
         (Tool::Back, Icon::Back),
         (Tool::Forward, Icon::Forward),
         (Tool::Reload, Icon::Reload),
         (
             Tool::Star,
-            if page_is_bookmarked(app) {
+            if bookmarked {
                 Icon::StarFilled
             } else {
                 Icon::Star
@@ -3343,10 +4334,10 @@ unsafe fn paint_chrome(app: &App, dc: HDC) {
                 fill_round(dc, &rect, app.brush_hot, radius as i32);
             }
         }
-        let bookmarked = tool == Tool::Star && page_is_bookmarked(app);
+        let star_bookmarked = tool == Tool::Star && bookmarked;
         let color = if !enabled {
             TEXT_OFF
-        } else if bookmarked || accent {
+        } else if star_bookmarked || accent {
             ACCENT
         } else if hot {
             TEXT
@@ -3354,6 +4345,26 @@ unsafe fn paint_chrome(app: &App, dc: HDC) {
             ICON_TEXT
         };
         icons::draw(dc, icon, &centered_rect(&rect, icon_size), color);
+        if tool == Tool::Download && download_active {
+            let (percent, all_paused) = download_overall_progress(&app.downloads);
+            let now = GetTickCount64();
+            let track = RECT {
+                left: rect.left + scaled(app, 5),
+                top: rect.bottom - scaled(app, 4),
+                right: rect.right - scaled(app, 5),
+                bottom: rect.bottom - scaled(app, 2),
+            };
+            paint_download_bar(
+                dc,
+                &track,
+                percent,
+                true,
+                all_paused,
+                false,
+                now,
+                app.brush_button,
+            );
+        }
     }
 
     let active = active_id(app);
@@ -3468,7 +4479,7 @@ unsafe fn paint_chrome(app: &App, dc: HDC) {
             let left = hit.close.left + ((hit.close.right - hit.close.left) - size) / 2;
             let top = hit.close.top + ((hit.close.bottom - hit.close.top) - size) / 2;
             let drew = favicon
-                .is_some_and(|icon| icons::draw_hicon_aa(dc, icon, left, top, size, size));
+                .is_some_and(|icon| icons::draw_favicon(dc, icon, left, top, size));
             if !drew {
                 icons::draw(
                     dc,
@@ -3527,21 +4538,9 @@ unsafe fn paint_chrome(app: &App, dc: HDC) {
 
     let books_h = books_height(app);
     if books_h > 0 {
-        let books_bar = RECT {
-            left: 0,
-            top: bar_h,
-            right: client.right,
-            bottom: bar_h + books_h,
-        };
-        FillRect(dc, &books_bar, app.brush_books);
-        let footer = RECT {
-            left: 0,
-            top: books_bar.bottom - 1,
-            right: client.right,
-            bottom: books_bar.bottom,
-        };
-        FillRect(dc, &footer, app.brush_line);
-
+        // The bookmarks row has no strip fill and no divider line: icons and
+        // thin labels sit directly on the window background. Only a hovered
+        // or dragged chip gets a soft pill behind it.
         let books = book_hits(app, client.right);
         let old_font = SelectObject(dc, app.font_ui as *mut c_void);
         for hit in &books {
@@ -3554,24 +4553,21 @@ unsafe fn paint_chrome(app: &App, dc: HDC) {
             let book_drag = app
                 .drag_bookmark
                 .is_some_and(|drag| drag.dragging && drag.index == hit.index);
-            let fill = if book_drag {
-                BUTTON_PRESS
-            } else if book_hot {
-                BUTTON_HOT
-            } else {
-                BUTTON_BG
-            };
-            if !icons::fill_round_aa(dc, &hit.rect, fill, scaled(app, BOOKS) as f32 / 2.0) {
-                fill_round(
-                    dc,
-                    &hit.rect,
-                    if book_drag || book_hot {
-                        app.brush_hot
-                    } else {
-                        app.brush_button
-                    },
-                    scaled(app, BOOKS) / 2,
-                );
+            if book_drag || book_hot {
+                let fill = if book_drag { BUTTON_HOT } else { BUTTON_BG };
+                let radius = (hit.rect.bottom - hit.rect.top) as f32 / 2.0;
+                if !icons::fill_round_aa(dc, &hit.rect, fill, radius) {
+                    fill_round(
+                        dc,
+                        &hit.rect,
+                        if book_drag {
+                            app.brush_hot
+                        } else {
+                            app.brush_button
+                        },
+                        radius as i32,
+                    );
+                }
             }
             let middle = (hit.rect.top + hit.rect.bottom) / 2;
             let icon = app
@@ -3588,23 +4584,8 @@ unsafe fn paint_chrome(app: &App, dc: HDC) {
                 } else {
                     hit.rect.left + metrics.icon_left
                 };
-                unsafe {
-                    // Smooth GDI+ scaling from the icon's best frame; the
-                    // GDI path stays as a fallback when GDI+ is unavailable.
-                    if !icons::draw_hicon_aa(dc, icon, icon_left, middle - size / 2, size, size) {
-                        DrawIconEx(
-                            dc,
-                            icon_left,
-                            middle - size / 2,
-                            icon,
-                            size,
-                            size,
-                            0,
-                            ptr::null_mut(),
-                            DI_NORMAL,
-                        );
-                    }
-                }
+                // One exact-size blit of the icon pre-scaled at load time.
+                let _ = icons::draw_favicon(dc, icon, icon_left, middle - size / 2, size);
                 hit.rect.left + metrics.text_left
             } else {
                 let dot = scaled(app, 4);
@@ -3644,7 +4625,7 @@ unsafe fn paint_chrome(app: &App, dc: HDC) {
         }
         if let Some(drag) = app.drag_bookmark.filter(|drag| drag.dragging) {
             let slot = bookmark_drop_slot(&books, drag.x);
-            let gap = scaled(app, 4);
+            let gap = scaled(app, 2);
             let marker_x = if books.is_empty() {
                 scaled(app, PAD + 2)
             } else if slot == 0 {
@@ -3655,8 +4636,8 @@ unsafe fn paint_chrome(app: &App, dc: HDC) {
                 books.last().map_or(scaled(app, PAD), |hit| hit.rect.right + gap / 2)
             };
             let width = scaled(app, 3).max(2);
-            let top = scaled(app, BAR_H + 5);
-            let bottom = top + scaled(app, BOOKS - 10);
+            let top = scaled(app, BAR_H + 4);
+            let bottom = top + scaled(app, BOOKS - 8);
             let marker = RECT {
                 left: marker_x - width / 2,
                 top,
@@ -3686,7 +4667,7 @@ unsafe fn paint_chrome(app: &App, dc: HDC) {
             let color = if app.loader.done_at != 0 {
                 let left = app.loader.done_at.saturating_sub(GetTickCount64());
                 let t = (left as f32 / LOAD_FADE_MS as f32).clamp(0.0, 1.0);
-                mix_color(ACCENT, if books_h > 0 { BOOKS_BG } else { BAR }, t)
+                mix_color(ACCENT, if books_h > 0 { BG } else { BAR }, t)
             } else {
                 ACCENT
             };
@@ -3794,6 +4775,12 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, w: WPARAM, l: LPARAM) ->
                         loader_tick(app);
                     } else if w == TIMER_DEVTOOLS {
                         style_devtools_tick(app);
+                    } else if w == TIMER_DOWNLOAD {
+                        download_tick(app);
+                    } else if w == hid_chooser::TIMER_HID {
+                        if app.hid_chooser.is_some() || !hid_chooser::poll(app) {
+                            KillTimer(app.hwnd, hid_chooser::TIMER_HID);
+                        }
                     } else if w == check::TIMER_CHECK {
                         check::on_tick(app);
                     }
@@ -4208,9 +5195,11 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, w: WPARAM, l: LPARAM) ->
                 }
                 0
             }
-            WM_APP_DOWNLOAD_TOAST => {
-                if !APP.is_null() && w != 0 {
-                    handle_download_toast(app(), w);
+            WM_APP_DOWNLOAD_TICK => {
+                if !APP.is_null() {
+                    let app = app();
+                    app.download_tick_posted = false;
+                    download_tick(app);
                 }
                 0
             }
@@ -4937,9 +5926,12 @@ unsafe fn activate_tab(app: &mut App, id: usize) {
             loader_reset(app);
         }
         // Hand the keyboard to the new page now, so the first click or key
-        // lands in the page without a priming click on the window.
+        // lands in the page without a priming click on the window. Never take
+        // focus from an open downloads bubble (a download that just started
+        // keeps it in front) or from the HID chooser dialog.
         let fg = GetForegroundWindow();
-        if fg == app.hwnd || GetWindow(fg, GW_OWNER) == app.hwnd {
+        let floating = app.downloads_panel.is_some() || app.hid_chooser.is_some();
+        if !floating && (fg == app.hwnd || GetWindow(fg, GW_OWNER) == app.hwnd) {
             focus_page(app);
         }
     }
@@ -5090,7 +6082,7 @@ unsafe fn close_tab(app: &mut App, id: usize) {
     {
         // Keep the view alive but hidden and muted until its downloads settle.
         // Closing the controller stops the download state events, which would
-        // leave the toast and toolbar icon on "Downloading…" for a finished
+        // leave the panel and toolbar icon on "Downloading…" for a finished
         // file; a hidden WebView2 keeps playing audio without the mute.
         webview2::controller_put_visible(tab.controller, false);
         if !tab.core.is_null() {
@@ -5138,7 +6130,10 @@ unsafe fn close_tab(app: &mut App, id: usize) {
             app.active -= 1;
         }
         update_window_title(app);
-        InvalidateRect(app.hwnd, ptr::null(), 1);
+        // A tab count change can move the field cap; keep the EDIT and page
+        // bounds on the new bar geometry even when the closed tab was in the
+        // background.
+        layout(app);
     }
 }
 
@@ -5908,6 +6903,12 @@ unsafe fn webview_window_belongs(fg: HWND) -> bool {
 ///   resumes the active tab in place as soon as input or activation returns.
 unsafe fn idle_tick(app: &mut App) {
     let now = GetTickCount64();
+    // A WebHID chooser is a native dialog owned by Alice. Take it over with
+    // the Alice-styled overlay as soon as it appears; the short retry timer
+    // covers a dialog whose window exists before its title is set.
+    if app.hid_chooser.is_none() && hid_chooser::poll(app) {
+        SetTimer(app.hwnd, hid_chooser::TIMER_HID, hid_chooser::TITLE_WAIT_MS, ptr::null_mut());
+    }
     let minimized = IsIconic(app.hwnd) != 0;
     // The main menu popup and WebView2 dialogs are part of Alice. WebView2's
     // WebHID, WebUSB and WebSerial device choosers are separate windows owned
@@ -5924,7 +6925,8 @@ unsafe fn idle_tick(app: &mut App) {
         || owned_dialog
         || webview_window
         || app.menu.is_some()
-        || app.downloads_panel.is_some();
+        || app.downloads_panel.is_some()
+        || app.hid_chooser.is_some();
     // Isolated check runs and unattended proof scripts hold a foreground-like
     // state so an unfocused test window does not enter full rest before the
     // check can observe its fixtures.
@@ -7076,7 +8078,8 @@ unsafe fn handle_image_saved(app: &mut App, raw: usize) {
         return;
     }
     let message = unsafe { Box::from_raw(raw as *mut ImageSaveMessage) };
-    let (name, path, ok) = match message.result {
+    let source_url = message.url.clone();
+    let (name, path, ok, bytes) = match message.result {
         Ok((path, bytes)) => {
             let path_text = path.to_string_lossy().to_string();
             let name = path
@@ -7084,25 +8087,25 @@ unsafe fn handle_image_saved(app: &mut App, raw: usize) {
                 .map(|value| value.to_string_lossy().to_string())
                 .unwrap_or_else(|| path_text.clone());
             log(&format!("image saved · {name} · {bytes} bytes"));
-            (name, path_text, true)
+            (name, path_text, true, bytes as u64)
         }
         Err(error) => {
             log(&format!("image save failed · {error} · {}", message.url));
             let path = download_dir().join(&message.fallback);
-            (message.fallback, path.to_string_lossy().to_string(), false)
+            (message.fallback, path.to_string_lossy().to_string(), false, 0)
         }
     };
+    let now = unsafe { GetTickCount64() };
     let id = app.next_download;
     app.next_download += 1;
-    app.downloads.push(DownloadEntry {
-        id,
-        name: name.clone(),
-        path: path.clone(),
-        tab: 0,
-        active: false,
-        interrupted: !ok,
-        checked: false,
-    });
+    let mut entry = DownloadEntry::new(id, name.clone(), path.clone(), 0, false, now);
+    entry.interrupted = !ok;
+    entry.interrupt_reason = if ok { 0 } else { 1 };
+    entry.received = bytes;
+    entry.total = bytes;
+    entry.ended_at = now;
+    entry.uri = source_url;
+    app.downloads.push(entry);
     if ok {
         log(&format!("download · {name} · {path}"));
         log_download_icon(app, "complete");
@@ -7110,9 +8113,7 @@ unsafe fn handle_image_saved(app: &mut App, raw: usize) {
         log(&format!("download interrupted · {name}"));
         log_download_icon(app, "interrupted");
     }
-    refresh_downloads_tabs(app);
-    downloads_panel::refresh(app);
-    InvalidateRect(app.hwnd, ptr::null(), 0);
+    refresh_download_ui(app, true);
 }
 
 /// Open a link or image address from the page menu in a new active tab.
@@ -8002,8 +9003,9 @@ unsafe extern "system" fn controller_created(
 
 /// DownloadStarting: save straight into the Downloads folder, suppress the
 /// engine dialog, list the file in this session's Downloads page and watch
-/// the download operation so the toolbar icon and the toast report when the
-/// transfer ends. `tag` is the id of the tab that started it.
+/// the download operation so the downloads panel and toolbar icon report live
+/// progress and the end of the transfer. `tag` is the id of the tab that
+/// started it.
 unsafe fn on_download_starting(app: &mut App, tag: usize, args: *mut c_void) {
     let app_ptr = app as *mut App as *mut c_void;
     let suggested = webview2::download_starting_path(args);
@@ -8021,42 +9023,59 @@ unsafe fn on_download_starting(app: &mut App, tag: usize, args: *mut c_void) {
         .unwrap_or_else(|| target_text.clone());
     let id = app.next_download;
     app.next_download += 1;
-    app.downloads.push(DownloadEntry {
+    let now = GetTickCount64();
+    app.downloads.push(DownloadEntry::new(
         id,
-        name: name.clone(),
-        path: target_text.clone(),
-        tab: tag,
-        active: true,
-        interrupted: false,
-        checked: false,
-    });
+        name.clone(),
+        target_text.clone(),
+        tag,
+        true,
+        now,
+    ));
     log(&format!("download · {name} · {target_text}"));
     log_download_icon(app, "start");
-    download_toast::show(app, id);
     let operation = webview2::download_starting_operation(args);
     let mut state = -1i32;
+    let mut tracked: *mut c_void = ptr::null_mut();
     if !operation.is_null() {
         let state_hr = webview2::download_add_state_changed(operation, app_ptr, id, on_event);
+        let progress_hr =
+            webview2::download_add_progress_changed(operation, app_ptr, id, on_event);
+        if progress_hr < 0 {
+            log(&format!("download progress tracking unavailable · {name}"));
+        }
         if state_hr >= 0 {
-            // Read the state before releasing the operation; this catches a
-            // transfer that ended before the handler attached (for example a
-            // tiny cached file).
+            // Keep the operation reference from get_DownloadOperation for
+            // pause, resume and cancel; it is released when the transfer ends
+            // or leaves the list.
+            tracked = operation;
+            if let Some(entry) = app.downloads.iter_mut().find(|entry| entry.id == id) {
+                entry.operation = operation as usize;
+                entry.uri = webview2::download_uri(operation);
+                let (bytes, total) = webview2::download_bytes(operation);
+                download_apply_bytes(entry, bytes, total, now);
+                entry.can_resume = webview2::download_can_resume(operation);
+            }
+            // Read the state before returning; this catches a transfer that
+            // ended before the handler attached (for example a tiny cached file).
             state = webview2::download_state(operation);
         } else {
             log(&format!("download state tracking unavailable · {name}"));
+            webview2::com_release(operation);
         }
-        webview2::com_release(operation);
     } else {
         log(&format!("download state tracking unavailable · {name}"));
     }
     if state != 0 {
         // Completed, interrupted, or untracked: clear active so the button
         // cannot stay in the accent color forever.
-        on_download_state(app, id, state);
+        on_download_state(app, id, tracked, state);
     }
-    refresh_downloads_tabs(app);
-    downloads_panel::refresh(app);
-    InvalidateRect(app.hwnd, ptr::null(), 0);
+    // Show the downloads bubble as soon as a transfer starts. It replaces the
+    // old bottom toast: the new row carries live progress, speed, ETA and its
+    // Pause and Cancel buttons, and the bubble stays open when the file ends.
+    downloads_panel::open_for_download(app);
+    refresh_download_ui(app, true);
 }
 
 unsafe extern "system" fn on_event(
@@ -8073,7 +9092,11 @@ unsafe extern "system" fn on_event(
         let app = &mut *(app_ptr as *mut App);
         if kind == webview2::EVENT_DOWNLOAD_STATE {
             let state = webview2::download_state(sender);
-            on_download_state(app, tag, state);
+            on_download_state(app, tag, sender, state);
+            return;
+        }
+        if kind == webview2::EVENT_DOWNLOAD_PROGRESS {
+            on_download_progress(app, tag, sender);
             return;
         }
         // A download can also start from a kept view whose tab was closed.
@@ -8240,6 +9263,10 @@ unsafe extern "system" fn on_event(
                         webview2::core_execute_script(core, &cosmetic_script(&css));
                     }
                     check::inject(app, core);
+                }
+                if app.tabs[index].url.starts_with("alice:downloads") {
+                    refresh_downloads_tabs(app);
+                    sync_download_timer(app);
                 }
             }
             webview2::EVENT_SOURCE_CHANGED => {
@@ -8995,20 +10022,73 @@ mod tests {
 
     #[test]
     fn downloads_are_released_only_after_their_own_tab_finishes() {
-        let entry = |id: usize, tab: usize, active: bool| DownloadEntry {
-            id,
-            name: format!("file-{id}.bin"),
-            path: String::new(),
-            tab,
-            active,
-            interrupted: false,
-            checked: false,
+        let entry = |id: usize, tab: usize, active: bool| {
+            DownloadEntry::new(id, format!("file-{id}.bin"), String::new(), tab, active, 0)
         };
         let list = vec![entry(1, 7, true), entry(2, 8, false)];
         assert!(downloads_active_in_tab(&list, 7));
         assert!(!downloads_active_in_tab(&list, 8));
         let done = vec![entry(1, 7, false)];
         assert!(!downloads_active_in_tab(&done, 7));
+    }
+
+    #[test]
+    fn download_formatting_covers_bytes_speed_and_eta() {
+        assert_eq!(format_bytes(0), "0 B");
+        assert_eq!(format_bytes(512), "512 B");
+        assert_eq!(format_bytes(1536), "1.5 KB");
+        assert_eq!(format_bytes(1048576), "1.0 MB");
+        assert_eq!(format_bytes(15_000_000), "14.3 MB");
+        assert_eq!(format_speed(0.0), "0 B/s");
+        assert_eq!(format_speed(2_500_000.0), "2.4 MB/s");
+        assert_eq!(format_eta(0), "almost done");
+        assert_eq!(format_eta(45), "45 s left");
+        assert_eq!(format_eta(125), "2 min 5 s left");
+        assert_eq!(format_eta(7200), "2 h 0 min left");
+    }
+
+    #[test]
+    fn download_speed_smoothing_stall_and_overall_progress() {
+        let mut entry = DownloadEntry::new(1, "file.bin".to_string(), "file.bin".to_string(), 0, true, 1000);
+        download_apply_bytes(&mut entry, 1000, 10000, 1000);
+        assert_eq!(entry.speed_bps, 0.0);
+        download_apply_bytes(&mut entry, 11000, 10000, 1200);
+        assert!((entry.speed_bps - 50000.0).abs() < 0.01, "{}", entry.speed_bps);
+        assert_eq!(entry.percent(), Some(100));
+        let mut entry = DownloadEntry::new(2, "file.bin".to_string(), "file.bin".to_string(), 0, true, 1000);
+        download_apply_bytes(&mut entry, 8000, 100000, 1000);
+        download_apply_bytes(&mut entry, 28000, 100000, 1200);
+        let first = entry.speed_bps;
+        assert!((first - 100000.0).abs() < 0.01, "{first}");
+        download_apply_bytes(&mut entry, 48000, 100000, 1400);
+        let smoothed = entry.speed_bps;
+        assert!((smoothed - first).abs() < 0.01, "{smoothed}");
+        assert_eq!(download_eta_secs(&entry, 1400), Some(1));
+        assert!(!download_is_stalled(&entry, 5399));
+        download_apply_bytes(&mut entry, 48000, 100000, 5400);
+        assert!(download_is_stalled(&entry, 5400));
+        assert_eq!(download_speed_at(&entry, 5400), 0.0);
+        assert_eq!(download_eta_secs(&entry, 5400), None);
+        entry.paused = true;
+        assert!(!download_is_stalled(&entry, 6000));
+
+        let mut a = DownloadEntry::new(3, "a".to_string(), "a".to_string(), 0, true, 0);
+        a.total = 100;
+        a.received = 25;
+        let mut b = DownloadEntry::new(4, "b".to_string(), "b".to_string(), 0, true, 0);
+        b.total = 200;
+        b.received = 75;
+        let (fraction, paused) = download_overall_progress(&[a.clone(), b.clone()]);
+        assert!((fraction.unwrap() - (100.0 / 300.0)).abs() < 0.0001);
+        assert!(!paused);
+        let mut unknown = b.clone();
+        unknown.total = 0;
+        assert_eq!(download_overall_progress(&[a.clone(), unknown]).0, None);
+        a.paused = true;
+        b.paused = true;
+        let (_, paused) = download_overall_progress(&[a, b]);
+        assert!(paused);
+        assert_eq!(download_overall_progress(&[]).0, None);
     }
 
     #[test]
@@ -9095,7 +10175,8 @@ mod tests {
         assert_eq!(UI_FONT_WEIGHT, 100);
         assert_eq!(FIELD_RADIUS * 2, FIELD);
         assert_eq!(TAB_RADIUS * 2, FIELD);
-        assert_eq!(BOOKS, FIELD);
+        assert_eq!(BOOKS, 24);
+        assert!(BOOKS < FIELD);
         assert!(EDIT_BAND < FIELD);
         assert_eq!((FIELD - EDIT_BAND) % 2, 0);
         let html = new_tab_html(engine("ddg"));
@@ -9375,16 +10456,16 @@ mod tests {
 
     #[test]
     fn bookmark_chip_width_shrinks_with_text_and_is_compact_when_unnamed() {
-        assert_eq!(bookmark_chip_width_for(0, true, 96), 30);
-        assert_eq!(bookmark_chip_width_for(0, false, 96), 30);
+        assert_eq!(bookmark_chip_width_for(0, true, 96), 26);
+        assert_eq!(bookmark_chip_width_for(0, false, 96), 26);
         let short = bookmark_chip_width_for(18, true, 96);
         let medium = bookmark_chip_width_for(60, true, 96);
         let long = bookmark_chip_width_for(400, true, 96);
         assert!(short < medium && medium < long);
-        assert_eq!(short, 30 + 18 + 10);
+        assert_eq!(short, 24 + 18 + 7 + 1);
         assert_eq!(long, 208);
-        assert!(bookmark_chip_width_for(18, false, 96) < short);
-        assert_eq!(bookmark_chip_width_for(0, true, 144), 45);
+        assert_eq!(bookmark_chip_width_for(18, false, 96), short);
+        assert_eq!(bookmark_chip_width_for(0, true, 144), 39);
     }
 
     #[test]
@@ -9488,6 +10569,44 @@ mod tests {
         assert_eq!(empty.bar.edit.right - empty.bar.edit.left, FIELD_MAX);
         assert_eq!(empty.new_tab.left, empty.bar.edit.right + GAP);
         assert!(empty.bar.zoom.right == empty.bar.zoom.left);
+    }
+
+    #[test]
+    fn crowded_bars_cap_the_field_and_keep_the_edit_clear_of_the_star() {
+        for dpi in [96u32, 120, 144, 192] {
+            let cap = sc(dpi, FIELD_MAX);
+            for width in [560, 800, 1184, 1400, 1600, 1920] {
+                for count in 0..=16usize {
+                    let ids: Vec<usize> = (1..=count).collect();
+                    for (zoom, download) in [(false, false), (true, true)] {
+                        let layout = chrome_geometry(
+                            width,
+                            dpi,
+                            ids.iter().copied(),
+                            Some(0),
+                            zoom,
+                            download,
+                        );
+                        let bar = &layout.bar;
+                        let field = bar.edit.right - bar.edit.left;
+                        assert!(
+                            field <= cap,
+                            "field {field} over cap {cap} at {dpi} dpi, width {width} tabs {count}"
+                        );
+                        let edit = edit_rect(bar, dpi);
+                        assert!(
+                            edit.right < bar.star.left,
+                            "edit {} reaches star {} at {dpi} dpi, width {width} tabs {count}",
+                            edit.right,
+                            bar.star.left
+                        );
+                        assert!(edit.left >= bar.edit.left && edit.right <= bar.edit.right);
+                        assert!(edit.top >= bar.edit.top && edit.bottom <= bar.edit.bottom);
+                        assert!(bar.star.right <= bar.edit.right);
+                    }
+                }
+            }
+        }
     }
 
     #[test]
@@ -9621,28 +10740,42 @@ mod tests {
 
     #[test]
     fn bookmark_favicons_use_bounded_candidates_and_complete_ico_files() {
+        // High-resolution Apple touch icon first, then the root favicon.
         assert_eq!(
             bookmark_ui::favicon_urls("example.com"),
             vec![
+                "https://example.com/apple-touch-icon.png".to_string(),
                 "https://example.com/favicon.ico".to_string(),
                 "https://www.example.com/favicon.ico".to_string()
             ]
         );
         assert_eq!(
             bookmark_ui::favicon_urls("www.example.com"),
-            vec!["https://www.example.com/favicon.ico".to_string()]
+            vec![
+                "https://www.example.com/apple-touch-icon.png".to_string(),
+                "https://www.example.com/favicon.ico".to_string()
+            ]
         );
         assert_eq!(
             bookmark_ui::favicon_urls("127.0.0.1"),
-            vec!["https://127.0.0.1/favicon.ico".to_string()]
+            vec![
+                "https://127.0.0.1/apple-touch-icon.png".to_string(),
+                "https://127.0.0.1/favicon.ico".to_string()
+            ]
         );
         assert_eq!(
             bookmark_ui::favicon_urls("blog.example.com"),
-            vec!["https://blog.example.com/favicon.ico".to_string()]
+            vec![
+                "https://blog.example.com/apple-touch-icon.png".to_string(),
+                "https://blog.example.com/favicon.ico".to_string()
+            ]
         );
         assert_eq!(
             bookmark_ui::favicon_urls("example.co.uk"),
-            vec!["https://example.co.uk/favicon.ico".to_string()]
+            vec![
+                "https://example.co.uk/apple-touch-icon.png".to_string(),
+                "https://example.co.uk/favicon.ico".to_string()
+            ]
         );
         assert!(!bookmark_ui::valid_ico(b"<html></html>"));
         let mut ico = vec![0u8, 0, 1, 0, 1, 0];
@@ -9688,15 +10821,19 @@ mod tests {
         let html = "<html><head>\
             <link href=\"https://cdn.example/icon.png\" rel=\"shortcut icon\" type=\"image/x-icon\"/>\
             <link rel=\"apple-touch-icon\" href=\"/apple.png\">\
+            <link rel=\"icon\" sizes=\"32x32\" href=\"/small.png\">\
+            <link rel=\"icon\" type=\"image/svg+xml\" href=\"/logo.svg\">\
             <link rel=\"mask-icon\" href=\"/mask.svg\">\
             <link rel=\"manifest\" href=\"/app/manifest.json\">\
             <link rel=\"stylesheet\" href=\"/site.css\"></head></html>";
         let (icons, manifest) = bookmark_ui::parse_icon_links(html, "discord.com");
+        // Apple touch art first, then declared sizes largest first; SVG skipped.
         assert_eq!(
             icons,
             vec![
-                "https://cdn.example/icon.png".to_string(),
-                "https://discord.com/apple.png".to_string()
+                "https://discord.com/apple.png".to_string(),
+                "https://discord.com/small.png".to_string(),
+                "https://cdn.example/icon.png".to_string()
             ]
         );
         assert_eq!(
@@ -9944,14 +11081,17 @@ mod tests {
 
     #[test]
     fn download_button_shows_next_to_menu_and_tracks_download_state() {
-        let entry = |id: usize, active: bool, checked: bool| DownloadEntry {
-            id,
-            name: format!("file-{id}.bin"),
-            path: format!("C:\\Downloads\\file-{id}.bin"),
-            tab: 0,
-            active,
-            interrupted: false,
-            checked,
+        let entry = |id: usize, active: bool, checked: bool| {
+            let mut entry = DownloadEntry::new(
+                id,
+                format!("file-{id}.bin"),
+                format!("C:\\Downloads\\file-{id}.bin"),
+                0,
+                active,
+                0,
+            );
+            entry.checked = checked;
+            entry
         };
         assert!(!downloads_visible_in(&[]));
         assert!(!downloads_active_in(&[]));
@@ -9991,8 +11131,12 @@ mod tests {
     fn downloads_page_links_files_and_marks_progress_state() {
         let source = include_str!("app/pages.rs");
         assert!(source.contains("alice:downloads?open={}"));
-        assert!(source.contains("dl-state active"));
-        assert!(source.contains("dl-state interrupted"));
+        assert!(source.contains(".dl-state.active"));
+        assert!(source.contains(".dl-state.interrupted"));
+        assert!(source.contains("dl-state {}"));
+        assert!(source.contains("__aliceDownloadsBody"));
+        assert!(source.contains("__aliceDownloadsProgress"));
+        assert!(source.contains("alice:downloads?{query}"));
         assert!(source.contains("No downloads yet."));
         assert!(!source.contains("Drag a chip to reorder"));
         assert!(!source.contains("uBlock Origin hosts are refused"));
@@ -10006,6 +11150,12 @@ mod tests {
         assert_eq!(download_query("open=7"), ("open", "7"));
         assert_eq!(download_query("folder"), ("folder", ""));
         assert_eq!(download_query("clear"), ("clear", ""));
+        assert_eq!(download_query("action=pause&id=3"), ("pause", "3"));
+        assert_eq!(download_query("action=resume&id=12"), ("resume", "12"));
+        assert_eq!(download_query("action=cancel&id=4"), ("cancel", "4"));
+        assert_eq!(download_query("action=reveal&id=5"), ("reveal", "5"));
+        assert_eq!(download_query("action=copy&id=6"), ("copy", "6"));
+        assert_eq!(download_query("pause=8"), ("pause", "8"));
     }
 }
 
@@ -10065,7 +11215,29 @@ unsafe fn shutdown() {
                 webview2::com_release(tab.controller);
             }
         }
+        hid_chooser::shutdown(app);
         start_pending_update(app);
+        if app.download_timer_on {
+            KillTimer(app.hwnd, TIMER_DOWNLOAD);
+            app.download_timer_on = false;
+        }
+        let mut operations: Vec<usize> = app
+            .downloads
+            .iter_mut()
+            .filter_map(|entry| {
+                let operation = entry.operation;
+                entry.operation = 0;
+                if operation != 0 {
+                    Some(operation)
+                } else {
+                    None
+                }
+            })
+            .collect();
+        operations.extend(app.retired_ops.drain(..));
+        for operation in operations {
+            webview2::com_release(operation as *mut c_void);
+        }
         if !app.env.is_null() {
             webview2::com_release(app.env);
             app.env = ptr::null_mut();

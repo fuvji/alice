@@ -111,6 +111,7 @@ pub const EVENT_DOWNLOAD_STATE: u32 = 14;
 pub const EVENT_WEB_MESSAGE: u32 = 15;
 pub const EVENT_EXTERNAL_URI: u32 = 16;
 pub const EVENT_FULLSCREEN: u32 = 17;
+pub const EVENT_DOWNLOAD_PROGRESS: u32 = 18;
 
 /// WebView2 permission kinds (COREWEBVIEW2_PERMISSION_KIND).
 pub const PERMISSION_MICROPHONE: i32 = 1;
@@ -2098,6 +2099,25 @@ pub unsafe fn download_add_state_changed(
     unsafe { add(operation, handler, &mut token) }
 }
 
+/// Subscribe to BytesReceivedChanged on an ICoreWebView2DownloadOperation
+/// (slot 3). This event drives the live progress, speed and percentage.
+pub unsafe fn download_add_progress_changed(
+    operation: *mut c_void,
+    app: *mut c_void,
+    tag: usize,
+    callback: EventCallback,
+) -> Hr {
+    if operation.is_null() {
+        return 0x8000_4002u32 as i32;
+    }
+    let table = unsafe { *(operation as *mut *const *const c_void) };
+    let handler = unsafe { event_handler(app, tag, EVENT_DOWNLOAD_PROGRESS, callback) };
+    let add: unsafe extern "system" fn(*mut c_void, *mut EventHandler, *mut Token) -> Hr =
+        unsafe { std::mem::transmute(*table.add(3)) };
+    let mut token: Token = 0;
+    unsafe { add(operation, handler, &mut token) }
+}
+
 /// Current COREWEBVIEW2_DOWNLOAD_STATE of an operation (slot 16):
 /// 0 = in progress, 1 = interrupted, 2 = completed.
 pub unsafe fn download_state(operation: *mut c_void) -> i32 {
@@ -2112,6 +2132,99 @@ pub unsafe fn download_state(operation: *mut c_void) -> i32 {
         return 1;
     }
     state
+}
+
+/// Bytes received and expected total (slots 13 and 12). A total below zero
+/// or zero means the server sent no usable Content-Length.
+pub unsafe fn download_bytes(operation: *mut c_void) -> (i64, i64) {
+    if operation.is_null() {
+        return (0, -1);
+    }
+    let table = unsafe { *(operation as *mut *const *const c_void) };
+    let received: unsafe extern "system" fn(*mut c_void, *mut i64) -> Hr =
+        unsafe { std::mem::transmute(*table.add(13)) };
+    let total: unsafe extern "system" fn(*mut c_void, *mut i64) -> Hr =
+        unsafe { std::mem::transmute(*table.add(12)) };
+    let mut bytes = 0i64;
+    let mut expected = -1i64;
+    unsafe {
+        let _ = received(operation, &mut bytes);
+        let _ = total(operation, &mut expected);
+    }
+    (bytes, expected)
+}
+
+/// COREWEBVIEW2_DOWNLOAD_INTERRUPT_REASON (slot 17). 0 when not interrupted.
+pub unsafe fn download_interrupt_reason(operation: *mut c_void) -> i32 {
+    if operation.is_null() {
+        return 0;
+    }
+    let table = unsafe { *(operation as *mut *const *const c_void) };
+    let get: unsafe extern "system" fn(*mut c_void, *mut i32) -> Hr =
+        unsafe { std::mem::transmute(*table.add(17)) };
+    let mut reason = 0i32;
+    if unsafe { get(operation, &mut reason) } < 0 {
+        return 0;
+    }
+    reason
+}
+
+/// get_CanResume (slot 21): the operation may be resumed after an interruption.
+pub unsafe fn download_can_resume(operation: *mut c_void) -> bool {
+    if operation.is_null() {
+        return false;
+    }
+    let table = unsafe { *(operation as *mut *const *const c_void) };
+    let get: unsafe extern "system" fn(*mut c_void, *mut i32) -> Hr =
+        unsafe { std::mem::transmute(*table.add(21)) };
+    let mut value = 0i32;
+    unsafe { get(operation, &mut value) >= 0 && value != 0 }
+}
+
+/// Pause, Resume and Cancel on the download operation (slots 19, 20 and 18).
+pub unsafe fn download_pause(operation: *mut c_void) -> Hr {
+    if operation.is_null() {
+        return 0x8000_4002u32 as i32;
+    }
+    let table = unsafe { *(operation as *mut *const *const c_void) };
+    let call: unsafe extern "system" fn(*mut c_void) -> Hr =
+        unsafe { std::mem::transmute(*table.add(19)) };
+    unsafe { call(operation) }
+}
+
+pub unsafe fn download_resume(operation: *mut c_void) -> Hr {
+    if operation.is_null() {
+        return 0x8000_4002u32 as i32;
+    }
+    let table = unsafe { *(operation as *mut *const *const c_void) };
+    let call: unsafe extern "system" fn(*mut c_void) -> Hr =
+        unsafe { std::mem::transmute(*table.add(20)) };
+    unsafe { call(operation) }
+}
+
+pub unsafe fn download_cancel(operation: *mut c_void) -> Hr {
+    if operation.is_null() {
+        return 0x8000_4002u32 as i32;
+    }
+    let table = unsafe { *(operation as *mut *const *const c_void) };
+    let call: unsafe extern "system" fn(*mut c_void) -> Hr =
+        unsafe { std::mem::transmute(*table.add(18)) };
+    unsafe { call(operation) }
+}
+
+/// Source URI of the operation (slot 9).
+pub unsafe fn download_uri(operation: *mut c_void) -> String {
+    if operation.is_null() {
+        return String::new();
+    }
+    let table = unsafe { *(operation as *mut *const *const c_void) };
+    let get: unsafe extern "system" fn(*mut c_void, *mut *mut u16) -> Hr =
+        unsafe { std::mem::transmute(*table.add(9)) };
+    let mut uri = std::ptr::null_mut();
+    if unsafe { get(operation, &mut uri) } < 0 {
+        return String::new();
+    }
+    unsafe { crate::win32::take_com_string(uri) }
 }
 
 /// Frame carried by a FrameCreated event args object (slot 3, owned ref).
