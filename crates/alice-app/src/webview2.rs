@@ -110,6 +110,7 @@ pub const EVENT_DOWNLOAD_STARTING: u32 = 13;
 pub const EVENT_DOWNLOAD_STATE: u32 = 14;
 pub const EVENT_WEB_MESSAGE: u32 = 15;
 pub const EVENT_EXTERNAL_URI: u32 = 16;
+pub const EVENT_FULLSCREEN: u32 = 17;
 
 /// WebView2 permission kinds (COREWEBVIEW2_PERMISSION_KIND).
 pub const PERMISSION_MICROPHONE: i32 = 1;
@@ -349,9 +350,10 @@ pub struct CoreVtbl {
     pub _add_host_object_to_script: *const c_void,
     pub _remove_host_object_from_script: *const c_void,
     pub open_devtools_window: unsafe extern "system" fn(*mut c_void) -> Hr,
-    pub _add_contains_full_screen_element_changed: *const c_void,
+    pub add_contains_full_screen_element_changed:
+        unsafe extern "system" fn(*mut c_void, *mut EventHandler, *mut Token) -> Hr,
     pub _remove_contains_full_screen_element_changed: *const c_void,
-    pub _get_contains_full_screen_element: *const c_void,
+    pub get_contains_full_screen_element: unsafe extern "system" fn(*mut c_void, *mut i32) -> Hr,
     pub add_web_resource_requested:
         unsafe extern "system" fn(*mut c_void, *mut EventHandler, *mut Token) -> Hr,
     pub _remove_web_resource_requested: *const c_void,
@@ -525,7 +527,7 @@ pub struct AccelArgsVtbl {
     pub release: *const c_void,
     pub get_key_event_kind: unsafe extern "system" fn(*mut c_void, *mut i32) -> Hr,
     pub get_virtual_key: unsafe extern "system" fn(*mut c_void, *mut u32) -> Hr,
-    pub _get_key_event_lparam: *const c_void,
+    pub get_key_event_lparam: unsafe extern "system" fn(*mut c_void, *mut isize) -> Hr,
     pub _get_physical_key_status: *const c_void,
     pub _get_handled: *const c_void,
     pub put_handled: unsafe extern "system" fn(*mut c_void, i32) -> Hr,
@@ -1674,6 +1676,19 @@ pub unsafe fn accelerator_key(args: *mut c_void) -> u32 {
     key
 }
 
+/// True when the accelerator key event is an auto-repeat (KeyEventLParam bit
+/// 30, the same bit as WM_KEYDOWN lParam). Holding F11 must toggle once.
+pub unsafe fn accelerator_key_repeat(args: *mut c_void) -> bool {
+    // KeyEventLParam is an INT in the WebView2 IDL; an isize slot stays safe
+    // whether the engine writes 4 or 8 bytes.
+    let mut lparam: isize = 0;
+    unsafe {
+        let get = vtbl::<AccelArgsVtbl>(args).get_key_event_lparam;
+        (get)(args, &mut lparam);
+    }
+    (lparam as usize & (1 << 30)) != 0
+}
+
 pub unsafe fn accelerator_key_kind(args: *mut c_void) -> i32 {
     let mut kind = 1i32;
     unsafe {
@@ -1979,6 +1994,35 @@ pub unsafe fn core_add_download_starting(
     let hr = unsafe { add(object, handler, &mut token) };
     unsafe { com_release(object) };
     hr
+}
+
+/// Subscribe to ContainsFullScreenElementChanged on ICoreWebView2 (slot 52).
+/// The event fires when the document enters or leaves an HTML fullscreen
+/// element, such as a video player's fullscreen button or a page script.
+pub unsafe fn core_add_fullscreen_changed(
+    core: *mut c_void,
+    app: *mut c_void,
+    tag: usize,
+    callback: EventCallback,
+) -> Hr {
+    if core.is_null() {
+        return 0x8000_4002u32 as i32;
+    }
+    let handler = unsafe { event_handler(app, tag, EVENT_FULLSCREEN, callback) };
+    let add = unsafe { vtbl::<CoreVtbl>(core).add_contains_full_screen_element_changed };
+    let mut token: Token = 0;
+    unsafe { add(core, handler, &mut token) }
+}
+
+/// True while the view's document holds a fullscreen element
+/// (ICoreWebView2 slot 54, get_ContainsFullScreenElement).
+pub unsafe fn core_contains_fullscreen(core: *mut c_void) -> bool {
+    if core.is_null() {
+        return false;
+    }
+    let get = unsafe { vtbl::<CoreVtbl>(core).get_contains_full_screen_element };
+    let mut value = 0i32;
+    unsafe { get(core, &mut value) >= 0 && value != 0 }
 }
 
 /// Suggested file path of a DownloadStarting event args object (slot 6).

@@ -130,10 +130,16 @@ const MEDIA_PROBE_STALE_MS: u64 = 1_000;
 /// Minimum background time before rest, with probes at each tick, so capture
 /// that resolves just after minimize is seen before any tab is suspended.
 const MEDIA_PROBE_SETTLE_MS: u64 = 750;
+/// After a tab's media stops, the tab keeps its media hold for this long so a
+/// site can loop the track or start the next one before the governor rests
+/// the session or sleeps the tab.
+const MEDIA_END_GRACE_MS: u64 = 8_000;
 const MEDIA_PROBE_SCRIPT: &str = "(() => { try { const c = (typeof window.__aliceCaptureActive === 'function') ? window.__aliceCaptureActive() : 0; const p = (typeof window.__aliceMediaPlaying === 'function') ? window.__aliceMediaPlaying() : 0; const l = (typeof window.__aliceLiveSockets === 'function') ? window.__aliceLiveSockets() : 0; return (c * 65536) + (p * 256) + l; } catch (_) { return 0; } })()";
 /// Largest probe answer the native side accepts: 64 of each counter.
 const MEDIA_PROBE_MAX: u32 = (64 << 16) + (64 << 8) + 64;
 const SIZE_MINIMIZED: usize = 1;
+/// Page script that leaves HTML fullscreen when the window leaves fullscreen.
+const EXIT_FULLSCREEN_SCRIPT: &str = "(() => { try { if (document.fullscreenElement && document.exitFullscreen) { const done = document.exitFullscreen(); if (done && done.catch) done.catch(() => {}); } } catch (_) {} })()";
 
 const ADDRESS_HINT: &str = "Search or enter address";
 const NEW_TAB: i32 = 28;
@@ -186,6 +192,8 @@ const WM_APP_IMAGE_SAVED: u32 = 0x8011;
 const WM_APP_WALLPAPER: u32 = 0x8012;
 const WM_APP_MEDIA: u32 = 0x8013;
 const WM_APP_DOWNLOAD_TOAST: u32 = 0x8014;
+/// A download ended; close any kept tab views that have nothing left to track.
+const WM_APP_ORPHAN_DONE: u32 = 0x8015;
 /// Posted to an owned popup window to close it after the activation that
 /// dismissed it finished, so the click that dismissed it reaches the page.
 const WM_APP_POPUP_DISMISS: u32 = 0x80F0;
@@ -283,6 +291,9 @@ struct Tab {
     /// The page is playing audio or video (including muted video). This holds
     /// the session only while the tab is active, so hidden media tabs rest.
     media_playing: bool,
+    /// Tick until which the tab still counts as a media holder after its
+    /// media stopped, so a site can loop or start its next track first.
+    media_hold_until: u64,
     /// The page holds an open WebSocket. Chat and team web apps use this so
     /// the session stays in moderate idle and never drops the connection.
     websocket_live: bool,
@@ -347,12 +358,33 @@ struct DownloadEntry {
     id: usize,
     name: String,
     path: String,
+    /// Id of the tab that started the transfer; 0 when it had no tab.
+    tab: usize,
     /// The engine is still writing the file.
     active: bool,
     /// The engine reported a failed or interrupted transfer.
     interrupted: bool,
     /// The user opened the file from the Downloads page or panel.
     checked: bool,
+}
+
+/// A closed tab's view, kept alive but hidden while downloads it started are
+/// still running. Closing the controller stops its download state events, so
+/// the toast and toolbar icon would stay on "Downloading…" for a file that
+/// already finished. The view is released once its last download settles.
+struct OrphanTab {
+    tab: usize,
+    controller: *mut c_void,
+    core: *mut c_void,
+}
+
+/// Window state saved when fullscreen starts and restored when it ends.
+#[derive(Clone, Copy)]
+struct FullscreenRestore {
+    style: isize,
+    exstyle: isize,
+    rect: RECT,
+    zoomed: bool,
 }
 
 /// Loading bar state for the active tab: a thin iris pill on the bottom edge
@@ -405,6 +437,16 @@ struct App {
     bookmarks: Vec<Bookmark>,
     downloads: Vec<DownloadEntry>,
     next_download: usize,
+    /// Closed tabs whose views stay alive while their downloads run.
+    orphan_tabs: Vec<OrphanTab>,
+    /// Fullscreen: the window is a borderless topmost popup that covers the
+    /// whole monitor (taskbar included) and the chrome is hidden.
+    fullscreen: bool,
+    /// Fullscreen was entered by a page element (a video player). Leaving it
+    /// also exits the page's fullscreen element.
+    fullscreen_from_page: bool,
+    /// Window state to put back when fullscreen ends.
+    fullscreen_restore: Option<FullscreenRestore>,
     dpi: u32,
     initial: String,
     edit_focused: bool,
@@ -867,6 +909,10 @@ pub fn run() {
             bookmarks,
             downloads: Vec::new(),
             next_download: 1,
+            orphan_tabs: Vec::new(),
+            fullscreen: false,
+            fullscreen_from_page: false,
+            fullscreen_restore: None,
             dpi,
             initial,
             edit_focused: false,
@@ -1789,6 +1835,11 @@ fn downloads_visible_in(downloads: &[DownloadEntry]) -> bool {
     downloads.iter().any(|entry| entry.active || !entry.checked)
 }
 
+/// True when a download started by this tab id is still running.
+fn downloads_active_in_tab(downloads: &[DownloadEntry], tab: usize) -> bool {
+    downloads.iter().any(|entry| entry.tab == tab && entry.active)
+}
+
 fn downloads_active(app: &App) -> bool {
     downloads_active_in(&app.downloads)
 }
@@ -1865,6 +1916,10 @@ unsafe fn on_download_state(app: &mut App, id: usize, state: i32) {
     refresh_downloads_tabs(app);
     downloads_panel::refresh(app);
     InvalidateRect(app.hwnd, ptr::null(), 0);
+    if !active && !app.orphan_tabs.is_empty() {
+        // Release kept views outside the engine callback that reported this.
+        PostMessageW(app.hwnd, WM_APP_ORPHAN_DONE, 0, 0);
+    }
 }
 
 /// Run a Windows shell verb (`open`) on a folder, file or URI. True when the
@@ -1917,10 +1972,18 @@ fn open_download_folder() {
 }
 
 /// Clear the in-memory download list, hide the button when nothing is pending
-/// and close an open, now empty panel. Files on disk stay untouched.
+/// and close an open, now empty panel. Files on disk stay untouched. Active
+/// transfers stay tracked: dropping them would hide the toolbar icon, freeze
+/// the toast and let a kept view of a closed tab be released before its file
+/// is written.
 unsafe fn clear_downloads(app: &mut App) {
-    download_toast::close(app);
-    app.downloads.clear();
+    app.downloads.retain(|entry| entry.active);
+    if !downloads_active(app) {
+        download_toast::close(app);
+        if !app.orphan_tabs.is_empty() {
+            PostMessageW(app.hwnd, WM_APP_ORPHAN_DONE, 0, 0);
+        }
+    }
     log("downloads cleared");
     log_download_icon(app, "clear");
     downloads_panel::refresh(app);
@@ -2915,6 +2978,23 @@ unsafe fn layout(app: &mut App) {
     if GetClientRect(app.hwnd, &mut client) == 0 {
         return;
     }
+    if app.fullscreen {
+        // Fullscreen: no toolbar or bookmark bar; the page covers the client.
+        if let Some(index) = active_index(app) {
+            let controller = app.tabs[index].controller;
+            if !controller.is_null() {
+                let bounds = RECT {
+                    left: 0,
+                    top: 0,
+                    right: client.right,
+                    bottom: client.bottom,
+                };
+                webview2::controller_put_bounds(controller, bounds);
+            }
+        }
+        InvalidateRect(app.hwnd, ptr::null(), 1);
+        return;
+    }
     let bar = chrome_layout(app, client.right).bar;
     let bar_h = scaled(app, BAR_H);
 
@@ -3175,6 +3255,10 @@ unsafe fn paint_chrome(app: &App, dc: HDC) {
         return;
     }
     FillRect(dc, &client, app.brush_bg);
+    if app.fullscreen {
+        // Fullscreen: the page covers the client and no chrome is drawn.
+        return;
+    }
 
     let bar_h = scaled(app, BAR_H);
     let top_bar = RECT {
@@ -3654,18 +3738,34 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, w: WPARAM, l: LPARAM) ->
                 if !APP.is_null() {
                     let app = app();
                     rebuild_for_dpi(app, (w & 0xffff) as u32);
-                    let suggested = l as *const RECT;
-                    if !suggested.is_null() {
-                        let rect = *suggested;
-                        SetWindowPos(
-                            app.hwnd,
-                            ptr::null_mut(),
-                            rect.left,
-                            rect.top,
-                            rect.right - rect.left,
-                            rect.bottom - rect.top,
-                            SWP_NOZORDER | SWP_NOACTIVATE,
-                        );
+                    if app.fullscreen {
+                        // Fullscreen fills the monitor at the new scale; the
+                        // suggested normal rect must not shrink it.
+                        if let Some(rect) = window_monitor_rect(app.hwnd) {
+                            SetWindowPos(
+                                app.hwnd,
+                                HWND_TOPMOST,
+                                rect.left,
+                                rect.top,
+                                rect.right - rect.left,
+                                rect.bottom - rect.top,
+                                SWP_NOACTIVATE,
+                            );
+                        }
+                    } else {
+                        let suggested = l as *const RECT;
+                        if !suggested.is_null() {
+                            let rect = *suggested;
+                            SetWindowPos(
+                                app.hwnd,
+                                ptr::null_mut(),
+                                rect.left,
+                                rect.top,
+                                rect.right - rect.left,
+                                rect.bottom - rect.top,
+                                SWP_NOZORDER | SWP_NOACTIVATE,
+                            );
+                        }
                     }
                     layout(app);
                     InvalidateRect(app.hwnd, ptr::null(), 1);
@@ -4006,7 +4106,7 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, w: WPARAM, l: LPARAM) ->
                         if app.resting {
                             wake_rest(app);
                         }
-                        handle_shortcut(app, w as i32, false);
+                        handle_shortcut(app, w as i32, false, (l as usize & (1 << 30)) != 0);
                     }
                 }
                 0
@@ -4111,6 +4211,12 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, w: WPARAM, l: LPARAM) ->
             WM_APP_DOWNLOAD_TOAST => {
                 if !APP.is_null() && w != 0 {
                     handle_download_toast(app(), w);
+                }
+                0
+            }
+            WM_APP_ORPHAN_DONE => {
+                if !APP.is_null() {
+                    release_finished_orphans(app());
                 }
                 0
             }
@@ -4326,6 +4432,7 @@ unsafe fn new_tab_ex(
         muted: false,
         media_capture: false,
         media_playing: false,
+        media_hold_until: 0,
         websocket_live: false,
         media_probe_pending: false,
         media_probe_at: 0,
@@ -4516,10 +4623,26 @@ fn cancel_bookmark_drag(app: &mut App) -> bool {
 
 /// True when a tab's media state should hold the session awake: audible,
 /// live capture or a connected call from any tab, or playing media in the
-/// active tab only, so hidden muted video tabs sleep and rest.
-fn tab_holds_media(tab: &Tab, is_active: bool) -> bool {
-    !tab.controller.is_null()
+/// active tab only, so hidden muted video tabs sleep and rest. A tab whose
+/// media just stopped keeps the hold through the media-end grace window so a
+/// site can loop the track or start the next one before the governor acts.
+fn tab_holds_media(tab: &Tab, is_active: bool, now: u64) -> bool {
+    if tab.controller.is_null() {
+        return false;
+    }
+    if tab.audible || tab.media_capture || (tab.media_playing && is_active) {
+        return true;
+    }
+    tab.media_hold_until != 0 && now < tab.media_hold_until
+}
+
+/// Arm the media-end grace for a tab that live media holds right now.
+fn refresh_media_hold(tab: &mut Tab, is_active: bool, now: u64) {
+    if !tab.controller.is_null()
         && (tab.audible || tab.media_capture || (tab.media_playing && is_active))
+    {
+        tab.media_hold_until = now.saturating_add(MEDIA_END_GRACE_MS);
+    }
 }
 
 /// Set a tab's playing-media state and log only real changes.
@@ -4750,6 +4873,11 @@ unsafe fn activate_tab(app: &mut App, id: usize) {
     let Some(index) = tab_index(app, id) else {
         return;
     };
+    // A page fullscreen belongs to the tab that entered it; leaving the tab
+    // leaves the page fullscreen too. F11 fullscreen stays across tab switches.
+    if app.fullscreen && app.fullscreen_from_page {
+        exit_fullscreen(app, true);
+    }
     if app.resting {
         wake_rest(app);
     }
@@ -4944,6 +5072,9 @@ unsafe fn close_tab(app: &mut App, id: usize) {
         return;
     };
     let was_active = active_index(app) == Some(index);
+    if was_active && app.fullscreen && app.fullscreen_from_page {
+        exit_fullscreen(app, true);
+    }
     let mut tab = app.tabs.remove(index);
     log(&format!("tab {id} closed"));
     if let Some(pending) = tab.pending_window.take() {
@@ -4951,6 +5082,29 @@ unsafe fn close_tab(app: &mut App, id: usize) {
     }
     clear_tab_frames(&mut tab);
 
+    // Closing the last tab exits Alice at once, so it cannot keep a download:
+    // hold the view only while another tab keeps the window open.
+    if app.tabs.len() > 1
+        && !tab.controller.is_null()
+        && downloads_active_in_tab(&app.downloads, tab.id)
+    {
+        // Keep the view alive but hidden and muted until its downloads settle.
+        // Closing the controller stops the download state events, which would
+        // leave the toast and toolbar icon on "Downloading…" for a finished
+        // file; a hidden WebView2 keeps playing audio without the mute.
+        webview2::controller_put_visible(tab.controller, false);
+        if !tab.core.is_null() {
+            webview2::core_set_muted(tab.core, true);
+        }
+        app.orphan_tabs.push(OrphanTab {
+            tab: tab.id,
+            controller: tab.controller,
+            core: tab.core,
+        });
+        tab.controller = ptr::null_mut();
+        tab.core = ptr::null_mut();
+        log(&format!("tab {id} view kept for download"));
+    }
     if !tab.controller.is_null() {
         webview2::controller_close(tab.controller);
     }
@@ -4985,6 +5139,23 @@ unsafe fn close_tab(app: &mut App, id: usize) {
         }
         update_window_title(app);
         InvalidateRect(app.hwnd, ptr::null(), 1);
+    }
+}
+
+/// Close kept views of closed tabs that have no active download left.
+unsafe fn release_finished_orphans(app: &mut App) {
+    let mut at = 0;
+    while at < app.orphan_tabs.len() {
+        let tab = app.orphan_tabs[at].tab;
+        if downloads_active_in_tab(&app.downloads, tab) {
+            at += 1;
+            continue;
+        }
+        let orphan = app.orphan_tabs.remove(at);
+        webview2::controller_close(orphan.controller);
+        webview2::com_release(orphan.core);
+        webview2::com_release(orphan.controller);
+        log(&format!("tab {tab} view released"));
     }
 }
 
@@ -5263,6 +5434,165 @@ pub(super) unsafe fn round_popup(hwnd: HWND, width: i32, height: i32, radius: i3
         if !region.is_null() {
             SetWindowRgn(hwnd, region, 1);
         }
+    }
+}
+
+/// Monitor rectangle of a window in physical pixels: the whole monitor, not
+/// the work area, so fullscreen covers the taskbar too.
+fn window_monitor_rect(hwnd: HWND) -> Option<RECT> {
+    unsafe {
+        let monitor = MonitorFromWindow(hwnd, MONITOR_DEFAULTTONEAREST);
+        if monitor.is_null() {
+            return None;
+        }
+        let mut info: MONITORINFO = std::mem::zeroed();
+        info.cb_size = std::mem::size_of::<MONITORINFO>() as u32;
+        if GetMonitorInfoW(monitor, &mut info) == 0 {
+            return None;
+        }
+        Some(info.rc_monitor)
+    }
+}
+
+/// Window style for fullscreen: a borderless popup keeps the client area
+/// equal to the window, so the page reaches every edge of the monitor. The
+/// maximize/minimize bits are dropped so the popup is not treated as a
+/// maximized window while it covers the monitor.
+fn fullscreen_style(style: isize) -> isize {
+    let drop = (WS_OVERLAPPEDWINDOW | WS_BORDER | WS_MAXIMIZE | WS_MINIMIZE) as isize;
+    (style & !drop) | (WS_POPUP | WS_VISIBLE) as isize
+}
+
+/// Extended style for fullscreen: no 3D or dialog edges around the frame.
+fn fullscreen_exstyle(exstyle: isize) -> isize {
+    exstyle & !(WS_EX_WINDOWEDGE | WS_EX_CLIENTEDGE | WS_EX_DLGMODALFRAME) as isize
+}
+
+/// DWM frame settings for fullscreen (no rounded corners, no border line) or
+/// the normal rounded, bordered window. Unknown attributes on older Windows
+/// are ignored by DWM.
+unsafe fn set_window_frame(hwnd: HWND, fullscreen: bool) {
+    unsafe {
+        let name = wide("dwmapi.dll");
+        let module = GetModuleHandleW(name.as_ptr());
+        if module.is_null() {
+            return;
+        }
+        let symbol = GetProcAddress(module, b"DwmSetWindowAttribute\0".as_ptr());
+        if symbol.is_null() {
+            return;
+        }
+        let set: unsafe extern "system" fn(HWND, u32, *const c_void, u32) -> i32 =
+            std::mem::transmute(symbol);
+        // DWMWA_WINDOW_CORNER_PREFERENCE (33): DONOTROUND (1) / ROUND (2).
+        let corner: i32 = if fullscreen { 1 } else { 2 };
+        set(hwnd, 33, &corner as *const i32 as *const c_void, 4);
+        // DWMWA_BORDER_COLOR (34): DWMWA_COLOR_NONE in fullscreen, else LINE.
+        let border: u32 = if fullscreen { 0xFFFF_FFFE } else { LINE };
+        set(hwnd, 34, &border as *const u32 as *const c_void, 4);
+    }
+}
+
+/// Enter fullscreen: cover the whole monitor with a borderless topmost window,
+/// hide the toolbar and address bar and let the page fill the client area.
+unsafe fn enter_fullscreen(app: &mut App, from_page: bool) {
+    if app.fullscreen {
+        return;
+    }
+    let hwnd = app.hwnd;
+    let Some(monitor) = window_monitor_rect(hwnd) else {
+        return;
+    };
+    let style = GetWindowLongPtrW(hwnd, GWL_STYLE);
+    let exstyle = GetWindowLongPtrW(hwnd, GWL_EXSTYLE);
+    let mut rect: RECT = std::mem::zeroed();
+    GetWindowRect(hwnd, &mut rect);
+    let zoomed = IsZoomed(hwnd) != 0;
+    app.fullscreen_restore = Some(FullscreenRestore {
+        style,
+        exstyle,
+        rect,
+        zoomed,
+    });
+    app.fullscreen = true;
+    app.fullscreen_from_page = from_page;
+    // Floating chrome would hang over the video.
+    downloads_panel::close(app, false);
+    context_menu::close(app, false);
+    if !app.edit.is_null() {
+        ShowWindow(app.edit, SW_HIDE);
+    }
+    SetWindowLongPtrW(hwnd, GWL_STYLE, fullscreen_style(style));
+    SetWindowLongPtrW(hwnd, GWL_EXSTYLE, fullscreen_exstyle(exstyle));
+    set_window_frame(hwnd, true);
+    SetWindowPos(
+        hwnd,
+        HWND_TOPMOST,
+        monitor.left,
+        monitor.top,
+        monitor.right - monitor.left,
+        monitor.bottom - monitor.top,
+        SWP_FRAMECHANGED | SWP_SHOWWINDOW,
+    );
+    layout(app);
+    focus_page(app);
+    InvalidateRect(hwnd, ptr::null(), 1);
+    log(if from_page {
+        "fullscreen · on · page"
+    } else {
+        "fullscreen · on · f11"
+    });
+}
+
+/// Leave fullscreen: put back the saved frame, rectangle and maximized state.
+/// With `exit_page`, a page that still holds a fullscreen element is asked to
+/// drop it too (F11, Escape, tab switch or tab close).
+unsafe fn exit_fullscreen(app: &mut App, exit_page: bool) {
+    if !app.fullscreen {
+        return;
+    }
+    let hwnd = app.hwnd;
+    let restore = app.fullscreen_restore.take();
+    let from_page = app.fullscreen_from_page;
+    app.fullscreen = false;
+    app.fullscreen_from_page = false;
+    if exit_page && from_page {
+        let core = active_core(app);
+        if !core.is_null() {
+            webview2::core_execute_script(core, EXIT_FULLSCREEN_SCRIPT);
+        }
+    }
+    if let Some(saved) = restore {
+        SetWindowLongPtrW(hwnd, GWL_STYLE, saved.style);
+        SetWindowLongPtrW(hwnd, GWL_EXSTYLE, saved.exstyle);
+        set_window_frame(hwnd, false);
+        if !app.edit.is_null() {
+            ShowWindow(app.edit, SW_SHOW);
+        }
+        SetWindowPos(
+            hwnd,
+            HWND_NOTOPMOST,
+            saved.rect.left,
+            saved.rect.top,
+            saved.rect.right - saved.rect.left,
+            saved.rect.bottom - saved.rect.top,
+            SWP_FRAMECHANGED,
+        );
+        if saved.zoomed {
+            ShowWindow(hwnd, SW_MAXIMIZE);
+        }
+    }
+    layout(app);
+    InvalidateRect(hwnd, ptr::null(), 1);
+    log("fullscreen · off");
+}
+
+/// F11: enter fullscreen, or leave it (including a page's video fullscreen).
+unsafe fn toggle_fullscreen(app: &mut App) {
+    if app.fullscreen {
+        exit_fullscreen(app, true);
+    } else {
+        enter_fullscreen(app, false);
     }
 }
 
@@ -5613,11 +5943,16 @@ unsafe fn idle_tick(app: &mut App) {
 
     // Capture and calls hold from any tab. Playing media holds only for the
     // active tab, so a hidden muted video tab cannot pin the session awake.
+    // Every held tab gets the media-end grace, so the first tick after a
+    // track ends still counts as held while the site loops or loads the next.
+    for (index, tab) in app.tabs.iter_mut().enumerate() {
+        refresh_media_hold(tab, Some(index) == active, now);
+    }
     let media_hold = app
         .tabs
         .iter()
         .enumerate()
-        .any(|(index, tab)| tab_holds_media(tab, Some(index) == active));
+        .any(|(index, tab)| tab_holds_media(tab, Some(index) == active, now));
     // A live chat socket uses moderate idle instead of full rest, so Discord
     // and other chat apps stay connected and never restart on return.
     let chat_live = app.tabs.iter().any(tab_keeps_moderate);
@@ -5640,10 +5975,11 @@ unsafe fn idle_tick(app: &mut App) {
         let probes_pending = app.tabs.iter().any(|tab| tab.media_probe_pending);
         let since = app.background_since.unwrap_or(now);
         let elapsed = now.saturating_sub(since);
-        // A live call, stream or audio tab holds rest off without touching
-        // the page. Other hidden tabs still lower their memory target and
-        // sleep, so the session stays light. The next tick after media ends
-        // enters rest as usual.
+        // A live call, stream or audio tab (or one inside the media-end
+        // grace window) holds rest off without touching the page. Other
+        // hidden tabs still lower their memory target and sleep, so the
+        // session stays light. Rest starts once media has been quiet for the
+        // whole grace window.
         if !app.resting
             && elapsed >= threshold
             && active.is_some()
@@ -5694,10 +6030,9 @@ unsafe fn idle_tick(app: &mut App) {
         } else {
             let tab = &mut app.tabs[index];
             let keep = tab_keeps_moderate(tab);
-            let quiet = !tab.audible
-                && !tab.media_capture
-                && !(tab.media_playing && is_active)
-                && !keep;
+            // The media-end grace also keeps a hidden player awake between
+            // tracks, so a looping or auto-advancing playlist never sleeps.
+            let quiet = !tab_holds_media(tab, is_active, now) && !keep;
             // Hidden media and chat tabs keep the normal memory target and
             // never sleep or release, so calls, streams, music and chats never
             // stutter or reconnect. Other hidden tabs lower their target at
@@ -6057,9 +6392,21 @@ unsafe fn restore_address(app: &App) {
     }
 }
 
-unsafe fn handle_shortcut(app: &mut App, key: i32, page_focus: bool) -> bool {
+unsafe fn handle_shortcut(app: &mut App, key: i32, page_focus: bool, repeat: bool) -> bool {
     // Escape cancels a bookmark drag whichever control holds focus.
     if key == VK_ESCAPE && cancel_bookmark_drag(app) {
+        return true;
+    }
+    // F11 toggles fullscreen; Escape leaves a page's video fullscreen. A held
+    // key auto-repeats: toggle once per press and swallow the repeats.
+    if key == VK_F11 {
+        if !repeat {
+            toggle_fullscreen(app);
+        }
+        return true;
+    }
+    if key == VK_ESCAPE && page_focus && app.fullscreen && app.fullscreen_from_page {
+        exit_fullscreen(app, true);
         return true;
     }
     let ctrl = unsafe { GetKeyState(VK_CONTROL) } < 0;
@@ -6748,6 +7095,7 @@ unsafe fn handle_image_saved(app: &mut App, raw: usize) {
         id,
         name: name.clone(),
         path: path.clone(),
+        tab: 0,
         active: false,
         interrupted: !ok,
         checked: false,
@@ -6928,7 +7276,7 @@ unsafe extern "system" fn edit_proc(hwnd: HWND, msg: u32, w: WPARAM, l: LPARAM) 
                 SendMessageW(hwnd, EM_SETSEL, 0, -1);
                 return 0;
             }
-            if !APP.is_null() && handle_shortcut(app(), key, false) {
+            if !APP.is_null() && handle_shortcut(app(), key, false, (l as usize & (1 << 30)) != 0) {
                 return 0;
             }
         }
@@ -7564,6 +7912,11 @@ unsafe extern "system" fn controller_created(
         if download_hr < 0 {
             log(&format!("tab {tag} download tracking unavailable"));
         }
+        // HTML fullscreen (video players) drives the window's fullscreen.
+        let screen_hr = webview2::core_add_fullscreen_changed(core, app_ptr, tag, on_event);
+        if screen_hr < 0 {
+            log(&format!("tab {tag} fullscreen tracking unavailable"));
+        }
 
         for kind in [
             webview2::EVENT_NAVIGATION_STARTING,
@@ -7644,6 +7997,65 @@ unsafe extern "system" fn controller_created(
     }
 }
 
+/// DownloadStarting: save straight into the Downloads folder, suppress the
+/// engine dialog, list the file in this session's Downloads page and watch
+/// the download operation so the toolbar icon and the toast report when the
+/// transfer ends. `tag` is the id of the tab that started it.
+unsafe fn on_download_starting(app: &mut App, tag: usize, args: *mut c_void) {
+    let app_ptr = app as *mut App as *mut c_void;
+    let suggested = webview2::download_starting_path(args);
+    let dir = download_dir();
+    let _ = fs::create_dir_all(&dir);
+    let target = unique_download_path(&dir, &suggested);
+    let target_text = native_path_text(&target);
+    if !webview2::download_start_path(args, &target_text) {
+        return;
+    }
+    webview2::download_start_handled(args, true);
+    let name = target
+        .file_name()
+        .map(|value| value.to_string_lossy().to_string())
+        .unwrap_or_else(|| target_text.clone());
+    let id = app.next_download;
+    app.next_download += 1;
+    app.downloads.push(DownloadEntry {
+        id,
+        name: name.clone(),
+        path: target_text.clone(),
+        tab: tag,
+        active: true,
+        interrupted: false,
+        checked: false,
+    });
+    log(&format!("download · {name} · {target_text}"));
+    log_download_icon(app, "start");
+    download_toast::show(app, id);
+    let operation = webview2::download_starting_operation(args);
+    let mut state = -1i32;
+    if !operation.is_null() {
+        let state_hr = webview2::download_add_state_changed(operation, app_ptr, id, on_event);
+        if state_hr >= 0 {
+            // Read the state before releasing the operation; this catches a
+            // transfer that ended before the handler attached (for example a
+            // tiny cached file).
+            state = webview2::download_state(operation);
+        } else {
+            log(&format!("download state tracking unavailable · {name}"));
+        }
+        webview2::com_release(operation);
+    } else {
+        log(&format!("download state tracking unavailable · {name}"));
+    }
+    if state != 0 {
+        // Completed, interrupted, or untracked: clear active so the button
+        // cannot stay in the accent color forever.
+        on_download_state(app, id, state);
+    }
+    refresh_downloads_tabs(app);
+    downloads_panel::refresh(app);
+    InvalidateRect(app.hwnd, ptr::null(), 0);
+}
+
 unsafe extern "system" fn on_event(
     app_ptr: *mut c_void,
     tag: usize,
@@ -7659,6 +8071,12 @@ unsafe extern "system" fn on_event(
         if kind == webview2::EVENT_DOWNLOAD_STATE {
             let state = webview2::download_state(sender);
             on_download_state(app, tag, state);
+            return;
+        }
+        // A download can also start from a kept view whose tab was closed.
+        // It needs no live tab, so handle it before the tab lookup.
+        if kind == webview2::EVENT_DOWNLOAD_STARTING {
+            on_download_starting(app, tag, args);
             return;
         }
         let Some(index) = tab_index(app, tag) else {
@@ -7719,6 +8137,7 @@ unsafe extern "system" fn on_event(
                 clear_tab_frames(tab);
                 tab.media_capture = false;
                 tab.media_playing = false;
+                tab.media_hold_until = 0;
                 tab.websocket_live = false;
                 tab.media_probe_pending = false;
                 tab.media_probe_gen = tab.media_probe_gen.wrapping_add(1);
@@ -7899,62 +8318,6 @@ unsafe extern "system" fn on_event(
                     log("new window request could not open a tab");
                 }
             }
-            webview2::EVENT_DOWNLOAD_STARTING => {
-                // Save straight into the Downloads folder, suppress the engine
-                // dialog, list the file in this session's Downloads page and
-                // watch the download operation so the toolbar icon can turn
-                // neutral when the transfer ends.
-                let suggested = webview2::download_starting_path(args);
-                let dir = download_dir();
-                let _ = fs::create_dir_all(&dir);
-                let target = unique_download_path(&dir, &suggested);
-                let target_text = native_path_text(&target);
-                if webview2::download_start_path(args, &target_text) {
-                    webview2::download_start_handled(args, true);
-                    let name = target
-                        .file_name()
-                        .map(|value| value.to_string_lossy().to_string())
-                        .unwrap_or_else(|| target_text.clone());
-                    let id = app.next_download;
-                    app.next_download += 1;
-                    app.downloads.push(DownloadEntry {
-                        id,
-                        name: name.clone(),
-                        path: target_text.clone(),
-                        active: true,
-                        interrupted: false,
-                        checked: false,
-                    });
-                    log(&format!("download · {name} · {target_text}"));
-                    log_download_icon(app, "start");
-                    download_toast::show(app, id);
-                    let operation = webview2::download_starting_operation(args);
-                    let mut state = -1i32;
-                    if !operation.is_null() {
-                        let state_hr =
-                            webview2::download_add_state_changed(operation, app_ptr, id, on_event);
-                        if state_hr >= 0 {
-                            // Read the state before releasing the operation; this
-                            // catches a transfer that ended before the handler
-                            // attached (for example a tiny cached file).
-                            state = webview2::download_state(operation);
-                        } else {
-                            log(&format!("download state tracking unavailable · {name}"));
-                        }
-                        webview2::com_release(operation);
-                    } else {
-                        log(&format!("download state tracking unavailable · {name}"));
-                    }
-                    if state != 0 {
-                        // Completed, interrupted, or untracked: clear active so
-                        // the button cannot stay in the accent color forever.
-                        on_download_state(app, id, state);
-                    }
-                    refresh_downloads_tabs(app);
-                    downloads_panel::refresh(app);
-                    InvalidateRect(app.hwnd, ptr::null(), 0);
-                }
-            }
             webview2::EVENT_FRAME_CREATED => {
                 let frame = webview2::frame_created_frame(args);
                 if frame.is_null() {
@@ -8037,8 +8400,21 @@ unsafe extern "system" fn on_event(
                 let kind = webview2::accelerator_key_kind(args);
                 if kind == 0 || kind == 2 {
                     let key = webview2::accelerator_key(args) as i32;
-                    if handle_shortcut(app, key, true) {
+                    if handle_shortcut(app, key, true, webview2::accelerator_key_repeat(args)) {
                         webview2::accelerator_handled(args, true);
+                    }
+                }
+            }
+            webview2::EVENT_FULLSCREEN => {
+                // The page entered or left HTML fullscreen (a video player's
+                // fullscreen button): match the window to it. A background
+                // tab never takes the window fullscreen.
+                if is_active {
+                    let wants = webview2::core_contains_fullscreen(app.tabs[index].core);
+                    if wants && !app.fullscreen {
+                        enter_fullscreen(app, true);
+                    } else if !wants && app.fullscreen && app.fullscreen_from_page {
+                        exit_fullscreen(app, false);
                     }
                 }
             }
@@ -8406,6 +8782,7 @@ mod tests {
             muted: false,
             media_capture: false,
             media_playing: false,
+            media_hold_until: 0,
             websocket_live: false,
             media_probe_pending: false,
             media_probe_at: 0,
@@ -8510,28 +8887,108 @@ mod tests {
 
     #[test]
     fn playing_media_holds_only_the_active_tab_but_calls_hold_from_any_tab() {
+        let now = 100_000;
         let mut video = test_tab(1, false, None);
         video.controller = 1 as *mut c_void;
         video.media_playing = true;
-        assert!(tab_holds_media(&video, true));
-        assert!(!tab_holds_media(&video, false));
+        assert!(tab_holds_media(&video, true, now));
+        assert!(!tab_holds_media(&video, false, now));
 
         // A connected call or live capture (media_capture) holds from a
         // hidden tab too, and audible tabs hold everywhere.
         let mut call = test_tab(2, false, None);
         call.controller = 1 as *mut c_void;
         call.media_capture = true;
-        assert!(tab_holds_media(&call, false));
+        assert!(tab_holds_media(&call, false, now));
         let mut music = test_tab(3, false, None);
         music.controller = 1 as *mut c_void;
         music.audible = true;
-        assert!(tab_holds_media(&music, false));
+        assert!(tab_holds_media(&music, false, now));
 
         // A released view holds nothing until it is rebuilt.
         let mut released = test_tab(4, false, None);
         released.media_playing = true;
         released.media_capture = true;
-        assert!(!tab_holds_media(&released, true));
+        assert!(!tab_holds_media(&released, true, now));
+    }
+
+    #[test]
+    fn media_end_grace_keeps_a_stopped_player_held_for_the_loop() {
+        // A hidden music tab that just went quiet stays held for the grace
+        // window, so a looping or auto-advancing player is not slept before
+        // its next track starts.
+        let now = 200_000;
+        let mut tab = test_tab(1, false, None);
+        tab.controller = 1 as *mut c_void;
+        tab.audible = true;
+        refresh_media_hold(&mut tab, true, now);
+        assert_eq!(tab.media_hold_until, now + MEDIA_END_GRACE_MS);
+        tab.audible = false;
+        assert!(tab_holds_media(&tab, false, now + 500));
+        assert!(tab_holds_media(&tab, false, now + MEDIA_END_GRACE_MS - 1));
+        assert!(!tab_holds_media(&tab, false, now + MEDIA_END_GRACE_MS));
+        // Media playing again re-arms the grace from that tick.
+        tab.media_playing = true;
+        refresh_media_hold(&mut tab, true, now + 4_000);
+        tab.media_playing = false;
+        assert_eq!(tab.media_hold_until, now + 4_000 + MEDIA_END_GRACE_MS);
+        assert!(tab_holds_media(&tab, false, now + MEDIA_END_GRACE_MS + 100));
+        // A tab with no live media gets no grace.
+        let mut idle = test_tab(2, false, None);
+        idle.controller = 1 as *mut c_void;
+        refresh_media_hold(&mut idle, true, now);
+        assert_eq!(idle.media_hold_until, 0);
+        assert!(!tab_holds_media(&idle, true, now));
+        // The grace covers the active muted-video case too (probe state).
+        let mut muted = test_tab(3, false, None);
+        muted.controller = 1 as *mut c_void;
+        muted.media_playing = true;
+        refresh_media_hold(&mut muted, true, now);
+        muted.media_playing = false;
+        assert!(tab_holds_media(&muted, true, now + 1_000));
+        assert!(!tab_holds_media(&muted, true, now + MEDIA_END_GRACE_MS));
+        assert!(MEDIA_END_GRACE_MS >= 5_000 && MEDIA_END_GRACE_MS <= 15_000);
+    }
+
+    #[test]
+    fn fullscreen_style_is_a_borderless_popup_and_restores_cleanly() {
+        let style = (WS_OVERLAPPEDWINDOW | WS_CLIPCHILDREN | WS_VISIBLE) as isize;
+        let full = fullscreen_style(style);
+        assert_ne!(full & WS_POPUP as isize, 0);
+        assert_ne!(full & WS_VISIBLE as isize, 0);
+        assert_eq!(full & WS_OVERLAPPEDWINDOW as isize, 0);
+        assert_eq!(full & WS_BORDER as isize, 0);
+        assert_ne!(full & WS_CLIPCHILDREN as isize, 0);
+        // A maximized window drops the maximize bit while fullscreen; the
+        // saved style (with the bit) is put back on exit.
+        let zoomed = style | WS_MAXIMIZE as isize;
+        let full = fullscreen_style(zoomed);
+        assert_eq!(full & WS_MAXIMIZE as isize, 0);
+        assert_eq!(full & WS_MINIMIZE as isize, 0);
+        assert_ne!(zoomed & WS_MAXIMIZE as isize, 0);
+        let exstyle = (WS_EX_CLIENTEDGE | WS_EX_DLGMODALFRAME | WS_EX_TOOLWINDOW) as isize;
+        let ex = fullscreen_exstyle(exstyle);
+        assert_eq!(ex & (WS_EX_CLIENTEDGE | WS_EX_DLGMODALFRAME) as isize, 0);
+        assert_ne!(ex & WS_EX_TOOLWINDOW as isize, 0);
+        assert!(EXIT_FULLSCREEN_SCRIPT.contains("exitFullscreen"));
+    }
+
+    #[test]
+    fn downloads_are_released_only_after_their_own_tab_finishes() {
+        let entry = |id: usize, tab: usize, active: bool| DownloadEntry {
+            id,
+            name: format!("file-{id}.bin"),
+            path: String::new(),
+            tab,
+            active,
+            interrupted: false,
+            checked: false,
+        };
+        let list = vec![entry(1, 7, true), entry(2, 8, false)];
+        assert!(downloads_active_in_tab(&list, 7));
+        assert!(!downloads_active_in_tab(&list, 8));
+        let done = vec![entry(1, 7, false)];
+        assert!(!downloads_active_in_tab(&done, 7));
     }
 
     #[test]
@@ -9471,6 +9928,7 @@ mod tests {
             id,
             name: format!("file-{id}.bin"),
             path: format!("C:\\Downloads\\file-{id}.bin"),
+            tab: 0,
             active,
             interrupted: false,
             checked,

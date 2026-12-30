@@ -125,6 +125,7 @@
 ||exocdn.com^
 ||blockadblock.com^
 ||detectadblock.com^
+||html-load.com^
 ||tomorroweducated.com^
 ||laughingrecordinggossipy.com^
 ||witnessremovalsoccer.com^
