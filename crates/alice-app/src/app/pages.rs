@@ -408,11 +408,110 @@ input,select,textarea,.el-input__wrapper,.el-select__wrapper,.el-textarea__inner
 })();
 "#;
 
+/// AniWorld (and its mirror): makes Kinomodus (the cinema/expand button and
+/// the T key) open a real fullscreen player. The toggle puts the player frame
+/// into HTML fullscreen so Alice's EVENT_FULLSCREEN makes the window
+/// borderless; leaving fullscreen turns the cinema layout off again. A stored
+/// cinema layout from before is cleared so the page starts normal.
+pub(super) const SITE_PLAYER_SCRIPT: &str = r#"
+(() => {
+  if (typeof window === 'undefined' || typeof document === 'undefined') return;
+  try {
+    if (window.top !== window) return;
+    const host = location.hostname;
+    if (!/(^|\.)(aniworld\.to|aniworld\.bbflix\.stream)$/i.test(host)) return;
+    const doc = document;
+    const CINEMA = 'episode-cinema';
+    const cinema = () => !!doc.documentElement && doc.documentElement.classList.contains(CINEMA);
+    const fullscreenEl = () => doc.fullscreenElement || null;
+    let promoted = false;
+    let pending = false;
+    const leaveCinema = () => {
+      if (doc.documentElement) doc.documentElement.classList.remove(CINEMA);
+      try { localStorage.removeItem('episodeCinema'); } catch (e) {}
+      const btn = doc.getElementById('cinema-toggle');
+      if (btn) btn.setAttribute('aria-pressed', 'false');
+    };
+    const exit = () => {
+      try {
+        const done = doc.exitFullscreen && doc.exitFullscreen();
+        if (done && done.catch) done.catch(() => {});
+      } catch (e) {}
+    };
+    const promote = () => {
+      if (promoted || pending) return;
+      const el = doc.getElementById('player-iframe');
+      if (!el) return;
+      const current = fullscreenEl();
+      if (current) {
+        if (current === el) promoted = true;
+        return;
+      }
+      const activation = navigator.userActivation;
+      if (activation && !activation.isActive) return;
+      pending = true;
+      try {
+        const done = el.requestFullscreen ? el.requestFullscreen({ navigationUI: 'hide' }) : null;
+        if (done && done.then) {
+          done.then(() => {
+            if (!pending) return;
+            pending = false;
+            if (fullscreenEl() === el) promoted = true;
+          }).catch(() => { pending = false; });
+        } else {
+          pending = false;
+        }
+      } catch (e) {
+        pending = false;
+      }
+    };
+    const onFullscreen = () => {
+      if (fullscreenEl()) {
+        if (pending) {
+          pending = false;
+          promoted = true;
+        }
+        return;
+      }
+      pending = false;
+      if (promoted) {
+        promoted = false;
+        if (cinema()) leaveCinema();
+      }
+    };
+    doc.addEventListener('fullscreenchange', onFullscreen);
+    const watch = () => {
+      const root = doc.documentElement;
+      if (!root) return;
+      if (cinema()) leaveCinema();
+      try {
+        new MutationObserver(() => {
+          if (cinema()) {
+            promote();
+          } else if (promoted) {
+            promoted = false;
+            exit();
+          }
+        }).observe(root, { attributes: true, attributeFilter: ['class'] });
+      } catch (e) {}
+    };
+    if (doc.readyState === 'loading') doc.addEventListener('DOMContentLoaded', watch, { once: true });
+    else watch();
+  } catch (e) {}
+})();
+"#;
+
 /// Always-on document script: the media guard that feeds the idle governor,
-/// plus Alice's site themes. Built once and shared by every tab.
+/// plus Alice's site themes, plus the AniWorld cinema fullscreen helper.
+/// Built once and shared by every tab.
 pub(super) fn page_guard_script() -> &'static str {
     static COMBINED: std::sync::OnceLock<String> = std::sync::OnceLock::new();
-    COMBINED.get_or_init(|| format!("{}\n{}", MEDIA_GUARD_SCRIPT, SITE_THEME_SCRIPT))
+    COMBINED.get_or_init(|| {
+        format!(
+            "{}\n{}\n{}",
+            MEDIA_GUARD_SCRIPT, SITE_THEME_SCRIPT, SITE_PLAYER_SCRIPT
+        )
+    })
 }
 
 const ALICE_MARK: &str = r#"<svg viewBox="4 6 22 22" aria-hidden="true"><path d="M6 25c1.4-9.4 6.4-15 11.4-15 3.4 0 5.4 2.3 5.4 5.6 0 4.8-3.9 9-8.8 9" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round"/><circle cx="22.6" cy="9.2" r="1.8" fill="currentColor"/></svg>"#;

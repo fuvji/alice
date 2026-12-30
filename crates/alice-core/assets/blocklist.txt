@@ -134,6 +134,9 @@
 ||elfishsubduenear.com^
 ||connatix.com^
 ||jwpltx.com^
+||periodpennavigation.com^
+||sxlzbz.com^
+||twecukdivaf.de^
 
 ! [trackers]
 ||google-analytics.com^
@@ -435,6 +438,15 @@ twitch.tv##.stream-display-ad__container
 ! Streaming hosters ask visitors to allow ads next to the player.
 aniworld.to##small.text-dark-bg
 aniworld.bbflix.stream##small.text-dark-bg
+! AniWorld: promo and affiliate links (Filmo, HelloPorn, OnlineFilter, TV-Serien).
+aniworld.to,aniworld.bbflix.stream##a[href^="http://45.10.243.23"]
+aniworld.to,aniworld.bbflix.stream##a[href^="http://186.2.175.5"]
+aniworld.to,aniworld.bbflix.stream##a[href*="helloporn.com"]
+aniworld.to,aniworld.bbflix.stream##a[href*="onlinefilter.info"]
+aniworld.to,aniworld.bbflix.stream##li:has(> a[href^="http://45.10.243.23"])
+aniworld.to,aniworld.bbflix.stream##li:has(> a[href^="http://186.2.175.5"])
+aniworld.to,aniworld.bbflix.stream##li:has(> a[href*="helloporn.com"])
+aniworld.to,aniworld.bbflix.stream##li:has(> a[href*="onlinefilter.info"])
 
 
 

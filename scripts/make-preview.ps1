@@ -149,7 +149,7 @@ $g.DrawString("the page.", $headFont, $accentBrush, [single](62 + $wLead), $head
 $bodyFont = New-Light 18.5 $text
 $bodyBrush = New-Object System.Drawing.SolidBrush($ink2)
 $lineY = 330
-foreach ($line in @("A fast, private browser for Windows, macOS and Linux.", "104,952 ad and tracker hosts refused before a socket opens.", "No history. No telemetry.")) {
+foreach ($line in @("A fast, private browser for Windows, macOS and Linux.", "104,955 ad and tracker hosts refused before a socket opens.", "No history. No telemetry.")) {
     $g.DrawString($line, $bodyFont, $bodyBrush, 64, [single]$lineY, $typo)
     $lineY += 28
 }
@@ -158,7 +158,7 @@ foreach ($line in @("A fast, private browser for Windows, macOS and Linux.", "10
 $chipFont = New-Light 12.5 $text
 $chipBrush = New-Object System.Drawing.SolidBrush($ink2)
 $cx = 64.0
-foreach ($chip in @("104,952 hosts refused", "98 tracking parameters stripped", "0 telemetry")) {
+foreach ($chip in @("104,955 hosts refused", "98 tracking parameters stripped", "0 telemetry")) {
     $cw = $g.MeasureString($chip, $chipFont, 1000, $typo).Width + 26
     $cp = Round-Path ([single]$cx) 440 ([single]$cw) 30 15
     $g.FillPath($pillFill, $cp)

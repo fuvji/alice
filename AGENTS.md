@@ -57,7 +57,8 @@ project, not only Alice.
   `$HOME/.cargo/bin`, so `export PATH="$HOME/.cargo/bin:$PATH"`).
 - Checks: `cargo test --workspace`, `cargo build --release --workspace`,
   `./target/release/alice.exe --self-check`, `bash scripts/check-site.sh`,
-  `"$FREEBUFF_BUN" scripts/test-youtube-js.mjs`.
+  `"$FREEBUFF_BUN" scripts/test-youtube-js.mjs`,
+  `"$FREEBUFF_BUN" scripts/test-aniworld-cinema.mjs`.
 - Public repo `fuvji/alice` (branch `main`, tags `v*` trigger
   `.github/workflows/release.yml`, `pages.yml` publishes `site/`).
 - Private backup repo `fuvji/alice-source` (`.github/workflows/backup.yml`,

@@ -5553,10 +5553,13 @@ unsafe fn exit_fullscreen(app: &mut App, exit_page: bool) {
     }
     let hwnd = app.hwnd;
     let restore = app.fullscreen_restore.take();
-    let from_page = app.fullscreen_from_page;
     app.fullscreen = false;
     app.fullscreen_from_page = false;
-    if exit_page && from_page {
+    // Any exit with `exit_page` also drops a page fullscreen element (for
+    // example a player promoted by the cinema button, or an element still in
+    // fullscreen when F11 left window fullscreen), so the page cannot stay
+    // stretched over the restored window.
+    if exit_page {
         let core = active_core(app);
         if !core.is_null() {
             webview2::core_execute_script(core, EXIT_FULLSCREEN_SCRIPT);
@@ -8608,6 +8611,23 @@ mod tests {
             "are you 18",
         ] {
             assert!(YOUTUBE_AD_SCRIPT.contains(needle), "missing {needle}");
+        }
+    }
+
+    #[test]
+    fn cinema_mode_button_opens_real_fullscreen() {
+        let guard = page_guard_script();
+        for needle in [
+            "episode-cinema",
+            "cinema-toggle",
+            "player-iframe",
+            "requestFullscreen",
+            "exitFullscreen",
+            "fullscreenchange",
+            "episodeCinema",
+            "userActivation",
+        ] {
+            assert!(guard.contains(needle), "missing {needle}");
         }
     }
 
