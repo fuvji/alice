@@ -8,7 +8,7 @@ use std::collections::{HashMap, HashSet};
 use std::ffi::c_void;
 use std::fs;
 use std::io::Write as _;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::ptr;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Mutex, OnceLock};
@@ -908,6 +908,10 @@ pub fn run() {
             if register_default_browser() {
                 log("default browser capability registered");
             }
+            // Ask Windows to skip fullscreen optimizations for Alice.exe.
+            // Windows reads this compatibility flag at process start, so it
+            // applies from the next launch.
+            disable_fullscreen_optimizations();
         }
 
         boot_mark("init");
@@ -1084,6 +1088,9 @@ pub fn run() {
             // runs never erase a profile, even without ALICE_DATA_DIR.
             purge_profile();
         }
+        // Cache and GPU shader cache folders are always rebuilt, so they never
+        // survive a restart even when sign-ins stay.
+        purge_caches();
         // Ask for the WebView2 environment and the first controller before the
         // window is shown. The environment callback can run inside this call
         // and requests the controller; the controller, script and navigation
@@ -1189,6 +1196,83 @@ fn reg_string(key: &str, name: Option<&str>, value: &str) -> bool {
         RegCloseKey(handle);
         ok
     }
+}
+
+/// Read one REG_SZ value under HKCU. `None` when the key, value or type is
+/// not a string.
+fn reg_string_value(key: &str, name: &str) -> Option<String> {
+    unsafe {
+        let sub = wide(key);
+        let mut handle: HKEY = ptr::null_mut();
+        let mut disposition = 0u32;
+        let created = RegCreateKeyExW(
+            hkey_current_user(),
+            sub.as_ptr(),
+            0,
+            ptr::null(),
+            0,
+            0x0001_0019, // KEY_READ | KEY_QUERY_VALUE
+            ptr::null_mut(),
+            &mut handle,
+            &mut disposition,
+        );
+        if created != 0 || handle.is_null() {
+            return None;
+        }
+        let name_w = wide(name);
+        let mut kind = 0u32;
+        let mut buffer = vec![0u16; 1024];
+        let mut bytes = (buffer.len() * 2) as u32;
+        let queried = RegQueryValueExW(
+            handle,
+            name_w.as_ptr(),
+            ptr::null_mut(),
+            &mut kind,
+            buffer.as_mut_ptr() as *mut u8,
+            &mut bytes,
+        );
+        RegCloseKey(handle);
+        if queried != 0 || kind != 1 {
+            return None;
+        }
+        let units = (bytes as usize / 2).min(buffer.len());
+        let text = String::from_utf16_lossy(&buffer[..units]);
+        Some(text.trim_end_matches('\0').to_string())
+    }
+}
+
+/// The AppCompatFlags Layers value for a path that turns fullscreen
+/// optimizations off. `None` when the stored value already has the flag.
+fn layer_value_with_flag(existing: &str) -> Option<String> {
+    const FLAG: &str = "DISABLEDXMAXIMIZEDWINDOWEDMODE";
+    let tokens: Vec<&str> = existing.split_whitespace().collect();
+    if tokens.contains(&"~") && tokens.contains(&FLAG) {
+        return None;
+    }
+    let mut out: Vec<&str> = Vec::with_capacity(tokens.len() + 2);
+    out.push("~");
+    for token in tokens {
+        if token != "~" && token != FLAG {
+            out.push(token);
+        }
+    }
+    out.push(FLAG);
+    Some(out.join(" "))
+}
+
+/// Turn off Windows fullscreen optimizations for Alice's executable through
+/// the per-user compatibility layers key. Other flags for the same path stay.
+fn disable_fullscreen_optimizations() -> bool {
+    const KEY: &str = r"Software\Microsoft\Windows NT\CurrentVersion\AppCompatFlags\Layers";
+    let Ok(exe) = std::env::current_exe() else {
+        return false;
+    };
+    let exe = exe.to_string_lossy();
+    let existing = reg_string_value(KEY, &exe).unwrap_or_default();
+    let Some(value) = layer_value_with_flag(&existing) else {
+        return true;
+    };
+    reg_string(KEY, Some(&exe), &value)
 }
 
 /// Register Alice as a per-user browser candidate: StartMenuInternet client,
@@ -1323,6 +1407,61 @@ fn purge_profile() {
     let dir = app_dir().join("WebView2");
     if dir.exists() {
         let _ = fs::remove_dir_all(dir);
+    }
+}
+
+/// Cache, code cache and GPU shader cache folders inside the WebView2 profile.
+/// Cookies, sign-ins and local storage are not in this list and stay.
+fn profile_cache_paths(profile: &Path) -> Vec<PathBuf> {
+    const CACHE_DIRS: [&str; 16] = [
+        "Default/Cache",
+        "Default/AutofillAiModelCache",
+        "Default/Code Cache",
+        "Default/GPUCache",
+        "Default/DawnGraphiteCache",
+        "Default/DawnWebGPUCache",
+        "Default/Media Cache",
+        "Default/Service Worker/CacheStorage",
+        "Default/Service Worker/ScriptCache",
+        "Default/Shared Dictionary",
+        "GPUPersistentCache",
+        "GrShaderCache",
+        "ShaderCache",
+        "component_crx_cache",
+        "Crashpad",
+        "BrowserMetrics",
+    ];
+    CACHE_DIRS.iter().map(|dir| profile.join(dir)).collect()
+}
+
+/// Erase every cache folder under one profile. Missing folders are ignored.
+fn purge_cache_dirs(profile: &Path) {
+    for path in profile_cache_paths(profile) {
+        let _ = fs::remove_dir_all(path);
+    }
+}
+
+/// Erase the WebView2 cache folders on start and exit. The engine rebuilds
+/// them on the next page load, so no history or sign-in is lost.
+fn purge_caches() {
+    purge_cache_dirs(&app_dir().join("WebView2").join("EBWebView"));
+}
+
+/// Repeat the cache erase for a short time while WebView2 lets go of its
+/// cache files during shutdown. Returns the number of folders still present.
+fn purge_caches_until_released(max_ms: u64) -> usize {
+    let profile = app_dir().join("WebView2").join("EBWebView");
+    let paths = profile_cache_paths(&profile);
+    let start = Instant::now();
+    loop {
+        for path in &paths {
+            let _ = fs::remove_dir_all(path);
+        }
+        let left = paths.iter().filter(|path| path.exists()).count();
+        if left == 0 || start.elapsed().as_millis() as u64 >= max_ms {
+            return left;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(10));
     }
 }
 
@@ -10084,6 +10223,62 @@ mod tests {
     }
 
     #[test]
+    fn caches_are_erased_but_cookies_and_storage_stay() {
+        let dir = std::env::temp_dir().join(format!("alice-cache-purge-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        let profile = dir.join("WebView2").join("EBWebView");
+        let cookie = profile.join("Default").join("Network").join("Cookies");
+        let storage = profile.join("Default").join("Local Storage").join("state");
+        let cache = profile
+            .join("Default")
+            .join("Cache")
+            .join("Cache_Data")
+            .join("data_0");
+        let gpu = profile.join("GPUPersistentCache").join("DawnGraphiteCache").join("x");
+        let shader = profile.join("Default").join("GPUCache").join("index");
+        let top = profile.join("ShaderCache").join("data");
+        for file in [&cookie, &storage, &cache, &gpu, &shader, &top] {
+            fs::create_dir_all(file.parent().unwrap()).unwrap();
+            fs::write(file, b"x").unwrap();
+        }
+        let keep = profile.join("Default").join("Preferences");
+        fs::write(&keep, b"x").unwrap();
+        purge_cache_dirs(&profile);
+        assert!(!cache.exists());
+        assert!(!gpu.exists());
+        assert!(!shader.exists());
+        assert!(!top.exists());
+        assert!(cookie.exists());
+        assert!(storage.exists());
+        assert!(keep.exists());
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn fullscreen_opt_out_keeps_other_layer_flags() {
+        assert_eq!(
+            layer_value_with_flag("").as_deref(),
+            Some("~ DISABLEDXMAXIMIZEDWINDOWEDMODE")
+        );
+        assert_eq!(
+            layer_value_with_flag("~ RUNASADMIN").as_deref(),
+            Some("~ RUNASADMIN DISABLEDXMAXIMIZEDWINDOWEDMODE")
+        );
+        assert_eq!(
+            layer_value_with_flag("DISABLEDXMAXIMIZEDWINDOWEDMODE").as_deref(),
+            Some("~ DISABLEDXMAXIMIZEDWINDOWEDMODE")
+        );
+        assert_eq!(
+            layer_value_with_flag("~ DISABLEDXMAXIMIZEDWINDOWEDMODE RUNASADMIN"),
+            None
+        );
+        assert_eq!(
+            layer_value_with_flag("~ HIGHDPIAWARE").as_deref(),
+            Some("~ HIGHDPIAWARE DISABLEDXMAXIMIZEDWINDOWEDMODE")
+        );
+    }
+
+    #[test]
     fn fullscreen_style_is_a_borderless_popup_and_restores_cleanly() {
         let style = (WS_OVERLAPPEDWINDOW | WS_CLIPCHILDREN | WS_VISIBLE) as isize;
         let full = fullscreen_style(style);
@@ -11307,14 +11502,37 @@ fn start_pending_update(app: &mut App) -> bool {
     }
 }
 
-/// End the process at once when the user closes Alice. Open files are already
-/// flushed on every change. A verified update helper starts first when an
-/// update is waiting; otherwise nothing waits for WebView2 teardown.
+/// End the process when the user closes Alice. Open files are already flushed
+/// on every change. A verified update helper starts first when an update is
+/// waiting. Every view and the environment are closed first so WebView2 lets
+/// go of its cache files, then the cache and GPU shader cache folders are erased
+/// for up to 300 ms before the process ends.
 unsafe fn fast_exit() -> ! {
     if !APP.is_null() {
         let app = app();
         log("fast exit");
         start_pending_update(app);
+        unsafe {
+            while let Some(mut tab) = app.tabs.pop() {
+                if let Some(pending) = tab.pending_window.take() {
+                    finish_pending_window(pending);
+                }
+                if !tab.controller.is_null() {
+                    webview2::controller_close(tab.controller);
+                }
+                if !tab.core.is_null() {
+                    webview2::com_release(tab.core);
+                }
+                if !tab.controller.is_null() {
+                    webview2::com_release(tab.controller);
+                }
+            }
+            if !app.env.is_null() {
+                webview2::com_release(app.env);
+                app.env = ptr::null_mut();
+            }
+        }
+        purge_caches_until_released(300);
     }
     unsafe { ExitProcess(0) }
 }
@@ -11368,6 +11586,7 @@ unsafe fn shutdown() {
             webview2::com_release(app.env);
             app.env = ptr::null_mut();
         }
+        purge_caches();
         PostQuitMessage(0);
     }
 }
