@@ -5,9 +5,9 @@
 //! window with two native EDIT controls; no web page or extra controller is
 //! created for it.
 
+use std::collections::VecDeque;
 use std::ffi::c_void;
 use std::ptr;
-use std::sync::Condvar;
 
 use alice_core::{engine, resolve, resolve_with, Resolution};
 
@@ -561,66 +561,101 @@ fn updated_icons() -> &'static Mutex<HashSet<String>> {
     UPDATED.get_or_init(|| Mutex::new(HashSet::new()))
 }
 
-/// Download one site's icon in the background, validate it and make sure it
-/// decodes before caching it under the app data folder. The Apple touch icon
-/// and the root favicon come first; when the result is still small, page head
-/// and manifest icons are tried for higher-resolution art, then DuckDuckGo's
-/// icon file as a last resort. The window thread loads the cached file later.
-fn fetch_favicon_async(hwnd: HWND, host: String) {
-    static PENDING: OnceLock<Mutex<HashSet<String>>> = OnceLock::new();
-    {
-        let Ok(mut set) = PENDING.get_or_init(|| Mutex::new(HashSet::new())).lock() else {
-            return;
-        };
-        if !set.insert(host.clone()) {
-            return;
-        }
-    }
-    let hwnd = hwnd as usize;
-    let _ = std::thread::Builder::new()
-        .name("alice-favicon".to_string())
-        .spawn(move || {
-            // Network work waits for a slot, so a fresh cache with many
-            // bookmarks and tabs does not start every fetch at once.
-            if let Some(_slot) = FaviconSlot::acquire() {
-                fetch_favicon_now(hwnd as HWND, &host);
-            }
-            if let Ok(mut set) = PENDING.get_or_init(|| Mutex::new(HashSet::new())).lock() {
-                set.remove(&host);
-            }
-        });
+/// Icon fetch state shared by the window thread and the `alice-favicon`
+/// workers: the hosts queued for a fetch, the hosts still pending (queued or
+/// being fetched) and the number of live workers. Workers take hosts from the
+/// front; the worker that finds the queue empty takes itself off the count
+/// and exits in the same critical section, so a host pushed at any moment is
+/// either taken by a live worker or finds a free worker slot. This keeps the
+/// thread count at four or less on a fresh profile with many tabs or
+/// bookmarks instead of one waiting thread per host.
+#[derive(Default)]
+struct FaviconState {
+    pending: HashSet<String>,
+    hosts: VecDeque<String>,
+    workers: usize,
 }
 
 /// At most this many `alice-favicon` workers run network work at once.
 const MAX_FAVICON_WORKERS: usize = 4;
 
-fn favicon_slots() -> &'static (Mutex<usize>, Condvar) {
-    static SLOTS: OnceLock<(Mutex<usize>, Condvar)> = OnceLock::new();
-    SLOTS.get_or_init(|| (Mutex::new(0), Condvar::new()))
-}
-
-/// One occupied favicon worker slot, released on drop.
-struct FaviconSlot;
-
-impl FaviconSlot {
-    fn acquire() -> Option<FaviconSlot> {
-        let (lock, ready) = favicon_slots();
-        let mut active = lock.lock().ok()?;
-        while *active >= MAX_FAVICON_WORKERS {
-            active = ready.wait(active).ok()?;
+impl FaviconState {
+    /// Queue a host unless it is already pending. Returns true when the
+    /// caller must start a worker.
+    fn enqueue(&mut self, host: String) -> bool {
+        if !self.pending.insert(host.clone()) {
+            return false;
         }
-        *active += 1;
-        Some(FaviconSlot)
+        self.hosts.push_back(host);
+        if self.workers >= MAX_FAVICON_WORKERS {
+            return false;
+        }
+        self.workers += 1;
+        true
+    }
+
+    /// Take the front host for a worker; `None` means the queue is empty and
+    /// the worker has left the count.
+    fn next(&mut self) -> Option<String> {
+        match self.hosts.pop_front() {
+            Some(host) => Some(host),
+            None => {
+                self.workers = self.workers.saturating_sub(1);
+                None
+            }
+        }
+    }
+
+    /// Clear a host from the pending set after its fetch finished.
+    fn finish(&mut self, host: &str) {
+        self.pending.remove(host);
+    }
+
+    /// A worker thread could not start: return its slot and, when no worker
+    /// is left, unqueue its hosts and clear them from the pending set so a
+    /// later refresh retries them.
+    fn spawn_failed(&mut self) {
+        self.workers = self.workers.saturating_sub(1);
+        if self.workers == 0 {
+            for host in self.hosts.drain(..) {
+                self.pending.remove(&host);
+            }
+        }
     }
 }
 
-impl Drop for FaviconSlot {
-    fn drop(&mut self) {
-        let (lock, ready) = favicon_slots();
-        if let Ok(mut active) = lock.lock() {
-            *active = active.saturating_sub(1);
-        }
-        ready.notify_one();
+fn favicons() -> std::sync::MutexGuard<'static, FaviconState> {
+    static STATE: OnceLock<Mutex<FaviconState>> = OnceLock::new();
+    STATE
+        .get_or_init(|| Mutex::new(FaviconState::default()))
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+}
+
+/// Download one site's icon in the background, validate it and make sure it
+/// decodes before caching it under the app data folder. The Apple touch icon
+/// and the root favicon come first; when the result is still small, page head
+/// and manifest icons are tried for higher-resolution art, then DuckDuckGo's
+/// icon file as a last resort. The window thread loads the cached file later.
+/// Hosts join a shared queue drained by at most `MAX_FAVICON_WORKERS`
+/// `alice-favicon` workers; a worker exits as soon as the queue is empty.
+fn fetch_favicon_async(hwnd: HWND, host: String) {
+    if !favicons().enqueue(host) {
+        return;
+    }
+    let hwnd = hwnd as usize;
+    let spawned = std::thread::Builder::new()
+        .name("alice-favicon".to_string())
+        .spawn(move || loop {
+            let next = favicons().next();
+            let Some(host) = next else {
+                return;
+            };
+            fetch_favicon_now(hwnd as HWND, &host);
+            favicons().finish(&host);
+        });
+    if spawned.is_err() {
+        favicons().spawn_failed();
     }
 }
 
@@ -1409,5 +1444,68 @@ unsafe extern "system" fn dialog_proc(
             }
             _ => DefWindowProcW(hwnd, msg, w, l),
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn favicon_state_bounds_workers_and_keeps_fifo_order() {
+        let mut state = FaviconState::default();
+        for host in ["a", "b", "c", "d"] {
+            assert!(state.enqueue(host.to_string()));
+        }
+        // Four workers run; later hosts only queue, and repeats are ignored.
+        assert!(!state.enqueue("e".to_string()));
+        assert!(!state.enqueue("a".to_string()));
+        assert_eq!(state.workers, MAX_FAVICON_WORKERS);
+        assert_eq!(state.hosts.len(), 5);
+        for host in ["a", "b", "c", "d", "e"] {
+            let next = state.next();
+            assert_eq!(next.as_deref(), Some(host));
+            state.finish(host);
+        }
+        assert_eq!(state.workers, MAX_FAVICON_WORKERS);
+        assert!(state.pending.is_empty());
+        // An empty queue makes workers leave, and a new host starts one again.
+        for _ in 0..MAX_FAVICON_WORKERS {
+            assert_eq!(state.next(), None);
+        }
+        assert_eq!(state.workers, 0);
+        assert!(state.enqueue("e".to_string()));
+        assert_eq!(state.workers, 1);
+        let next = state.next();
+        assert_eq!(next.as_deref(), Some("e"));
+        state.finish("e");
+        assert!(state.pending.is_empty());
+    }
+
+    #[test]
+    fn favicon_spawn_failure_requeues_only_when_no_worker_is_left() {
+        let mut state = FaviconState::default();
+        assert!(state.enqueue("a".to_string()));
+        assert!(state.enqueue("b".to_string()));
+        // The second worker thread fails to start: the first one still takes
+        // both hosts in order.
+        state.spawn_failed();
+        assert_eq!(state.workers, 1);
+        assert_eq!(state.hosts.len(), 2);
+        for host in ["a", "b"] {
+            let next = state.next();
+            assert_eq!(next.as_deref(), Some(host));
+            state.finish(host);
+        }
+        assert_eq!(state.next(), None);
+        assert_eq!(state.workers, 0);
+        // The only worker fails to start: its host leaves the pending set so a
+        // later refresh retries it.
+        assert!(state.enqueue("c".to_string()));
+        state.spawn_failed();
+        assert_eq!(state.workers, 0);
+        assert!(state.hosts.is_empty());
+        assert!(state.pending.is_empty());
+        assert!(state.enqueue("c".to_string()));
     }
 }
