@@ -48,6 +48,10 @@ pub enum Icon {
     Image,
     Code,
     Usb,
+    Pause,
+    Play,
+    Folder,
+    Open,
 }
 
 #[repr(C)]
@@ -562,6 +566,44 @@ unsafe fn paint_shape(
         Icon::Close => {
             line(6.6, 6.6, 17.4, 17.4);
             line(17.4, 6.6, 6.6, 17.4);
+        }
+        Icon::Pause => {
+            line(9.0, 5.6, 9.0, 18.4);
+            line(15.0, 5.6, 15.0, 18.4);
+        }
+        Icon::Play => {
+            lines(&[
+                point(x(8.4), y(5.4)),
+                point(x(18.4), y(12.0)),
+                point(x(8.4), y(18.6)),
+                point(x(8.4), y(5.4)),
+            ]);
+        }
+        Icon::Folder => {
+            lines(&[
+                point(x(3.6), y(6.4)),
+                point(x(9.4), y(6.4)),
+                point(x(11.4), y(8.8)),
+                point(x(20.4), y(8.8)),
+                point(x(20.4), y(18.8)),
+                point(x(3.6), y(18.8)),
+                point(x(3.6), y(6.4)),
+            ]);
+        }
+        Icon::Open => {
+            lines(&[
+                point(x(13.4), y(5.2)),
+                point(x(18.8), y(5.2)),
+                point(x(18.8), y(10.6)),
+            ]);
+            line(18.8, 5.2, 11.2, 12.8);
+            lines(&[
+                point(x(10.4), y(7.2)),
+                point(x(5.4), y(7.2)),
+                point(x(5.4), y(18.6)),
+                point(x(16.8), y(18.6)),
+                point(x(16.8), y(13.8)),
+            ]);
         }
         Icon::Plus => {
             line(12.0, 5.6, 12.0, 18.4);

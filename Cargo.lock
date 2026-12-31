@@ -4,7 +4,7 @@ version = 4
 
 [[package]]
 name = "alice"
-version = "1.7.0"
+version = "1.7.1"
 dependencies = [
  "alice-core",
  "alice-icon-resource",
@@ -12,7 +12,7 @@ dependencies = [
 
 [[package]]
 name = "alice-app"
-version = "1.7.0"
+version = "1.7.1"
 dependencies = [
  "alice-core",
  "alice-icon-resource",
@@ -20,8 +20,8 @@ dependencies = [
 
 [[package]]
 name = "alice-core"
-version = "1.7.0"
+version = "1.7.1"
 
 [[package]]
 name = "alice-icon-resource"
-version = "1.7.0"
+version = "1.7.1"

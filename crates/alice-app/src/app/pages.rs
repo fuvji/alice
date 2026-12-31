@@ -881,7 +881,7 @@ fn page_shell(title: &str, body: &str) -> String {
          h1{{font-size:27px;font-weight:100;letter-spacing:-.02em;margin:0 0 18px}}h2{{font-size:12px;font-weight:100;letter-spacing:.04em;color:#9aa0b0;margin:20px 0 8px}}::-webkit-scrollbar{{width:10px;height:10px}}::-webkit-scrollbar-thumb{{background:rgba(255,255,255,.16);border-radius:999px;border:3px solid transparent;background-clip:content-box}}::-webkit-scrollbar-track{{background:transparent}}\
          a{{color:#aeb6ff;text-decoration:none}}a:hover{{color:#fff;text-decoration:underline;text-underline-offset:3px}}\
          ul{{list-style:none;padding:0;margin:0;display:flex;flex-direction:column;gap:8px}}li{{background:rgba(255,255,255,.03);border:1px solid rgba(255,255,255,.07);border-radius:18px;padding:11px 14px;transition:background .2s,border-color .2s}}li:hover{{background:rgba(255,255,255,.055);border-color:rgba(154,164,255,.22)}}\
-         li a{{font-size:14px}}li .u{{display:block;color:#9aa0b0;font-size:12px;margin-top:4px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}}li.dl-row{{padding:12px 14px}}li .dl-name{{display:block;font-size:14px;font-weight:100;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}}li .dl-state{{display:inline-block;margin-left:8px;font-size:11px;letter-spacing:.04em;border-radius:999px;padding:2px 9px;border:1px solid rgba(154,164,255,.28);color:#c7cdff;background:rgba(124,140,255,.12);white-space:nowrap}}li .dl-state.active{{color:#fff;background:rgba(124,140,255,.85);border-color:rgba(124,140,255,.95)}}li .dl-state.paused{{color:#dfe2ee;background:rgba(255,255,255,.08);border-color:rgba(255,255,255,.18)}}li .dl-state.interrupted{{color:#ffd0c4;border-color:rgba(255,154,128,.32);background:rgba(255,120,96,.12)}}.dl-head{{display:flex;align-items:center;min-width:0}}.dl-head .dl-name{{min-width:0}}.dl-head .dl-state{{flex:none}}.dl-meta{{color:#b8bcc9;font-size:12px;margin-top:5px;font-variant-numeric:tabular-nums;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}}.dl-path{{color:#7f8494;font-size:11.5px;margin-top:3px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}}.dl-bar{{position:relative;height:4px;border-radius:999px;background:rgba(255,255,255,.08);margin-top:9px;overflow:hidden}}.dl-fill{{position:absolute;left:0;top:0;bottom:0;width:0;border-radius:999px;background:#7c8cff;transition:width .18s linear}}.dl-bar.paused .dl-fill{{background:#8b90a2}}.dl-bar.interrupted .dl-fill{{background:#ff8a78}}.dl-bar.done .dl-fill{{background:rgba(124,140,255,.6)}}.dl-bar.indet .dl-fill{{width:32%!important;animation:dl-slide 1.3s ease-in-out infinite alternate}}@keyframes dl-slide{{from{{left:0}}to{{left:68%}}}}.dl-actions{{display:flex;gap:6px;flex-wrap:wrap;margin-top:10px}}.dl-actions .mini{{font-size:11px;padding:5px 11px;border-radius:999px}}
+         li a{{font-size:14px}}li .u{{display:block;color:#9aa0b0;font-size:12px;margin-top:4px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}}
          .bm-head{{display:flex;align-items:center;justify-content:space-between;gap:12px}}.bm-head>a{{min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}}.bm-actions{{display:flex;gap:6px;flex:none}}.bm-actions .mini{{font-size:11px;padding:5px 11px;border-radius:999px}}\
          .empty{{color:#a4a8b7;padding:14px 16px;border-radius:18px;background:rgba(255,255,255,.03);border:1px solid rgba(255,255,255,.07);line-height:1.65;font-size:13.5px}}\
          :focus-visible{{outline:2px solid #9aa4ff;outline-offset:2px}}\
@@ -896,173 +896,10 @@ fn page_shell(title: &str, body: &str) -> String {
          .stat span{{display:block;font-size:11.5px;letter-spacing:.02em;color:#9aa0b0}}.stat .v{{display:block;font-weight:100;font-size:22px;letter-spacing:-.02em;margin-top:3px;font-variant-numeric:tabular-nums}}.host{{color:#f4f5f8;font-weight:100}}\
          .actions{{display:flex;gap:8px;flex-wrap:wrap;margin-top:14px}}.mini{{font-size:12.5px;color:#c9cdd8;padding:8px 16px;border-radius:999px;border:1px solid rgba(255,255,255,.1);background:rgba(255,255,255,.04);text-decoration:none;transition:background .18s,color .18s}}.row .mini{{margin-left:auto;flex:none;padding:6px 14px}}\
          .mini:hover{{background:rgba(255,255,255,.085);color:#fff;text-decoration:none}}\
-         @media (max-width:560px){{.stats{{grid-template-columns:1fr 1fr}}}}\n         @media (prefers-reduced-motion:reduce){{*{{transition:none!important;animation:none!important}}.dl-bar.indet .dl-fill{{animation:none!important;left:0!important;width:100%!important;opacity:.4}}}}\
+         @media (max-width:560px){{.stats{{grid-template-columns:1fr 1fr}}}}\n         @media (prefers-reduced-motion:reduce){{*{{transition:none!important;animation:none!important}}}}\
          </style></head><body>\
          <main><div class=\"brand\"><span>{mark}</span><span class=\"name\">Alice</span></div><h1>{title}</h1>{body}</main>\
          <script>document.addEventListener('click',function(event){{var el=event.target;while(el&&el.tagName!=='A'){{el=el.parentElement;}}if(!el)return;var href=el.getAttribute('href')||'';if(href.indexOf('alice:')!==0)return;if(window.chrome&&window.chrome.webview){{event.preventDefault();window.chrome.webview.postMessage(href);}}}});</script></body></html>"
-    )
-}
-
-/// Functions that live outside `#dl-body`, so structural row swaps and 10 Hz
-/// progress updates never reload the page, reset scroll or drop focus.
-const DOWNLOADS_PAGE_SCRIPT: &str = r#"<script>
-window.__aliceDownloadsBody=function(html){var h=document.getElementById('dl-body');if(h)h.innerHTML=html;};
-window.__aliceDownloadsProgress=function(rows){var h=document.getElementById('dl-body');if(!h)return;for(var i=0;i<rows.length;i++){var r=rows[i];var row=h.querySelector('[data-dl="'+r.id+'"]');if(!row)continue;var meta=row.querySelector('.dl-meta');if(meta)meta.textContent=r.meta;var bar=row.querySelector('.dl-bar');if(!bar)continue;bar.className='dl-bar '+r.cls;var fill=bar.querySelector('.dl-fill');if(!fill)continue;if(r.pct===null){fill.style.left='0';fill.style.width=r.cls.indexOf('indet')>=0?'':'32%';}else{fill.style.left='0';fill.style.width=r.pct+'%';}}};
-</script>"#;
-
-fn download_bar_class(entry: &super::DownloadEntry) -> &'static str {
-    if entry.active {
-        if entry.paused {
-            "paused"
-        } else if entry.percent().is_none() {
-            "active indet"
-        } else {
-            "active"
-        }
-    } else if entry.interrupted {
-        "interrupted"
-    } else {
-        "done"
-    }
-}
-
-fn download_action(label: &str, query: &str) -> String {
-    format!(
-        "<a class=\"mini\" href=\"alice:downloads?{query}\">{label}</a>"
-    )
-}
-
-/// Inner HTML of `#dl-body` on the Downloads page. Pure data with escaped
-/// file names and paths; the same markup is used on first load and when a
-/// state change needs a structural refresh.
-pub(super) fn downloads_page_body(app: &App) -> String {
-    let now = unsafe { super::GetTickCount64() };
-    let mut list = String::new();
-    for entry in app.downloads.iter().rev() {
-        let badge = if !entry.active && !entry.interrupted && entry.checked {
-            String::new()
-        } else {
-            let label = if !entry.active && !entry.interrupted {
-                "New"
-            } else {
-                super::download_state_label(entry)
-            };
-            format!(
-                "<span class=\"dl-state {}\">{label}</span>",
-                super::download_badge_class(entry)
-            )
-        };
-        // An active or interrupted transfer is not a link yet: the file is
-        // incomplete and must not be opened or marked checked before it ends.
-        let name = if entry.active || entry.interrupted {
-            format!(
-                "<span class=\"dl-name\">{}</span>",
-                escape_html(&entry.name)
-            )
-        } else {
-            format!(
-                "<a class=\"dl-name\" href=\"alice:downloads?open={}\">{}</a>",
-                entry.id,
-                escape_html(&entry.name)
-            )
-        };
-        let status = super::download_status_long(entry, now);
-        let cls = download_bar_class(entry);
-        let show_bar = entry.active || !entry.interrupted || entry.percent().is_some();
-        let percent = if !entry.active && !entry.interrupted {
-            Some(100.0f32)
-        } else if entry.active || entry.percent().is_some() {
-            entry.percent().map(|pct| pct as f32)
-        } else {
-            None
-        };
-        let style = match percent {
-            Some(value) => format!(" style=\"width:{value:.1}%\""),
-            None => String::new(),
-        };
-        let bar = if show_bar {
-            format!(
-                "<div class=\"dl-bar {cls}\"><i class=\"dl-fill\"{style}></i></div>"
-            )
-        } else {
-            String::new()
-        };
-        let mut actions = String::new();
-        let id = entry.id;
-        if entry.active {
-            if entry.paused {
-                actions.push_str(&download_action("Resume", &format!("action=resume&id={id}")));
-            } else {
-                actions.push_str(&download_action("Pause", &format!("action=pause&id={id}")));
-            }
-            actions.push_str(&download_action("Cancel", &format!("action=cancel&id={id}")));
-            if !entry.uri.is_empty() {
-                actions.push_str(&download_action("Copy link", &format!("action=copy&id={id}")));
-            }
-        } else if entry.interrupted {
-            if entry.can_resume {
-                actions.push_str(&download_action("Resume", &format!("action=resume&id={id}")));
-            }
-            if std::path::Path::new(&entry.path).is_file() {
-                actions.push_str(&download_action("Show in folder", &format!("action=reveal&id={id}")));
-            }
-            if !entry.uri.is_empty() {
-                actions.push_str(&download_action("Copy link", &format!("action=copy&id={id}")));
-            }
-            actions.push_str(&download_action("Dismiss", &format!("action=dismiss&id={id}")));
-        } else {
-            actions.push_str(&download_action("Open", &format!("action=open&id={id}")));
-            actions.push_str(&download_action("Show in folder", &format!("action=reveal&id={id}")));
-            if !entry.uri.is_empty() {
-                actions.push_str(&download_action("Copy link", &format!("action=copy&id={id}")));
-            }
-        }
-        list.push_str(&format!(
-            "<li class=\"dl-row\" data-dl=\"{id}\"><div class=\"dl-head\">{name}{badge}</div><div class=\"dl-meta\">{}</div><div class=\"dl-path\">{}</div>{bar}<div class=\"dl-actions\">{actions}</div></li>",
-            escape_html(&status),
-            escape_html(&entry.path),
-        ));
-    }
-    let folder = download_action("Open Downloads folder", "action=folder");
-    if list.is_empty() {
-        format!("<div class=\"empty\">No downloads yet.</div><div class=\"actions\">{folder}</div>")
-    } else {
-        format!(
-            "<ul class=\"dl-list\">{list}</ul><div class=\"actions\">{folder}{}</div>",
-            download_action("Clear list", "action=clear")
-        )
-    }
-}
-
-/// JavaScript that updates status text and bars in place, without touching
-/// the page structure, scroll position or focused control.
-pub(super) fn downloads_progress_script(app: &App) -> String {
-    let now = unsafe { super::GetTickCount64() };
-    let mut rows = String::new();
-    for entry in app.downloads.iter().rev() {
-        if !rows.is_empty() {
-            rows.push(',');
-        }
-        let cls = download_bar_class(entry);
-        let pct = if entry.active {
-            entry.percent()
-        } else if entry.interrupted {
-            entry.percent()
-        } else {
-            Some(100)
-        };
-        let pct_text = match pct {
-            Some(value) => format!("{value:.1}"),
-            None => "null".to_string(),
-        };
-        rows.push_str(&format!(
-            "{{\"id\":{},\"meta\":{},\"cls\":\"{cls}\",\"pct\":{pct_text}}}",
-            entry.id,
-            js_string(&super::download_status_long(entry, now))
-        ));
-    }
-    format!(
-        "(function(){{if(window.__aliceDownloadsProgress)window.__aliceDownloadsProgress([{rows}]);}})()"
     )
 }
 
@@ -1096,14 +933,6 @@ pub(super) fn internal_page_html(app: &App, page: &str) -> String {
                 format!("<ul>{list}</ul>")
             };
             page_shell("Bookmarks", &body)
-        }
-        "alice:downloads" => {
-            let body = format!(
-                "<div id=\"dl-body\">{}</div>{}",
-                downloads_page_body(app),
-                DOWNLOADS_PAGE_SCRIPT
-            );
-            page_shell("Downloads", &body)
         }
         "alice:settings" => {
             let stats = app.session.filter_stats();
@@ -1202,9 +1031,11 @@ mod tests {
     }
 
     #[test]
-    fn internal_pages_offer_downloads_and_keep_no_history() {
+    fn internal_pages_keep_no_history_or_downloads_page() {
         let source = include_str!("pages.rs");
-        assert!(source.contains(concat!("alice:", "downloads")));
+        // Downloads live in the panel only; no full page and no history page.
+        assert!(!source.contains(concat!("alice:", "downloads")));
+        assert!(!source.contains(concat!("dl-", "body")));
         assert!(!source.contains(concat!("alice:", "history")));
         assert!(!source.contains(concat!("Clear ", "history")));
         assert!(source.contains("__aliceLiveSockets"));

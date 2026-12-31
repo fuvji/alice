@@ -573,6 +573,10 @@ unsafe extern "system" {
     pub fn GlobalLock(handle: HANDLE) -> *mut c_void;
     pub fn GlobalUnlock(handle: HANDLE) -> i32;
     pub fn GlobalFree(handle: HANDLE) -> HANDLE;
+    pub fn FindResourceW(module: HINSTANCE, name: *const u16, kind: *const u16) -> *mut c_void;
+    pub fn LoadResource(module: HINSTANCE, resource: *mut c_void) -> *mut c_void;
+    pub fn LockResource(resource: *mut c_void) -> *mut c_void;
+    pub fn SizeofResource(module: HINSTANCE, resource: *mut c_void) -> u32;
 }
 
 #[link(name = "shell32")]

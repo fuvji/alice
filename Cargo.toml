@@ -3,7 +3,7 @@ resolver = "2"
 members = ["crates/alice-core", "crates/alice-shell", "crates/alice-app", "crates/alice-icon-resource"]
 
 [workspace.package]
-version = "1.7.0"
+version = "1.7.1"
 edition = "2021"
 license = "LicenseRef-Proprietary"
 authors = ["alice contributors"]
@@ -14,9 +14,10 @@ alice-core = { path = "crates/alice-core" }
 alice-icon-resource = { path = "crates/alice-icon-resource" }
 
 # The whole point: no runtime, no JIT, no background daemons.
-# Fat LTO + one codegen unit + symbol stripping keeps the shipped binary small.
+# Fat LTO + one codegen unit + size-first optimization + symbol stripping keeps
+# the shipped binary small (opt-level "z" saves about 64 KB of UI code over "s").
 [profile.release]
-opt-level = "s"
+opt-level = "z"
 lto = "fat"
 codegen-units = 1
 panic = "abort"

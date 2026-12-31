@@ -1,18 +1,20 @@
-# Prove engine downloads save into the download folder without a dialog,
-# drive the auto-opened downloads panel and its toolbar button, and exercise
-# the Downloads page actions. There is no bottom download toast: a download
-# opens the top downloads panel by itself.
+# Prove engine downloads save into the download folder without a dialog and
+# drive the downloads panel, which is the only downloads UI (there is no
+# bottom toast and no Downloads page).
 # Checks: saved file and bytes, trace entry, icon active then unseen, the
 # panel opens by itself when a download starts, the toolbar download button
 # opens the panel window (not a tab), clicking a finished row in the panel
 # opens and checks the file and hides the icon, a second download shows the
-# icon again and reopens the panel, Show all opens the Downloads page and
-# closes the panel, a real keyboard activation of page links (Open, Copy
-# link, Clear list, Open Downloads folder) works through the web message
-# bridge, panel footer actions work, a form POST that opens a new window (the
-# OBS Studio download flow) is adopted into an Alice tab and saves the file,
-# and a slow streamed download proves live percent/speed progress, Pause,
-# Resume, completion, Show in folder, and Cancel from the panel.
+# icon again and reopens the panel, right-clicking a row opens the per-download
+# menu (Copy link, Remove from list) without dismissing the panel, the round
+# icon buttons (Open, Show in folder, Pause, Resume, Cancel) work, Clear list
+# leaves the panel open in its empty state, typing alice:downloads opens the
+# empty panel, panel footer actions work, a form POST that opens a new window
+# (the OBS Studio download flow) is adopted into an Alice tab and saves the
+# file, a slow streamed download proves live percent/speed progress, Pause,
+# Resume, completion and Cancel, and the download menu proves Open when done,
+# Always open files of this type (saved to open_types.txt) and Show all / Show
+# less expanding the panel in place.
 $ErrorActionPreference = "Stop"
 
 $root = Split-Path -Parent $PSScriptRoot
@@ -32,6 +34,7 @@ public static class DownloadNative {
     [StructLayout(LayoutKind.Sequential)] public struct POINT { public int X, Y; }
     [DllImport("user32.dll")] public static extern bool PostMessage(IntPtr hwnd, uint msg, IntPtr w, IntPtr l);
     [DllImport("user32.dll")] public static extern bool GetClientRect(IntPtr hwnd, out RECT rect);
+    [DllImport("user32.dll")] public static extern bool GetWindowRect(IntPtr hwnd, out RECT rect);
     [DllImport("user32.dll")] public static extern uint GetDpiForWindow(IntPtr hwnd);
     [DllImport("user32.dll")] public static extern IntPtr GetDlgItem(IntPtr parent, int id);
     [DllImport("user32.dll", CharSet = CharSet.Unicode)] public static extern IntPtr SendMessage(IntPtr hwnd, uint msg, IntPtr w, string l);
@@ -140,6 +143,40 @@ function Shown-Count {
     return [regex]::Matches((Read-AliceLog $logPath), "downloads panel . shown").Count
 }
 
+function Find-Window([string]$Cls, [int]$Milliseconds = 2000) {
+    $until = [DateTime]::UtcNow.AddMilliseconds($Milliseconds)
+    while ([DateTime]::UtcNow -lt $until) {
+        $found = [DownloadNative]::FindWindow($Cls, $null)
+        if ($found -ne [IntPtr]::Zero) { return $found }
+        Start-Sleep -Milliseconds 25
+    }
+    return [IntPtr]::Zero
+}
+
+function Get-WindowSize([IntPtr]$Hwnd) {
+    $rect = New-Object DownloadNative+RECT
+    $null = [DownloadNative]::GetWindowRect($Hwnd, [ref]$rect)
+    return @{ W = ($rect.Right - $rect.Left); H = ($rect.Bottom - $rect.Top) }
+}
+
+# Panel rows are 60 px tall at 96 DPI and start at y 46: right-click the body
+# of row `Row` (0 = newest).
+function Open-RowMenu([IntPtr]$Panel, [int]$Row, [int]$OffsetY = 30) {
+    $y = 46 + 60 * $Row + $OffsetY
+    Post-Mouse $Panel 0x0204 120 $y 0
+    Start-Sleep -Milliseconds 40
+    Post-Mouse $Panel 0x0205 120 $y 0
+}
+
+# Click a menu row by its vertical center (menu rows are 30 px tall, pad 7).
+function Click-Menu([IntPtr]$Menu, [int]$Y) {
+    $size = Get-WindowSize $Menu
+    $x = [int]($size.W / 2)
+    Post-Mouse $Menu 0x0201 $x $Y 1
+    Start-Sleep -Milliseconds 30
+    Post-Mouse $Menu 0x0202 $x $Y 0
+}
+
 # Close text viewers opened by the shell when the test opens a download. The
 # system Notepad may be a packaged app (for example wintools-notepad), so match
 # any process name containing "notepad" that was not running before the test.
@@ -221,8 +258,9 @@ $bodies = @{
     "/file2" = [System.Text.Encoding]::UTF8.GetBytes("alice download proof two`n")
     "/file3" = [System.Text.Encoding]::UTF8.GetBytes("alice download proof three`n")
     "/file4" = [System.Text.Encoding]::UTF8.GetBytes("alice new window post proof`n")
+    "/file6" = [System.Text.Encoding]::UTF8.GetBytes("alice download proof six`n")
 }
-$names = @{ "/file" = "alice-proof.txt"; "/file2" = "alice-proof2.txt"; "/file3" = "alice-proof3.txt"; "/file4" = "alice-proof4.exe" }
+$names = @{ "/file" = "alice-proof.txt"; "/file2" = "alice-proof2.txt"; "/file3" = "alice-proof3.txt"; "/file4" = "alice-proof4.exe"; "/file6" = "alice-proof6.txt" }
 $server = Start-AliceHttpServer
 $port = $server.Port
 $slowJob = $null
@@ -256,7 +294,7 @@ $slowJob = Start-Job -ArgumentList $slowPort -ScriptBlock {
                 $parts = ($text -split "`r`n")[0] -split " "
                 $path = if ($parts.Length -ge 2) { $parts[1] } else { "/" }
                 if ($path -like "/slow*") {
-                    $name = if ($path -like "/slow2*") { "alice-slow2.bin" } else { "alice-slow.bin" }
+                    $name = if ($path -like "/slow2*") { "alice-slow2.bin" } elseif ($path -like "/slow3*") { "alice-slow3.txt" } else { "alice-slow.bin" }
                     $total = 1536 * 1024
                     $head = "HTTP/1.1 200 OK`r`nContent-Type: application/octet-stream`r`nContent-Disposition: attachment; filename=`"$name`"`r`nContent-Length: $total`r`nCache-Control: no-store`r`nConnection: close`r`n`r`n"
                     $headBytes = [System.Text.Encoding]::ASCII.GetBytes($head)
@@ -434,7 +472,7 @@ try {
     # 3. Reopen the panel and click the first (finished) row: opens and checks
     #    the file, hides the icon and closes the panel. Panel row geometry at
     #    96 DPI: pad 10 + header 36, first row 60 tall, width 384 (y 46..106);
-    #    its pills start at x 212, so (120, 76) hits the row body.
+    #    its round icon buttons start at x 280, so (120, 76) hits the row body.
     $checkedRow = $false
     $hiddenRow = $false
     $panelClosed = $false
@@ -475,24 +513,135 @@ try {
     $secondShown = Wait-LogCount $logPath "downloads panel . shown" ($beforeSecond + 1) 3000
     $checks.Add(@{ Name = "a second download saves, shows the toolbar icon again and opens the panel"; Ok = ($typed -and $secondSaved -and $secondIcon -and $secondShown) })
 
-    # 5. On the auto-opened panel, click Show all (header pill, right side:
-    #    center (342, 28) at 96 DPI).
+    # 5. Row menu (right click on a row). A finished row menu is Open, Always
+    #    open files of this type, Show in folder, Copy link, Remove from list.
+    #    It never dismisses the panel: Copy link returns to the panel, Remove
+    #    from list drops only that row, and the round Open icon button on the
+    #    row opens and checks the file and closes the panel.
     $panel2 = Find-Panel 1500
-    $showAll = $false
-    $pageReady = $false
+    $ctx = [IntPtr]::Zero
+    $menuShown = $false
+    $menuCopy = $false
+    $menuReturned = $false
     if ($panel2 -ne [IntPtr]::Zero) {
-        Click-Panel $panel2 342 28
-        $showAll = Wait-Log $logPath "tab 2 ready . alice:downloads" 6000
-        $pageReady = Wait-PanelClosed $panel2 2500
+        Open-RowMenu $panel2 0
+        $menuShown = Wait-Log $logPath "download menu . shown . alice-proof2\.txt" 3000
+        $ctx = Find-Window "AliceContextWindow" 2000
+        if ($menuShown -and $ctx -ne [IntPtr]::Zero) {
+            Click-Menu $ctx 121
+            $menuCopy = Wait-Log $logPath "download link copied . alice-proof2\.txt" 3000
+            $menuReturned = (Wait-PanelClosed $ctx 2000) -and [DownloadNative]::IsWindow($panel2)
+        }
     }
-    $checks.Add(@{ Name = "Show all in the panel opens the Downloads page and closes the panel"; Ok = ($panel2 -ne [IntPtr]::Zero -and $showAll -and $pageReady) })
+    $checks.Add(@{ Name = "right-clicking a download row opens the download menu and keeps the panel open"; Ok = ($panel2 -ne [IntPtr]::Zero -and $menuShown -and $ctx -ne [IntPtr]::Zero) })
+    $checks.Add(@{ Name = "Copy link in the download menu copies the address and returns to the panel"; Ok = ($menuCopy -and $menuReturned) })
 
-    # 6. On the Downloads page, focus the page with a real click on empty page
-    #    background, then use real Tab/Enter keys on the page links (a real
-    #    click event -> window.chrome.webview.postMessage -> host command).
-    #    The page lists 2 finished entries. Each row has its file name link,
-    #    then Open, Show in folder and Copy link: 8 links before Open Downloads
-    #    folder (9) and Clear list (10).
+    $ctxTwo = [IntPtr]::Zero
+    $menuDismiss = $false
+    $dismissReturned = $false
+    if ($menuCopy -and [DownloadNative]::IsWindow($panel2)) {
+        Open-RowMenu $panel2 1
+        $dismissShown = Wait-Log $logPath "download menu . shown . alice-proof\.txt" 3000
+        $ctxTwo = Find-Window "AliceContextWindow" 2000
+        if ($dismissShown -and $ctxTwo -ne [IntPtr]::Zero) {
+            Click-Menu $ctxTwo 160
+            $menuDismiss = Wait-Log $logPath "download dismissed . alice-proof\.txt" 3000
+            $dismissReturned = (Wait-PanelClosed $ctxTwo 2000) -and [DownloadNative]::IsWindow($panel2)
+        }
+    }
+    $checks.Add(@{ Name = "Remove from list in the download menu removes that row and keeps the panel"; Ok = ($menuDismiss -and $dismissReturned) })
+
+    $openIcon = $false
+    $openIconClosed = $false
+    $hiddenIconTwo = $false
+    if ($dismissReturned) {
+        Click-Panel $panel2 293 65
+        $openIcon = Wait-Log $logPath "download checked . alice-proof2\.txt" 5000
+        $hiddenIconTwo = Wait-LogCount $logPath "download icon . hidden . checked" 2 3000
+        $openIconClosed = Wait-PanelClosed $panel2 3000
+        Start-Sleep -Milliseconds 400
+        Close-NewNotepads -Wait
+    }
+    $checks.Add(@{ Name = "Open icon button on a finished row opens and checks the file"; Ok = ($openIcon -and $hiddenIconTwo) })
+    $checks.Add(@{ Name = "opening a download from the panel closes it"; Ok = $openIconClosed })
+    # 6. Third download: the round Show in folder icon on row 0 (x 323, y 65)
+    #    reveals the file and closes the panel. Reopened, Clear list clears
+    #    the list, hides the icon and leaves the panel open in its empty state.
+    Close-NewNotepads
+    Close-NewExplorers
+    $thirdSaved = $false
+    $beforeThird = Shown-Count
+    $typedThree = Set-Address $main ("http://127.0.0.1:$port/file3")
+    $target3 = Join-Path $downloads "alice-proof3.txt"
+    $until = [DateTime]::UtcNow.AddSeconds(15)
+    while ([DateTime]::UtcNow -lt $until) {
+        if ($server.Listener.Pending()) { Receive-AliceHttpRequest -Server $server -Handler $handler }
+        if (Test-Path -LiteralPath $target3) {
+            $writtenThree = [System.IO.File]::ReadAllBytes($target3)
+            if ($writtenThree.Length -eq $bodies["/file3"].Length) { $thirdSaved = $true; break }
+        }
+        Start-Sleep -Milliseconds 25
+    }
+    $thirdIcon = Wait-LogCount $logPath "download icon . unseen . complete" 3 5000
+    $thirdShown = Wait-LogCount $logPath "downloads panel . shown" ($beforeThird + 1) 3000
+    $checks.Add(@{ Name = "a third download saves, shows the toolbar icon again and opens the panel"; Ok = ($typedThree -and $thirdSaved -and $thirdIcon -and $thirdShown) })
+
+    $panel3 = Find-Panel 1500
+    $revealIcon = $false
+    $revealClosed = $false
+    if ($panel3 -ne [IntPtr]::Zero) {
+        Click-Panel $panel3 323 65
+        $revealIcon = Wait-Log $logPath "download revealed . alice-proof3\.txt" 3500
+        $revealClosed = Wait-PanelClosed $panel3 2500
+        Start-Sleep -Milliseconds 400
+    }
+    $checks.Add(@{ Name = "Show in folder icon button on a finished row reveals the file and closes the panel"; Ok = ($panel3 -ne [IntPtr]::Zero -and $revealIcon -and $revealClosed) })
+    Close-NewExplorers
+    Start-Sleep -Milliseconds 300
+
+    # Two entries (proof3, proof2): footer buttons sit at y 186; Clear list x 155.
+    $beforeFour = Shown-Count
+    Click-DownloadButton
+    $shownFour = Wait-LogCount $logPath "downloads panel . shown" ($beforeFour + 1) 4000
+    $panel4 = Find-Panel
+    $panelClear = $false
+    $emptyOpen = $false
+    if ($panel4 -ne [IntPtr]::Zero) {
+        Click-Panel $panel4 155 186
+        $panelClear = Wait-LogCount $logPath "downloads cleared" 1 3500
+        if ($panelClear) { $panelClear = Wait-Log $logPath "download icon . hidden . clear" 2500 }
+        $emptyOpen = ($panel4 -ne [IntPtr]::Zero) -and [DownloadNative]::IsWindow($panel4)
+        if ($emptyOpen) {
+            $null = [DownloadNative]::PostMessage($panel4, 0x0100, [IntPtr]0x1B, [IntPtr]::Zero)
+            $null = Wait-PanelClosed $panel4 2000
+        }
+    }
+    $checks.Add(@{ Name = "Clear list in the panel clears the list, hides the icon and keeps the panel open (empty state)"; Ok = ($shownFour -and $panelClear -and $emptyOpen) })
+
+    # 7. Typed alice:downloads with an empty list opens the same panel (not a
+    #    tab); Open folder in the empty footer (58, 126) opens the folder and
+    #    closes the panel.
+    $beforeTyped = Shown-Count
+    $typedDownloads = Set-Address $main "alice:downloads"
+    $typedShown = Wait-LogCount $logPath "downloads panel . shown" ($beforeTyped + 1) 4000
+    $emptyPanel = Find-Panel 1500
+    $noNewTab = -not ((Read-AliceLog $logPath) -match "tab [2-9] opened")
+    $emptyLog = (Read-AliceLog $logPath) -match "downloads panel . shown . 0 entries"
+    $checks.Add(@{ Name = "typing alice:downloads opens the empty downloads panel, not a tab"; Ok = ($typedDownloads -and $typedShown -and $emptyPanel -ne [IntPtr]::Zero -and $noNewTab -and $emptyLog) })
+    $emptyFolder = $false
+    if ($emptyPanel -ne [IntPtr]::Zero) {
+        $foldersBeforeTyped = [regex]::Matches((Read-AliceLog $logPath), "download folder opened . ").Count
+        Click-Panel $emptyPanel 58 126
+        $emptyFolder = Wait-LogCount $logPath "download folder opened . " ($foldersBeforeTyped + 1) 3500
+        if ($emptyFolder) { $emptyFolder = Wait-PanelClosed $emptyPanel 2500 }
+        Start-Sleep -Milliseconds 400
+    }
+    $checks.Add(@{ Name = "Open folder in the empty panel opens the folder and closes the panel"; Ok = $emptyFolder })
+    Close-NewExplorers
+    Start-Sleep -Milliseconds 300
+    # Real pointer click on empty page background: closes any open panel and
+    # gives the main window keyboard focus so real Tab/Enter keys reach the
+    # page. Used by the form POST proof below.
     function Focus-Page {
         for ($try = 0; $try -lt 15; $try++) {
             if (Focus-Main $main) {
@@ -517,100 +666,6 @@ try {
         }
         return $false
     }
-    function Invoke-PageKeys([int]$Tabs) {
-        Close-NewNotepads
-        if (-not (Focus-Page)) { return }
-        for ($k = 0; $k -lt $Tabs; $k++) { Key-Tap 0x09 }
-        Start-Sleep -Milliseconds 150
-        Key-Tap 0x0D
-    }
-    # Reload the page before each link action so the keyboard focus order
-    # starts at the first link every time, no matter where the last click was.
-    function Reload-Page {
-        Close-NewNotepads
-        if (Focus-Main $main) {
-            Key-Tap 0x74
-            Start-Sleep -Milliseconds 600
-        }
-    }
-    function Try-PageAction([int]$Tabs, [string]$Pattern, [int]$WaitMs) {
-        for ($try = 0; $try -lt 3; $try++) {
-            Reload-Page
-            Invoke-PageKeys $Tabs
-            if (Wait-Log $logPath $Pattern $WaitMs) { return $true }
-            Start-Sleep -Milliseconds 300
-        }
-        return $false
-    }
-    $pageEntry = Try-PageAction 1 "download checked . alice-proof2\.txt" 2500
-    Start-Sleep -Milliseconds 600
-    $pageCopy = Try-PageAction 4 "download link copied . alice-proof2\.txt" 2500
-    Start-Sleep -Milliseconds 600
-    $cleared = Try-PageAction 10 "downloads cleared" 2500
-    Start-Sleep -Milliseconds 600
-    $folderPage = Try-PageAction 1 "download folder opened . .*alice-download-out-" 3000
-    if ($folderPage) {
-        $folderPage = (Read-AliceLog $logPath) -match "web message . alice:downloads\?action=folder"
-    }
-    Start-Sleep -Milliseconds 600
-    $checks.Add(@{ Name = "file name link on the Downloads page opens and checks the file (page link click)"; Ok = $pageEntry })
-    $checks.Add(@{ Name = "Copy link on the Downloads page copies the download address (page link click)"; Ok = $pageCopy })
-    $checks.Add(@{ Name = "Clear list on the Downloads page clears the list (page link click)"; Ok = $cleared })
-    $checks.Add(@{ Name = "Open Downloads folder link on the page opens the folder (page link click)"; Ok = $folderPage })
-
-    # 7. A third download brings the icon back and opens the panel by itself;
-    #    the panel footer buttons work: Open folder opens the folder and closes
-    #    the panel, Clear list clears the list, hides the icon and closes the
-    #    panel. One entry panel footer at 96 DPI: folder pill center (58, 126),
-    #    clear pill center (155, 126).
-    Close-NewNotepads
-    Close-NewExplorers
-    $thirdSaved = $false
-    $beforeThird = Shown-Count
-    $typedThree = Set-Address $main ("http://127.0.0.1:$port/file3")
-    $target3 = Join-Path $downloads "alice-proof3.txt"
-    $until = [DateTime]::UtcNow.AddSeconds(15)
-    while ([DateTime]::UtcNow -lt $until) {
-        if ($server.Listener.Pending()) { Receive-AliceHttpRequest -Server $server -Handler $handler }
-        if (Test-Path -LiteralPath $target3) {
-            $writtenThree = [System.IO.File]::ReadAllBytes($target3)
-            if ($writtenThree.Length -eq $bodies["/file3"].Length) { $thirdSaved = $true; break }
-        }
-        Start-Sleep -Milliseconds 25
-    }
-    $thirdIcon = Wait-LogCount $logPath "download icon . unseen . complete" 3 5000
-    $thirdShown = Wait-LogCount $logPath "downloads panel . shown" ($beforeThird + 1) 3000
-    $checks.Add(@{ Name = "a third download saves, shows the toolbar icon again and opens the panel"; Ok = ($typedThree -and $thirdSaved -and $thirdIcon -and $thirdShown) })
-
-    $panel3 = Find-Panel 1500
-    if ($panel3 -eq [IntPtr]::Zero) {
-        Close-NewNotepads
-        Click-DownloadButton
-        $panel3 = Find-Panel 2000
-    }
-    $panelFolder = $false
-    if ($panel3 -ne [IntPtr]::Zero) {
-        Click-Panel $panel3 58 126
-        $panelFolder = Wait-LogCount $logPath "download folder opened . " 2 3500
-        if ($panelFolder) { $panelFolder = Wait-PanelClosed $panel3 2500 }
-        Start-Sleep -Milliseconds 500
-    }
-    $checks.Add(@{ Name = "Open folder button in the panel opens the folder and closes the panel"; Ok = ($panel3 -ne [IntPtr]::Zero -and $panelFolder) })
-    Close-NewExplorers
-    Start-Sleep -Milliseconds 300
-
-    $beforeFour = Shown-Count
-    Click-DownloadButton
-    $shownFour = Wait-LogCount $logPath "downloads panel . shown" ($beforeFour + 1) 4000
-    $panel4 = Find-Panel
-    $panelClear = $false
-    if ($panel4 -ne [IntPtr]::Zero) {
-        Click-Panel $panel4 155 126
-        $panelClear = Wait-LogCount $logPath "downloads cleared" 2 3500
-        if ($panelClear) { $panelClear = Wait-Log $logPath "download icon . hidden . clear" 2500 }
-        if ($panelClear) { $panelClear = Wait-PanelClosed $panel4 2500 }
-    }
-    $checks.Add(@{ Name = "Clear list button in the panel clears the list, hides the icon and closes the panel"; Ok = ($shownFour -and $panelClear) })
 
     # 8. OBS-style flow: a form POST with target=_blank opens a new window.
     #    Alice adopts it into a tab, follows the 302 and the script redirect,
@@ -661,7 +716,7 @@ try {
     $logPost = Read-AliceLog $logPath
     $adopted = ($typedForm -and $formReady -and $submitted -and $script:postSeen -and $postSaved -and
         ($logPost -match "new window . http://127\.0\.0\.1:$port/welcome") -and
-        ($logPost -match "tab 3 adopted new window . http://127\.0\.0\.1:$port/welcome"))
+        ($logPost -match "tab 2 adopted new window . http://127\.0\.0\.1:$port/welcome"))
     $checks.Add(@{ Name = "form POST in a new window is adopted into an Alice tab"; Ok = $adopted })
     $proof4Complete = Wait-Log $logPath "download complete . alice-proof4\.exe" 5000
     $checks.Add(@{ Name = "download from the adopted new-window POST saves the served bytes"; Ok = ($postSaved -and $postBytes -and ($logPost -match "download . alice-proof4\.exe . ")) })
@@ -669,9 +724,9 @@ try {
 
     # 9. Slow streamed download: live percent/speed, auto-opened panel, Pause,
     #    Resume, completion, Show in folder from the panel, then Cancel on a
-    #    second slow download. Panel row 0 (newest) at 96 DPI: pills sit at
-    #    y 65; Pause center (279, 65), Resume center (282, 65), Cancel center
-    #    (338, 65), and after completion Show in folder center (314, 65).
+    #    second slow download. Panel row 0 (newest) at 96 DPI: the round icon
+    #    buttons sit at y 65; Pause and Resume (293, 65), Cancel (323, 65),
+    #    Show in folder (323, 65), and the row menu button (353, 65).
     Close-NewNotepads
     Close-NewExplorers
     $slowTarget = Join-Path $downloads "alice-slow.bin"
@@ -691,7 +746,7 @@ try {
     $pauseHeld = $false
     $slowResumed = $false
     if ($slowPanelAuto) {
-        Click-Panel $panelSlow 279 65
+        Click-Panel $panelSlow 293 65
         $slowPaused = Wait-Log $logPath "download paused . alice-slow\.bin" 3000
         $pausePanelOpen = [DownloadNative]::IsWindow($panelSlow)
         if ($slowPaused) {
@@ -700,7 +755,7 @@ try {
             Start-Sleep -Milliseconds 700
             $lenB = if (Test-Path -LiteralPath $slowTarget) { (Get-Item -LiteralPath $slowTarget).Length } else { 0 }
             $pauseHeld = ($lenA -gt 0 -and $lenA -eq $lenB)
-            Click-Panel $panelSlow 282 65
+            Click-Panel $panelSlow 293 65
             $slowResumed = Wait-Log $logPath "download resumed . alice-slow\.bin" 3000
         }
     }
@@ -724,7 +779,7 @@ try {
     $slowRevealClosed = $false
     if ($slowDone -and [DownloadNative]::IsWindow($panelSlow)) {
         Start-Sleep -Milliseconds 300
-        Click-Panel $panelSlow 314 65
+        Click-Panel $panelSlow 323 65
         $slowRevealed = Wait-Log $logPath "download revealed . alice-slow\.bin" 3500
         $slowRevealClosed = Wait-PanelClosed $panelSlow 2500
     }
@@ -742,7 +797,7 @@ try {
         $slow2PanelShown = Wait-LogCount $logPath "downloads panel . shown" ($beforeSlow2 + 1) 3000
         $panelSlow2 = Find-Panel 1500
         if ($slow2PanelShown -and $panelSlow2 -ne [IntPtr]::Zero) {
-            Click-Panel $panelSlow2 338 65
+            Click-Panel $panelSlow2 323 65
             $slowCanceled = Wait-Log $logPath "download canceled . alice-slow2\.bin" 3000
             $cancelPanelOpen = [DownloadNative]::IsWindow($panelSlow2)
             $null = [DownloadNative]::PostMessage($panelSlow2, 0x0100, [IntPtr]0x1B, [IntPtr]::Zero)
@@ -752,6 +807,125 @@ try {
     $slowCancelInterrupted = (Read-AliceLog $logPath) -match "download interrupted . alice-slow2\.bin"
     $checks.Add(@{ Name = "Cancel in the panel stops a running download and marks it canceled"; Ok = ($typedSlow2 -and $slow2Started -and $slow2Progress -and $slowCanceled -and $slowCancelInterrupted -and $cancelPanelOpen) })
 
+    # 10. Per-download menu on a running transfer: Open when done. The slow
+    #     .txt fixture streams long enough to right-click row 0 and pick the
+    #     first row (Open when done: y 22) of the running-download menu (Open
+    #     when done, Always open files of this type, separator, Pause, Show in
+    #     folder, Copy link, separator, Cancel). The file opens and checks
+    #     itself on completion. On the finished row, Always open files of this
+    #     type (y 52) is saved to open_types.txt and the next .txt download
+    #     opens by itself.
+    Close-NewNotepads
+    Close-NewExplorers
+    $typedSlow3 = Set-Address $main ("http://127.0.0.1:$slowPort/slow3")
+    $slow3Started = Wait-Log $logPath "download . alice-slow3\.txt" 5000
+    $whenDone = $false
+    $menuKeptPanel = $false
+    if ($slow3Started) {
+        $slow3Progress = Wait-Log $logPath "download progress . alice-slow3\.txt" 6000
+        $panelSlow3 = Find-Panel 1500
+        if ($slow3Progress -and $panelSlow3 -ne [IntPtr]::Zero) {
+            Open-RowMenu $panelSlow3 0
+            $menuShown3 = Wait-Log $logPath "download menu . shown . alice-slow3\.txt" 3000
+            $ctxThree = Find-Window "AliceContextWindow" 2000
+            if ($menuShown3 -and $ctxThree -ne [IntPtr]::Zero) {
+                Click-Menu $ctxThree 22
+                $whenDone = Wait-Log $logPath "download open-when-done . alice-slow3\.txt . on" 3000
+                $menuKeptPanel = (Wait-PanelClosed $ctxThree 2000) -and [DownloadNative]::IsWindow($panelSlow3) -and ([DownloadNative]::GetForegroundWindow() -eq $panelSlow3)
+            }
+        }
+    }
+    $checks.Add(@{ Name = "running-download menu toggles Open when done and returns to the panel"; Ok = ($typedSlow3 -and $whenDone -and $menuKeptPanel) })
+
+    $autoOpened = $false
+    if ($whenDone) {
+        $autoOpened = Wait-Log $logPath "download auto-opened . alice-slow3\.txt . open when done" 20000
+        if ($autoOpened) { $autoOpened = Wait-Log $logPath "download checked . alice-slow3\.txt" 4000 }
+        Start-Sleep -Milliseconds 600
+        Close-NewNotepads -Wait
+    }
+    $checks.Add(@{ Name = "Open when done opens and checks the file as soon as it completes"; Ok = $autoOpened })
+    $alwaysSaved = $false
+    $alwaysFile = $false
+    $panelSlow3b = Find-Panel 800
+    if ($autoOpened -and $panelSlow3b -eq [IntPtr]::Zero) {
+        Click-DownloadButton
+        $panelSlow3b = Find-Panel 2000
+    }
+    if ($autoOpened -and $panelSlow3b -ne [IntPtr]::Zero) {
+        Open-RowMenu $panelSlow3b 0
+        $menuShown4 = Wait-Log $logPath "download menu . shown . alice-slow3\.txt" 2000
+        $ctxFour = Find-Window "AliceContextWindow" 2000
+        if ($menuShown4 -and $ctxFour -ne [IntPtr]::Zero) {
+            Click-Menu $ctxFour 52
+            $alwaysSaved = Wait-Log $logPath "download always-open . txt . added" 3000
+            $typesPath = Join-Path $data "open_types.txt"
+            $alwaysFile = (Test-Path -LiteralPath $typesPath) -and ((Get-Content -LiteralPath $typesPath -Raw) -match "txt")
+            Start-Sleep -Milliseconds 300
+        }
+    }
+    $checks.Add(@{ Name = "Always open files of this type in the download menu is saved"; Ok = ($alwaysSaved -and $alwaysFile) })
+
+    $typedSix = Set-Address $main ("http://127.0.0.1:$port/file6")
+    $sixSaved = $false
+    $target6 = Join-Path $downloads "alice-proof6.txt"
+    $until = [DateTime]::UtcNow.AddSeconds(12)
+    while ([DateTime]::UtcNow -lt $until) {
+        if ($server.Listener.Pending()) { Receive-AliceHttpRequest -Server $server -Handler $handler }
+        if (Test-Path -LiteralPath $target6) {
+            if ((Get-Item -LiteralPath $target6).Length -eq $bodies["/file6"].Length) { $sixSaved = $true; break }
+        }
+        Start-Sleep -Milliseconds 25
+    }
+    $byType = $false
+    if ($sixSaved) {
+        $byType = Wait-Log $logPath "download auto-opened . alice-proof6\.txt . always open \.txt" 6000
+        if ($byType) { $byType = Wait-Log $logPath "download checked . alice-proof6\.txt" 4000 }
+        Start-Sleep -Milliseconds 600
+        Close-NewNotepads -Wait
+    }
+    $checks.Add(@{ Name = "a saved type opens the next .txt download by itself on completion"; Ok = ($typedSix -and $sixSaved -and $byType) })
+    # 10b. Five entries now (proof6, slow3, slow2, slow, proof4): the collapsed
+    #      panel lists four with Show all; clicking it expands the same panel in
+    #      place (336 -> 396 px at 96 DPI) and Show less brings it back.
+    Close-NewNotepads
+    Close-NewExplorers
+    $panelFive = Find-Panel 800
+    if ($panelFive -eq [IntPtr]::Zero) {
+        Click-DownloadButton
+        $panelFive = Find-Panel 2000
+    }
+    $expandedOk = $false
+    $collapsedOk = $false
+    if ($panelFive -ne [IntPtr]::Zero) {
+        $dpi = [int][DownloadNative]::GetDpiForWindow($panelFive)
+        if ($dpi -le 0) { $dpi = 96 }
+        $collapsedH = Scale $dpi 336
+        $expandedH = Scale $dpi 396
+        $sizeBefore = Get-WindowSize $panelFive
+        Click-Panel $panelFive 340 28
+        $expandedLog = Wait-Log $logPath "downloads panel . expanded . " 2500
+        Start-Sleep -Milliseconds 250
+        $sizeOpen = Get-WindowSize $panelFive
+        $expandedOk = ($expandedLog -and $sizeBefore.H -eq $collapsedH -and $sizeOpen.H -eq $expandedH)
+        Click-Panel $panelFive 340 28
+        $collapsedLog = Wait-Log $logPath "downloads panel . collapsed . " 2500
+        Start-Sleep -Milliseconds 250
+        $sizeBack = Get-WindowSize $panelFive
+        $collapsedOk = ($collapsedLog -and $sizeBack.H -eq $collapsedH)
+        $null = [DownloadNative]::PostMessage($panelFive, 0x0100, [IntPtr]0x1B, [IntPtr]::Zero)
+        $null = Wait-PanelClosed $panelFive 2000
+    }
+    $checks.Add(@{ Name = "Show all expands the panel in place with more rows and a taller panel"; Ok = $expandedOk })
+    $checks.Add(@{ Name = "Show less collapses the panel back to four rows"; Ok = $collapsedOk })
+    # 11. Enter in the address bar with a multibyte character must not crash:
+    #     the text is neither alice:downloads nor an internal page, so Alice
+    #     treats it as a search and stays open.
+    Start-Sleep -Milliseconds 300
+    $typedEmoji = Set-Address $main ("how are you " + [char]::ConvertFromUtf32(0x1F600))
+    Start-Sleep -Milliseconds 1000
+    $afterEmoji = (-not $app.HasExited) -and [DownloadNative]::IsWindow($main)
+    $checks.Add(@{ Name = "typing a search with an emoji and pressing Enter keeps Alice open"; Ok = ($typedEmoji -and $afterEmoji) })
     $log = Read-AliceLog $logPath
     foreach ($check in $checks) {
         if ($check.Ok) { Write-Output ("PASS  " + $check.Name) }

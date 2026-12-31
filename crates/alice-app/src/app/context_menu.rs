@@ -51,6 +51,16 @@ pub(super) const CMD_BOOKMARK_OPEN: usize = 301;
 pub(super) const CMD_BOOKMARK_COPY: usize = 302;
 pub(super) const CMD_BOOKMARK_EDIT: usize = 303;
 pub(super) const CMD_BOOKMARK_DELETE: usize = 304;
+/// Download row commands.
+pub(super) const CMD_DL_OPEN_WHEN_DONE: usize = 401;
+pub(super) const CMD_DL_ALWAYS_OPEN: usize = 402;
+pub(super) const CMD_DL_PAUSE: usize = 403;
+pub(super) const CMD_DL_RESUME: usize = 404;
+pub(super) const CMD_DL_CANCEL: usize = 405;
+pub(super) const CMD_DL_REVEAL: usize = 406;
+pub(super) const CMD_DL_COPY_LINK: usize = 407;
+pub(super) const CMD_DL_DISMISS: usize = 408;
+pub(super) const CMD_DL_OPEN: usize = 409;
 
 /// What the open menu acts on; kept on the app so a chosen row knows its target.
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -58,6 +68,7 @@ pub(super) enum Target {
     Page,
     Bookmark(usize),
     Edit,
+    Download(usize),
 }
 
 /// One selectable row. `None` in the row list is a separator.
@@ -329,16 +340,37 @@ pub(super) unsafe fn close(app: &mut App, restore_focus: bool) {
     let Some(menu) = app.context_menu.take() else {
         return;
     };
+    let target = app.menu_target;
     unsafe {
         DestroyWindow(menu.hwnd);
         if restore_focus {
-            if app.menu_target == Target::Edit && !app.edit.is_null() && IsWindow(app.edit) != 0 {
-                SetFocus(app.edit);
-            } else {
-                restore_page_focus(app);
+            match target {
+                Target::Edit if !app.edit.is_null() && IsWindow(app.edit) != 0 => {
+                    SetFocus(app.edit);
+                }
+                Target::Download(_) => {
+                    // Hand focus back to the downloads panel the menu came from.
+                    match app.downloads_panel.as_ref() {
+                        Some(panel) => {
+                            SetForegroundWindow(panel.window());
+                            SetFocus(panel.window());
+                        }
+                        None => restore_page_focus(app),
+                    }
+                }
+                _ => restore_page_focus(app),
             }
+        } else if matches!(target, Target::Download(_)) {
+            // A click elsewhere dismisses the download menu and its panel.
+            super::downloads_panel::close(app, false);
         }
     }
+}
+
+/// True while the open context menu belongs to a downloads panel row. The
+/// panel stays open through the focus change the menu causes.
+pub(super) fn download_open(app: &App) -> bool {
+    matches!(app.menu_target, Target::Download(_)) && app.context_menu.is_some()
 }
 
 unsafe fn activate(app: &mut App, id: usize) {

@@ -43,7 +43,9 @@ use pages::{
 
 const GW_OWNER: u32 = 4;
 const LOADER: &[u8] = include_bytes!("../../../runtime/WebView2Loader.dll");
-const ICON: &[u8] = include_bytes!("../../../runtime/alice.ico");
+const RT_ICON: u32 = 3;
+const RT_GROUP_ICON: u32 = 14;
+const APP_ICON_ID: usize = 1;
 
 // Helium Compact layout: one 36 px bar holds navigation, a capped address
 // field, tabs right after the field and right-aligned actions. Controls
@@ -207,11 +209,12 @@ const WM_APP_MEDIA: u32 = 0x8013;
 const WM_APP_ORPHAN_DONE: u32 = 0x8015;
 /// Progress events coalesce into one downloads repaint on the window thread.
 const WM_APP_DOWNLOAD_TICK: u32 = 0x8016;
+/// A download finished and asked to open itself (Open when done / saved type).
+const WM_APP_DOWNLOAD_OPEN: u32 = 0x8017;
 /// Posted to an owned popup window to close it after the activation that
 /// dismissed it finished, so the click that dismissed it reaches the page.
 const WM_APP_POPUP_DISMISS: u32 = 0x80F0;
 /// Downloads panel actions posted from its popup window.
-const DL_PANEL_SHOW_ALL: usize = 1;
 const DL_PANEL_FOLDER: usize = 2;
 const DL_PANEL_CLEAR: usize = 3;
 const DL_PANEL_OPEN: usize = 4;
@@ -219,7 +222,6 @@ const DL_PANEL_PAUSE: usize = 5;
 const DL_PANEL_RESUME: usize = 6;
 const DL_PANEL_CANCEL: usize = 7;
 const DL_PANEL_REVEAL: usize = 8;
-const DL_PANEL_DISMISS: usize = 9;
 const UPDATE_RECHECK_MS: u64 = 6 * 60 * 60 * 1_000;
 const UPDATE_INSTALL_REST_MS: u64 = 4_000;
 const MB_ICONWARNING: u32 = 0x0000_0030;
@@ -382,8 +384,11 @@ struct DownloadEntry {
     active: bool,
     /// The engine reported a failed or interrupted transfer.
     interrupted: bool,
-    /// The user opened the file from the Downloads page or panel.
+    /// The user opened the file from the downloads panel or it opened itself
+    /// on completion.
     checked: bool,
+    /// Open the file as soon as this transfer completes ("Open when done").
+    open_when_done: bool,
     /// The user paused the transfer (WebView2 keeps State = in progress).
     paused: bool,
     /// WebView2 can resume the transfer after an interruption.
@@ -417,6 +422,7 @@ impl DownloadEntry {
             active,
             interrupted: false,
             checked: false,
+            open_when_done: false,
             paused: false,
             can_resume: false,
             interrupt_reason: 0,
@@ -514,6 +520,12 @@ struct App {
     bookmarks: Vec<Bookmark>,
     downloads: Vec<DownloadEntry>,
     next_download: usize,
+    /// File types that open by themselves when a download finishes
+    /// (`open_types.txt`, bare lowercase extensions without the dot).
+    open_types: Vec<String>,
+    /// Finished downloads waiting for WM_APP_DOWNLOAD_OPEN: entry id and
+    /// whether the type list (not "Open when done") asked for the open.
+    auto_open: Vec<(usize, bool)>,
     /// A progress callback already queued one WM_APP_DOWNLOAD_TICK.
     download_tick_posted: bool,
     /// TIMER_DOWNLOAD is running.
@@ -580,7 +592,8 @@ struct App {
     context_menu: Option<context_menu::ContextMenu>,
     /// What the open page context menu acts on (selection, link, image).
     page_menu: PageMenuContext,
-    /// Target of the open right-click menu (page, bookmark or address bar).
+    /// Target of the open right-click menu (page, bookmark, address bar or
+    /// downloads row).
     menu_target: context_menu::Target,
     /// Zoom that new tabs start at; saved from the zoom controls only.
     default_zoom: f64,
@@ -999,6 +1012,8 @@ pub fn run() {
             bookmarks,
             downloads: Vec::new(),
             next_download: 1,
+            open_types: load_open_types(),
+            auto_open: Vec::new(),
             download_tick_posted: false,
             download_timer_on: false,
             retired_ops: Vec::new(),
@@ -1382,6 +1397,73 @@ fn bookmarks_path() -> PathBuf {
     app_dir().join("bookmarks.tsv")
 }
 
+fn open_types_path() -> PathBuf {
+    app_dir().join("open_types.txt")
+}
+
+/// File extension of a download name, lowercased without the dot, when it is
+/// a plain alphanumeric suffix of 1-10 characters ("notes.PDF" -> "pdf").
+fn download_extension(name: &str) -> Option<String> {
+    let (stem, ext) = name.rsplit_once('.')?;
+    if stem.is_empty()
+        || ext.is_empty()
+        || ext.len() > 10
+        || !ext.chars().all(|c| c.is_ascii_alphanumeric())
+    {
+        return None;
+    }
+    Some(ext.to_ascii_lowercase())
+}
+
+/// Types that never open by themselves on completion and cannot be saved to
+/// "Always open files of this type": Chromium's dangerous set plus Windows
+/// Script Host and scriptlet types, compiled help and certificates that
+/// Windows opens or runs, and disk images, which Windows mounts on open.
+/// Extensions must be plain ASCII letters or digits (`download_extension`),
+/// so hyphenated shell types such as `search-ms` or `settingcontent-ms` are
+/// refused before this list is reached.
+fn always_open_allowed(name: &str) -> bool {
+    let Some(ext) = download_extension(name) else {
+        return false;
+    };
+    !matches!(
+        ext.as_str(),
+        "exe" | "com" | "bat" | "cmd" | "scr" | "pif" | "msi" | "msp" | "mst" | "cpl"
+            | "hta" | "vbs" | "vbe" | "vb" | "js" | "jse" | "wsf" | "wsh" | "ws" | "wsc"
+            | "sct" | "shb" | "ps1" | "psm1" | "msc" | "jar" | "reg" | "lnk" | "inf"
+            | "url" | "scf" | "gadget" | "chm" | "hlp" | "crt" | "diagcab" | "appref-ms"
+            | "appx" | "msix" | "dll" | "sys" | "iso" | "img" | "vhd" | "vhdx"
+    )
+}
+
+/// Parse `open_types.txt`: one bare extension per line, lowercased and
+/// deduplicated; dangerous or malformed entries are dropped.
+fn parse_open_types(text: &str) -> Vec<String> {
+    let mut types: Vec<String> = Vec::new();
+    for line in text.lines() {
+        let ext = line.trim().trim_start_matches('.').to_ascii_lowercase();
+        let sample = format!("file.{ext}");
+        if download_extension(&sample).as_deref() == Some(ext.as_str())
+            && always_open_allowed(&sample)
+            && !types.iter().any(|known| *known == ext)
+        {
+            types.push(ext);
+        }
+    }
+    types
+}
+
+fn load_open_types() -> Vec<String> {
+    fs::read_to_string(open_types_path())
+        .map(|text| parse_open_types(&text))
+        .unwrap_or_default()
+}
+
+fn save_open_types(types: &[String]) {
+    let _ = fs::create_dir_all(app_dir());
+    let _ = fs::write(open_types_path(), types.join("\n"));
+}
+
 /// Folder where engine downloads are saved. `ALICE_DOWNLOAD_DIR` overrides
 /// the user's Downloads folder for isolated proof runs.
 fn download_dir() -> PathBuf {
@@ -1641,7 +1723,6 @@ unsafe fn refresh_settings_if_open(app: &mut App) {
 fn internal_title(page: &str) -> &'static str {
     match page {
         "alice:bookmarks" => "Bookmarks",
-        "alice:downloads" => "Downloads",
         "alice:settings" => "Settings",
         _ => "Alice",
     }
@@ -2065,38 +2146,6 @@ fn download_eta_secs(entry: &DownloadEntry, now: u64) -> Option<u64> {
     Some((((entry.total - entry.received) as f64 / speed).ceil() as u64).max(1))
 }
 
-fn download_state_label(entry: &DownloadEntry) -> &'static str {
-    if entry.active {
-        if entry.paused {
-            "Paused"
-        } else {
-            "Downloading"
-        }
-    } else if entry.interrupted {
-        if entry.interrupt_reason == 26 {
-            "Canceled"
-        } else {
-            "Interrupted"
-        }
-    } else {
-        "Done"
-    }
-}
-
-fn download_badge_class(entry: &DownloadEntry) -> &'static str {
-    if entry.active {
-        if entry.paused {
-            "active paused"
-        } else {
-            "active"
-        }
-    } else if entry.interrupted {
-        "interrupted"
-    } else {
-        "new"
-    }
-}
-
 /// Short status line under a file name in the downloads panel.
 fn download_status_short(entry: &DownloadEntry, now: u64) -> String {
     if entry.active {
@@ -2138,41 +2187,6 @@ fn download_status_short(entry: &DownloadEntry, now: u64) -> String {
         if entry.interrupt_reason == 26 {
             return "Canceled".to_string();
         }
-        let label = download_interrupt_label(entry.interrupt_reason);
-        if entry.received > 0 {
-            return format!("{label} · {}", format_bytes(entry.received));
-        }
-        return label.to_string();
-    }
-    if entry.checked {
-        format!("Opened · {}", format_bytes(download_size(entry)))
-    } else {
-        format!("Done · {}", format_bytes(download_size(entry)))
-    }
-}
-
-/// Longer status line for the full Downloads page.
-fn download_status_long(entry: &DownloadEntry, now: u64) -> String {
-    if entry.active {
-        if entry.paused {
-            return format!("Paused · {}", download_size_text(entry));
-        }
-        if download_is_stalled(entry, now) {
-            return format!("Stalled · {}", download_size_text(entry));
-        }
-        let speed = download_speed_at(entry, now);
-        if entry.received == 0 && speed <= 0.5 {
-            return "Starting\u{2026}".to_string();
-        }
-        if speed > 0.5 {
-            return match download_eta_secs(entry, now) {
-                Some(eta) => format!("{} · {} · {}", download_size_text(entry), format_speed(speed), format_eta(eta)),
-                None => format!("{} · {}", download_size_text(entry), format_speed(speed)),
-            };
-        }
-        return download_size_text(entry);
-    }
-    if entry.interrupted {
         let label = download_interrupt_label(entry.interrupt_reason);
         if entry.received > 0 {
             return format!("{label} · {}", format_bytes(entry.received));
@@ -2304,37 +2318,9 @@ unsafe fn drain_retired_download_ops(app: &mut App) {
     }
 }
 
-unsafe fn refresh_downloads_tabs(app: &mut App) {
-    let body = pages::downloads_page_body(app);
-    let script = format!(
-        "(function(){{var h=document.getElementById('dl-body');if(!h)return;var b={};if(window.__aliceDownloadsBody)window.__aliceDownloadsBody(b);else h.innerHTML=b;}})()",
-        pages::js_string(&body)
-    );
-    for at in 0..app.tabs.len() {
-        if app.tabs[at].url.starts_with("alice:downloads") && !app.tabs[at].core.is_null() {
-            webview2::core_execute_script(app.tabs[at].core, &script);
-        }
-    }
-}
-
-unsafe fn push_downloads_progress(app: &App) {
-    let script = pages::downloads_progress_script(app);
-    for at in 0..app.tabs.len() {
-        if app.tabs[at].url.starts_with("alice:downloads") && !app.tabs[at].core.is_null() {
-            webview2::core_execute_script(app.tabs[at].core, &script);
-        }
-    }
-}
-
-/// Repaint every live downloads view. `structural` replaces the Downloads
-/// page body (state, buttons, rows); otherwise only progress text and bars
-/// change, so focus and scroll stay where the user left them.
-unsafe fn refresh_download_ui(app: &mut App, structural: bool) {
-    if structural {
-        refresh_downloads_tabs(app);
-    } else {
-        push_downloads_progress(app);
-    }
+/// Repaint the downloads panel and the toolbar button after a download
+/// starts, progresses or changes state.
+unsafe fn refresh_download_ui(app: &mut App) {
     downloads_panel::refresh(app);
     InvalidateRect(app.hwnd, ptr::null(), 0);
     sync_download_timer(app);
@@ -2351,6 +2337,8 @@ unsafe fn on_download_state(app: &mut App, id: usize, operation: *mut c_void, st
     let mut retire = 0usize;
     let mut paused_event = false;
     let mut interrupt_label = "Interrupted";
+    let open_types = &app.open_types;
+    let mut auto_open: Option<(usize, bool)> = None;
     if let Some(entry) = app.downloads.iter_mut().find(|entry| entry.id == id) {
         let was_active = entry.active;
         let was_interrupted = entry.interrupted;
@@ -2413,6 +2401,18 @@ unsafe fn on_download_state(app: &mut App, id: usize, operation: *mut c_void, st
                 if entry.received == 0 && entry.total > 0 {
                     entry.received = entry.total;
                 }
+                // Open when done (per download) or Always open files of this
+                // type (saved list); dangerous types never auto-open.
+                if was_active {
+                    let ext = download_extension(&entry.name);
+                    let by_type = ext
+                        .as_ref()
+                        .map_or(false, |ext| open_types.iter().any(|known| known == ext));
+                    let allowed = always_open_allowed(&entry.name);
+                    if allowed && (entry.open_when_done || by_type) {
+                        auto_open = Some((id, by_type && !entry.open_when_done));
+                    }
+                }
             }
             _ => {
                 entry.active = false;
@@ -2447,6 +2447,10 @@ unsafe fn on_download_state(app: &mut App, id: usize, operation: *mut c_void, st
     if retire != 0 {
         app.retired_ops.push(retire);
     }
+    if let Some((id, by_type)) = auto_open {
+        app.auto_open.push((id, by_type));
+        PostMessageW(app.hwnd, WM_APP_DOWNLOAD_OPEN, 0, 0);
+    }
     if !app.retired_ops.is_empty() && !app.download_tick_posted {
         // Release retired operations just outside the engine callback.
         app.download_tick_posted = true;
@@ -2454,7 +2458,7 @@ unsafe fn on_download_state(app: &mut App, id: usize, operation: *mut c_void, st
     }
     if paused_event {
         if changed {
-            refresh_download_ui(app, true);
+            refresh_download_ui(app);
         }
         return;
     }
@@ -2480,7 +2484,7 @@ unsafe fn on_download_state(app: &mut App, id: usize, operation: *mut c_void, st
         log(&format!("download state unknown · {name}"));
     }
     log_download_icon(app, reason);
-    refresh_download_ui(app, true);
+    refresh_download_ui(app);
     if !active && !app.orphan_tabs.is_empty() {
         // Release kept views outside the engine callback that reported this.
         PostMessageW(app.hwnd, WM_APP_ORPHAN_DONE, 0, 0);
@@ -2566,7 +2570,7 @@ unsafe fn download_tick(app: &mut App) {
         }
     }
     if transitions.is_empty() {
-        refresh_download_ui(app, false);
+        refresh_download_ui(app);
     } else {
         for (id, operation, state) in transitions {
             on_download_state(app, id, operation, state);
@@ -2623,27 +2627,6 @@ fn open_external_app(uri: &str) -> bool {
     shell_execute("open", uri)
 }
 
-/// Parse a Downloads page or panel query. `action=folder`, `action=pause&id=3`,
-/// `open=7` and the short typed forms (`folder`, `clear`, `pause=3`) all work.
-fn download_query(query: &str) -> (&str, &str) {
-    let mut action = "";
-    let mut value = "";
-    for pair in query.split('&') {
-        let (key, val) = pair.split_once('=').unwrap_or((pair, ""));
-        if key == "action" {
-            action = val;
-        } else if key == "id" {
-            value = val;
-        } else if action.is_empty() {
-            action = key;
-            value = val;
-        } else if value.is_empty() {
-            value = val;
-        }
-    }
-    (action, value)
-}
-
 /// Open the Downloads folder in the system file manager and log it.
 fn open_download_folder() {
     let dir = download_dir();
@@ -2662,11 +2645,7 @@ fn reveal_in_folder(path: &str) -> bool {
 }
 
 fn reveal_download_entry(app: &App, id: usize) -> bool {
-    let Some(entry) = app
-        .downloads
-        .iter()
-        .find(|entry| entry.id == id && !entry.active)
-    else {
+    let Some(entry) = app.downloads.iter().find(|entry| entry.id == id) else {
         return false;
     };
     let name = entry.name.clone();
@@ -2687,7 +2666,8 @@ fn release_entry_operation(entry: &DownloadEntry) -> usize {
 }
 
 /// Clear the in-memory download list, hide the button when nothing is pending
-/// and close an open, now empty panel. Files on disk stay untouched. Active
+/// and refresh an open panel, which stays open in its empty state. Files on
+/// disk stay untouched. Active
 /// transfers stay tracked: dropping them would hide the toolbar icon, freeze
 /// the panel and let a kept view of a closed tab be released before its file
 /// is written.
@@ -2714,7 +2694,7 @@ unsafe fn clear_downloads(app: &mut App) {
     }
     log("downloads cleared");
     log_download_icon(app, "clear");
-    refresh_download_ui(app, true);
+    refresh_download_ui(app);
 }
 
 /// Remove one finished, interrupted or canceled entry from the list.
@@ -2730,27 +2710,28 @@ unsafe fn dismiss_download(app: &mut App, id: usize) {
         }
         log(&format!("download dismissed · {}", entry.name));
         log_download_icon(app, "dismiss");
-        refresh_download_ui(app, true);
+        refresh_download_ui(app);
     }
 }
 
 /// Open a completed download with the system handler, mark it checked and log
 /// it. An active, interrupted or canceled transfer is never opened or checked,
 /// so a partial file cannot hide the button before it is complete. A file
-/// removed from disk opens its folder instead.
-unsafe fn open_download_entry(app: &mut App, id: usize) {
+/// removed from disk opens its folder instead. True when the file handler
+/// was started.
+unsafe fn open_download_entry(app: &mut App, id: usize) -> bool {
     let found = app
         .downloads
         .iter()
         .find(|entry| entry.id == id && !entry.active && !entry.interrupted)
         .map(|entry| (entry.name.clone(), entry.path.clone(), entry.checked));
     let Some((name, path, checked)) = found else {
-        return;
+        return false;
     };
     if !std::path::Path::new(&path).is_file() {
         log(&format!("download missing · {name} · {path}"));
         open_download_folder();
-        return;
+        return false;
     }
     if let Some(entry) = app.downloads.iter_mut().find(|entry| entry.id == id) {
         entry.checked = true;
@@ -2760,6 +2741,7 @@ unsafe fn open_download_entry(app: &mut App, id: usize) {
     if !checked {
         log_download_icon(app, "checked");
     }
+    true
 }
 
 /// Copy the source address of a download, like Helium's download menu.
@@ -2870,82 +2852,29 @@ unsafe fn change_download_state(app: &mut App, id: usize, action: DownloadAction
             }
         }
     }
-    refresh_download_ui(app, true);
-}
-
-/// Apply an action from the downloads page: open, reveal, pause, resume,
-/// cancel, dismiss, copy the link, or clear the session list.
-unsafe fn apply_downloads_command(app: &mut App, uri: &str) {
-    let Some(query) = uri.strip_prefix("alice:downloads?") else {
-        return;
-    };
-    let (action, value) = download_query(query);
-    let id = value.parse::<usize>().ok();
-    match action {
-        "folder" => open_download_folder(),
-        "clear" => clear_downloads(app),
-        "dismiss" => {
-            if let Some(id) = id {
-                dismiss_download(app, id);
-            }
-        }
-        "open" => {
-            if let Some(id) = id {
-                open_download_entry(app, id);
-            }
-        }
-        "reveal" => {
-            if let Some(id) = id {
-                reveal_download_entry(app, id);
-            }
-        }
-        "pause" => {
-            if let Some(id) = id {
-                change_download_state(app, id, DownloadAction::Pause);
-            }
-        }
-        "resume" => {
-            if let Some(id) = id {
-                change_download_state(app, id, DownloadAction::Resume);
-            }
-        }
-        "cancel" => {
-            if let Some(id) = id {
-                change_download_state(app, id, DownloadAction::Cancel);
-            }
-        }
-        "copy" => {
-            if let Some(id) = id {
-                copy_download_link(app, id);
-            }
-        }
-        _ => return,
-    }
-    refresh_download_ui(app, true);
+    refresh_download_ui(app);
 }
 
 /// Run an action chosen in the downloads panel after the popup closed (or,
 /// for pause/resume/cancel, while it stays open).
 unsafe fn handle_downloads_panel_command(app: &mut App, code: usize, id: usize) {
     match code {
-        DL_PANEL_SHOW_ALL => open_internal(app, "alice:downloads"),
         DL_PANEL_FOLDER => {
             open_download_folder();
-            refresh_download_ui(app, true);
+            refresh_download_ui(app);
         }
         DL_PANEL_CLEAR => clear_downloads(app),
         DL_PANEL_OPEN => {
             open_download_entry(app, id);
-            refresh_download_ui(app, true);
+            refresh_download_ui(app);
         }
         DL_PANEL_PAUSE => change_download_state(app, id, DownloadAction::Pause),
         DL_PANEL_RESUME => change_download_state(app, id, DownloadAction::Resume),
         DL_PANEL_CANCEL => change_download_state(app, id, DownloadAction::Cancel),
         DL_PANEL_REVEAL => {
             reveal_download_entry(app, id);
-            refresh_download_ui(app, true);
+            refresh_download_ui(app);
         }
-        DL_PANEL_DISMISS => dismiss_download(app, id),
         _ => {}
     }
 }
@@ -2956,6 +2885,54 @@ unsafe fn open_internal(app: &mut App, page: &str) {
     if id == 0 {
         log(&format!("could not open internal page {page}"));
     }
+}
+
+/// Open the downloads panel (the only downloads UI) under the toolbar button.
+unsafe fn show_downloads_panel(app: &mut App) {
+    if app.downloads_panel.is_some() {
+        downloads_panel::refresh(app);
+    } else {
+        downloads_panel::show(app);
+    }
+}
+
+/// Ctrl+J, the main menu Downloads row and the toolbar button toggle the
+/// downloads panel.
+unsafe fn toggle_downloads_panel(app: &mut App) {
+    if app.downloads_panel.is_some() {
+        downloads_panel::close(app, true);
+    } else {
+        downloads_panel::show(app);
+    }
+}
+
+/// Open downloads that finished with "Open when done" or a saved file type.
+/// Runs on the window queue from WM_APP_DOWNLOAD_OPEN, so the file handler
+/// never starts inside an engine callback.
+unsafe fn handle_auto_open(app: &mut App) {
+    let pending = std::mem::take(&mut app.auto_open);
+    for (id, by_type) in pending {
+        let Some((name, ext)) = app
+            .downloads
+            .iter()
+            .find(|entry| entry.id == id && !entry.active && !entry.interrupted)
+            .map(|entry| (entry.name.clone(), download_extension(&entry.name)))
+        else {
+            continue;
+        };
+        if open_download_entry(app, id) {
+            let reason = if by_type {
+                match ext {
+                    Some(ext) => format!("always open .{ext}"),
+                    None => "always open".to_string(),
+                }
+            } else {
+                "open when done".to_string()
+            };
+            log(&format!("download auto-opened · {name} · {reason}"));
+        }
+    }
+    refresh_download_ui(app);
 }
 
 fn save_settings_action(app: &mut App) {
@@ -2975,7 +2952,7 @@ unsafe fn handle_menu_command(app: &mut App, command: usize) {
         }
         MENU_BOOKMARK => toggle_bookmark(app),
         MENU_BOOKMARKS => open_internal(app, "alice:bookmarks"),
-        MENU_DOWNLOADS => open_internal(app, "alice:downloads"),
+        MENU_DOWNLOADS => toggle_downloads_panel(app),
         MENU_UPDATE => {
             if let Some(path) = app.update_ready.clone() {
                 if update::install_and_restart(&path) {
@@ -5185,7 +5162,13 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, w: WPARAM, l: LPARAM) ->
             }
             WM_APP_DOWNLOADS => {
                 if !APP.is_null() {
-                    open_internal(app(), "alice:downloads");
+                    toggle_downloads_panel(app());
+                }
+                0
+            }
+            WM_APP_DOWNLOAD_OPEN => {
+                if !APP.is_null() {
+                    handle_auto_open(app());
                 }
                 0
             }
@@ -7431,11 +7414,7 @@ unsafe fn handle_shortcut(app: &mut App, key: i32, page_focus: bool, repeat: boo
         return true;
     }
     if ctrl && key == 0x4A {
-        if page_focus {
-            unsafe { PostMessageW(app.hwnd, WM_APP_DOWNLOADS, 0, 0) };
-        } else {
-            open_internal(app, "alice:downloads");
-        }
+        unsafe { PostMessageW(app.hwnd, WM_APP_DOWNLOADS, 0, 0) };
         return true;
     }
     if ctrl && shift && key == 0x4F {
@@ -8113,7 +8092,7 @@ unsafe fn handle_image_saved(app: &mut App, raw: usize) {
         log(&format!("download interrupted · {name}"));
         log_download_icon(app, "interrupted");
     }
-    refresh_download_ui(app, true);
+    refresh_download_ui(app);
 }
 
 /// Open a link or image address from the page menu in a new active tab.
@@ -8153,6 +8132,9 @@ unsafe fn handle_context_menu_command(app: &mut App, id: usize) {
             bookmark_ui::bookmark_menu_command(app, index, id)
         },
         context_menu::Target::Edit => unsafe { edit_menu_command(app, id) },
+        context_menu::Target::Download(index) => unsafe {
+            downloads_panel::download_menu_command(app, index, id)
+        },
     }
 }
 
@@ -8327,34 +8309,50 @@ unsafe extern "system" fn edit_proc(hwnd: HWND, msg: u32, w: WPARAM, l: LPARAM) 
     }
 }
 
+/// True for a typed `alice:downloads` address and for old links in the form
+/// `alice:downloads?...`. Compares bytes, so text with a multibyte character
+/// at the prefix length never slices inside a character (a slice at byte 15
+/// panics and, with `panic = "abort"`, closes the window).
+fn is_downloads_address(typed: &str) -> bool {
+    const PREFIX: &[u8] = b"alice:downloads";
+    let bytes = typed.as_bytes();
+    bytes.len() >= PREFIX.len()
+        && bytes[..PREFIX.len()].eq_ignore_ascii_case(PREFIX)
+        && matches!(bytes.get(PREFIX.len()), None | Some(b'?'))
+}
+
 unsafe fn navigate_from_edit(app: &mut App) {
     let input = get_text(app.edit);
     if input == ADDRESS_HINT {
         return;
     }
     let typed = input.trim();
-    if matches!(
-        typed,
-        "alice:bookmarks" | "alice:downloads" | "alice:settings"
-    ) {
+    if is_downloads_address(typed) {
+        // The downloads panel is the only downloads UI. A typed alice:downloads
+        // (or an old alice:downloads?... link) opens it and puts the address
+        // bar back to the tab's own URL.
+        let current = active_index(app)
+            .map(|index| app.tabs[index].url.clone())
+            .unwrap_or_default();
+        show_address(app, &current);
+        show_downloads_panel(app);
+        return;
+    }
+    if matches!(typed, "alice:bookmarks" | "alice:settings") {
         open_internal(app, typed);
         focus_page(app);
         return;
     }
     // Internal page links use a query form (for example
-    // alice:downloads?open=1), so a typed link runs the same action.
+    // alice:settings?toggle=ads), so a typed link runs the same action.
     if let Some((page, query)) = typed.split_once('?') {
         let page = page.to_ascii_lowercase();
         let uri = format!("{page}?{query}");
-        if matches!(
-            page.as_str(),
-            "alice:bookmarks" | "alice:downloads" | "alice:settings"
-        ) {
+        if matches!(page.as_str(), "alice:bookmarks" | "alice:settings") {
             if let Some(index) = active_index(app) {
                 match page.as_str() {
                     "alice:settings" => apply_settings_command(app, index, &uri),
-                    "alice:bookmarks" => apply_bookmarks_command(app, index, &uri),
-                    _ => apply_downloads_command(app, &uri),
+                    _ => apply_bookmarks_command(app, index, &uri),
                 }
             }
             focus_page(app);
@@ -8393,6 +8391,12 @@ unsafe fn focus_page(app: &App) {
 }
 
 unsafe fn navigate_url(app: &mut App, url: &Url) {
+    if is_downloads_address(&url.to_string()) {
+        // Old alice:downloads bookmarks and links open the panel; there is no
+        // downloads page any more.
+        show_downloads_panel(app);
+        return;
+    }
     let Some(index) = active_index(app) else {
         return;
     };
@@ -8529,12 +8533,68 @@ fn find_runtime() -> Option<PathBuf> {
     candidates.pop()
 }
 
+/// Rebuild the ICO file bytes from the executable's own `RT_GROUP_ICON` and
+/// `RT_ICON` resources (the frames `crates/alice-icon-resource` embeds). The
+/// exe already carries the icon once as a resource, so this replaces a second
+/// embedded copy and makes the exe 36,628 bytes smaller; the written
+/// `alice.ico` is byte for byte `runtime/alice.ico`.
+fn icon_bytes() -> Option<Vec<u8>> {
+    unsafe {
+        let module = GetModuleHandleW(ptr::null());
+        let res_name = APP_ICON_ID as *const u16;
+        let group_kind = RT_GROUP_ICON as usize as *const u16;
+        let group_res = FindResourceW(module, res_name, group_kind);
+        if group_res.is_null() {
+            return None;
+        }
+        let group_size = SizeofResource(module, group_res) as usize;
+        let group_ptr = LockResource(LoadResource(module, group_res)) as *const u8;
+        if group_ptr.is_null() || group_size < 6 {
+            return None;
+        }
+        let group = std::slice::from_raw_parts(group_ptr, group_size);
+        let count = u16::from_le_bytes([group[4], group[5]]) as usize;
+        if count == 0 || count > 64 || group_size < 6 + count * 14 {
+            return None;
+        }
+        let mut out = Vec::new();
+        out.extend_from_slice(&[0, 0, 1, 0]);
+        out.extend_from_slice(&(count as u16).to_le_bytes());
+        let mut frames: Vec<&[u8]> = Vec::with_capacity(count);
+        let mut offset = 6 + count * 16;
+        let icon_kind = RT_ICON as usize as *const u16;
+        for index in 0..count {
+            let entry = &group[6 + index * 14..6 + index * 14 + 14];
+            let id = u16::from_le_bytes([entry[12], entry[13]]) as usize;
+            let res = FindResourceW(module, id as *const u16, icon_kind);
+            if res.is_null() {
+                return None;
+            }
+            let size = SizeofResource(module, res) as usize;
+            let data = LockResource(LoadResource(module, res)) as *const u8;
+            let declared = u32::from_le_bytes([entry[8], entry[9], entry[10], entry[11]]) as usize;
+            if data.is_null() || size == 0 || size != declared {
+                return None;
+            }
+            out.extend_from_slice(&entry[..12]);
+            out.extend_from_slice(&(offset as u32).to_le_bytes());
+            offset += size;
+            frames.push(std::slice::from_raw_parts(data, size));
+        }
+        for frame in frames {
+            out.extend_from_slice(frame);
+        }
+        Some(out)
+    }
+}
+
 fn ensure_icon() -> Option<PathBuf> {
     let dir = app_dir();
     fs::create_dir_all(&dir).ok()?;
     let path = dir.join("alice.ico");
-    if !path.exists() || fs::metadata(&path).map(|m| m.len()).ok() != Some(ICON.len() as u64) {
-        fs::write(&path, ICON).ok()?;
+    let icon = icon_bytes()?;
+    if !path.exists() || fs::metadata(&path).map(|m| m.len()).ok() != Some(icon.len() as u64) {
+        fs::write(&path, icon).ok()?;
     }
     Some(path)
 }
@@ -9075,7 +9135,7 @@ unsafe fn on_download_starting(app: &mut App, tag: usize, args: *mut c_void) {
     // old bottom toast: the new row carries live progress, speed, ETA and its
     // Pause and Cancel buttons, and the bubble stays open when the file ends.
     downloads_panel::open_for_download(app);
-    refresh_download_ui(app, true);
+    refresh_download_ui(app);
 }
 
 unsafe extern "system" fn on_event(
@@ -9130,15 +9190,13 @@ unsafe extern "system" fn on_event(
                     apply_settings_command(app, index, &uri);
                 } else if uri.starts_with("alice:bookmarks?") {
                     apply_bookmarks_command(app, index, &uri);
-                } else if uri.starts_with("alice:downloads?") {
-                    apply_downloads_command(app, &uri);
                 }
             }
             webview2::EVENT_NAVIGATION_STARTING => {
                 let uri = webview2::nav_starting_uri(args);
                 // Internal action links are accepted only from an internal
-                // page. A normal website cannot drive settings, bookmarks or
-                // downloads actions with an alice: link; typed links go through
+                // page. A normal website cannot drive settings or bookmarks
+                // actions with an alice: link; typed links go through
                 // navigate_from_edit instead.
                 if uri.starts_with("alice:") && !app.tabs[index].url.starts_with("alice:") {
                     webview2::nav_starting_cancel(args, true);
@@ -9152,11 +9210,6 @@ unsafe extern "system" fn on_event(
                 if uri.starts_with("alice:bookmarks?") {
                     webview2::nav_starting_cancel(args, true);
                     apply_bookmarks_command(app, index, &uri);
-                    return;
-                }
-                if uri.starts_with("alice:downloads?") {
-                    webview2::nav_starting_cancel(args, true);
-                    apply_downloads_command(app, &uri);
                     return;
                 }
                 let tab = &mut app.tabs[index];
@@ -9263,10 +9316,6 @@ unsafe extern "system" fn on_event(
                         webview2::core_execute_script(core, &cosmetic_script(&css));
                     }
                     check::inject(app, core);
-                }
-                if app.tabs[index].url.starts_with("alice:downloads") {
-                    refresh_downloads_tabs(app);
-                    sync_download_timer(app);
                 }
             }
             webview2::EVENT_SOURCE_CHANGED => {
@@ -11128,34 +11177,74 @@ mod tests {
     }
 
     #[test]
-    fn downloads_page_links_files_and_marks_progress_state() {
-        let source = include_str!("app/pages.rs");
-        assert!(source.contains("alice:downloads?open={}"));
-        assert!(source.contains(".dl-state.active"));
-        assert!(source.contains(".dl-state.interrupted"));
-        assert!(source.contains("dl-state {}"));
-        assert!(source.contains("__aliceDownloadsBody"));
-        assert!(source.contains("__aliceDownloadsProgress"));
-        assert!(source.contains("alice:downloads?{query}"));
-        assert!(source.contains("No downloads yet."));
-        assert!(!source.contains("Drag a chip to reorder"));
-        assert!(!source.contains("uBlock Origin hosts are refused"));
-        assert!(!source.contains("Removes the app, shortcuts and data."));
-        assert!(source.contains("if entry.active"));
-        assert!(source.contains("window.chrome.webview.postMessage"));
-        // Page links use action=folder / action=clear; typed links use the
-        // short forms. Both must resolve to the same action.
-        assert_eq!(download_query("action=folder"), ("folder", ""));
-        assert_eq!(download_query("action=clear"), ("clear", ""));
-        assert_eq!(download_query("open=7"), ("open", "7"));
-        assert_eq!(download_query("folder"), ("folder", ""));
-        assert_eq!(download_query("clear"), ("clear", ""));
-        assert_eq!(download_query("action=pause&id=3"), ("pause", "3"));
-        assert_eq!(download_query("action=resume&id=12"), ("resume", "12"));
-        assert_eq!(download_query("action=cancel&id=4"), ("cancel", "4"));
-        assert_eq!(download_query("action=reveal&id=5"), ("reveal", "5"));
-        assert_eq!(download_query("action=copy&id=6"), ("copy", "6"));
-        assert_eq!(download_query("pause=8"), ("pause", "8"));
+    fn downloads_have_one_panel_ui_and_safe_auto_open_rules() {
+        // The old full Downloads page is gone: the panel is the only UI.
+        let pages = include_str!("app/pages.rs");
+        assert!(!pages.contains("downloads_page_body"));
+        assert!(!pages.contains("DOWNLOADS_PAGE_SCRIPT"));
+        assert!(!pages.contains(".dl-row"));
+        let panel = include_str!("app/downloads_panel.rs");
+        assert!(panel.contains("No downloads yet"));
+        assert!(panel.contains("\"Open when done\""));
+        assert!(panel.contains("\"Always open files of this type\""));
+        assert!(panel.contains("\"Copy link\""));
+        assert!(panel.contains("\"Remove from list\""));
+        // Auto-open rules: plain extensions only, dangerous types refused.
+        assert_eq!(download_extension("notes.PDF").as_deref(), Some("pdf"));
+        assert_eq!(download_extension("archive.tar.gz").as_deref(), Some("gz"));
+        assert_eq!(download_extension("README"), None);
+        assert_eq!(download_extension(".bashrc"), None);
+        assert_eq!(download_extension("trailing."), None);
+        assert_eq!(download_extension("weird.ex-tn"), None);
+        for safe in [
+            "notes.pdf",
+            "sheet.xlsx",
+            "clip.mp4",
+            "photo.PNG",
+            "song.mp3",
+            "data.zip",
+            "book.epub",
+        ] {
+            assert!(always_open_allowed(safe), "{safe} should be allowed");
+        }
+        for risky in [
+            "setup.exe",
+            "run.BAT",
+            "script.ps1",
+            "install.msi",
+            "page.js",
+            "trick.lnk",
+            "macro.vbs",
+            "script.vb",
+            "job.ws",
+            "job.wsc",
+            "code.sct",
+            "old.shb",
+            "help.chm",
+            "old.hlp",
+            "site.crt",
+            "fix.diagcab",
+            "disk.iso",
+            "app.msix",
+            "noext",
+        ] {
+            assert!(!always_open_allowed(risky), "{risky} must never auto-open");
+        }
+        // alice:downloads matching is byte-safe and strict: only the address
+        // itself or an old ?query link counts, never text with a multibyte
+        // character where the prefix ends.
+        assert!(is_downloads_address("alice:downloads"));
+        assert!(is_downloads_address("ALICE:Downloads?open=3"));
+        assert!(!is_downloads_address("alice:downloadsx"));
+        assert!(!is_downloads_address("alice:downloads file"));
+        assert!(!is_downloads_address("how are you 😀"));
+        assert!(!is_downloads_address("alice:downloa😀"));
+        // Saved types: bare lowercase extensions, deduplicated, safe only.
+        assert_eq!(
+            parse_open_types(".PDF\npdf\ntxt\nexe\nbat\n\n..\nlongextension1\nzip\n"),
+            vec!["pdf".to_string(), "txt".to_string(), "zip".to_string()]
+        );
+        assert_eq!(parse_open_types(""), Vec::<String>::new());
     }
 }
 
