@@ -1,10 +1,11 @@
 //! Read-only compact filter database generated at build time.
 //!
-//! Host rules live in a static hash-and-displace table with 30-bit
-//! fingerprints and categories in the low two bits. Bucket displacements are
-//! 16-bit, so the displacement array stays small in cache. A lookup is two
+//! Host rules live in a static hash-and-displace table of 24-bit entries: a
+//! 22-bit fingerprint and the category in the low two bits. Bucket
+//! displacements are 12-bit, packed two per three bytes. A lookup is two
 //! table reads and no allocation: the whole database is one `include_bytes!`
-//! slice.
+//! slice. Site-scoped cosmetic rules are stored once per host
+//! (`host<TAB>selector<TAB>...`), generic selectors come first.
 
 use super::Category;
 
@@ -39,7 +40,7 @@ fn h2(h: u64, seed: u32) -> u64 {
 
 #[inline]
 fn fingerprint(h: u64) -> u32 {
-    let fp = (h >> 34) as u32;
+    let fp = (h >> 42) as u32;
     if fp == 0 {
         1
     } else {
@@ -66,6 +67,17 @@ fn dword(data: &[u8], offset: usize) -> u64 {
     unsafe { u64::from_le((data.as_ptr().add(offset) as *const u64).read_unaligned()) }
 }
 
+/// One 24-bit slot entry, read as the low three bytes of a little-endian
+/// word. The displacement array follows the slots, so the 4-byte read stays
+/// inside the blob even for the last slot.
+#[inline]
+fn entry(data: &[u8], offset: usize) -> u32 {
+    // SAFETY: same invariant as `word`; `Compact::parse` checked the layout.
+    unsafe {
+        u32::from_le((data.as_ptr().add(offset) as *const u32).read_unaligned()) & 0x00FF_FFFF
+    }
+}
+
 #[derive(Clone, Copy)]
 pub(super) struct Compact {
     data: &'static [u8],
@@ -86,8 +98,8 @@ pub(super) struct Compact {
 impl Compact {
     pub(super) fn parse(data: &'static [u8]) -> Self {
         assert!(data.len() >= HEADER_LEN, "filter blob too short");
-        assert!(&data[..8] == b"ALICEBF2", "bad filter blob magic");
-        assert_eq!(word(data, 8), 2, "unsupported filter blob version");
+        assert!(&data[..8] == b"ALICEBF3", "bad filter blob magic");
+        assert_eq!(word(data, 8), 3, "unsupported filter blob version");
         let rules = word(data, 12) as usize;
         let exceptions = word(data, 16) as usize;
         let generic = word(data, 20) as usize;
@@ -103,8 +115,8 @@ impl Compact {
         let table_size = 1usize << table_bits;
         let bucket_count = 1usize << bucket_bits;
         let slots_offset = HEADER_LEN;
-        let disps_offset = slots_offset + table_size * 4;
-        let exception_offset = disps_offset + bucket_count * 2;
+        let disps_offset = slots_offset + table_size * 3;
+        let exception_offset = disps_offset + bucket_count * 12 / 8;
         let text_offset = exception_offset + exceptions * 8;
         assert!(text_offset <= data.len(), "filter blob truncated");
         Compact {
@@ -158,16 +170,26 @@ impl Compact {
         false
     }
 
+    /// One 12-bit displacement: odd buckets start four bits into a byte.
+    #[inline]
+    fn displacement(&self, bucket: usize) -> u64 {
+        let bit = bucket * 12;
+        // SAFETY: same invariant as `word`; the displacement section always
+        // has a full 16-bit window at every bucket's bit offset.
+        let raw = half(self.data, self.disps_offset + (bit >> 3));
+        ((raw >> (bit & 7)) & 0x0FFF) as u64
+    }
+
     #[inline]
     fn slot_category(&self, h: u64) -> Option<Category> {
         let bucket = (h as usize) & self.bucket_mask;
-        let disp = half(self.data, self.disps_offset + bucket * 2) as u64;
+        let disp = self.displacement(bucket);
         let slot = (h2(h, self.slot_seed).wrapping_add(disp) as usize) & self.table_mask;
-        let entry = word(self.data, self.slots_offset + slot * 4);
-        if entry == 0 || entry >> 2 != fingerprint(h) {
+        let slot_entry = entry(self.data, self.slots_offset + slot * 3);
+        if slot_entry == 0 || slot_entry >> 2 != fingerprint(h) {
             return None;
         }
-        match entry & 3 {
+        match slot_entry & 3 {
             0 => Some(Category::Ads),
             1 => Some(Category::Trackers),
             2 => Some(Category::Telemetry),

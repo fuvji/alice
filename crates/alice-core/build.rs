@@ -2,25 +2,29 @@
 //!
 //! `assets/blocklist.txt` stays the editable source of truth. At build time it
 //! is parsed with the same rules as `FilterData::extend`, then host rules are
-//! stored as a static hash-and-displace table with 30-bit fingerprints instead
+//! stored as a static hash-and-displace table with 22-bit fingerprints instead
 //! of a 2.4 MB list of host strings. The release binary carries only the
 //! compact table and the cosmetic selectors, so the exe is much smaller and
 //! startup allocates no host map.
 //!
-//! Displacements are 16-bit: the layout search caps a bucket's displacement at
-//! 65,535 slots and retries another seed if a layout needs more. Fewer bucket
-//! entries than the original 15-bit table keeps the displacement array small,
-//! so it stays hot in cache while the 512 KiB slot table takes the lookups.
+//! Each slot is 24 bits: a 22-bit fingerprint and a 2-bit category, so the
+//! 2^17-slot table is 384 KiB instead of 512 KiB. Displacements are 12-bit
+//! (two per three bytes): the layout search caps a bucket's displacement at
+//! 4,095 slots and retries another seed if a layout needs more. Site-scoped
+//! cosmetic rules are written once per host (`host<TAB>selector<TAB>...`), so
+//! a selector shared by several sites is stored once per site instead of once
+//! per rule line.
 
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::env;
 use std::fs;
 use std::path::PathBuf;
 
-const MAGIC: &[u8; 8] = b"ALICEBF2";
-const VERSION: u32 = 2;
+const MAGIC: &[u8; 8] = b"ALICEBF3";
+const VERSION: u32 = 3;
 const TABLE_BITS: u32 = 17;
 const BUCKET_BITS: u32 = 14;
+const MAX_DISP: u32 = 0x0FFF;
 const MAX_GENERIC_COSMETIC: usize = 4096;
 const MAX_SITE_COSMETIC: usize = 24_000;
 const MAX_SELECTOR_LEN: usize = 240;
@@ -72,8 +76,9 @@ fn h2(h: u64, seed: u32) -> u64 {
     mix64(h ^ H2_SEED ^ (seed as u64).wrapping_mul(0x9e37_79b9_7f4a_7c15))
 }
 
+/// 22-bit fingerprint stored in bits 2..23 of a 24-bit slot entry.
 fn fingerprint(h: u64) -> u32 {
-    let fp = (h >> 34) as u32;
+    let fp = (h >> 42) as u32;
     if fp == 0 {
         1
     } else {
@@ -110,7 +115,7 @@ fn is_plain_css(selector: &str) -> bool {
     }
     if selector
         .bytes()
-        .any(|b| b == b'{' || b == b'}' || b == b'\n' || b == b'\r' || b == 0)
+        .any(|b| b == b'{' || b == b'}' || b == b'\n' || b == b'\r' || b == b'\t' || b == 0)
     {
         return false;
     }
@@ -153,8 +158,9 @@ struct Parsed {
     rules: HashMap<String, u8>,
     exceptions: HashSet<String>,
     generic: Vec<String>,
-    site: Vec<(String, String)>,
-    site_counts: HashMap<String, usize>,
+    /// Site-scoped selectors grouped per host, hosts sorted, selectors in
+    /// first-seen order with duplicates dropped.
+    site: BTreeMap<String, Vec<String>>,
     site_rules: usize,
     unsupported: usize,
 }
@@ -225,14 +231,13 @@ fn parse(text: &str) -> Parsed {
                 if out.site_rules >= MAX_SITE_COSMETIC {
                     break;
                 }
-                // Per-host selector cap mirrors the runtime parser.
-                let count = out.site_counts.entry(host.clone()).or_insert(0);
-                if *count >= 512 {
-                    continue;
+                // Per-host selector cap and duplicate skip mirror the runtime
+                // parser: a selector already listed for the host is one rule.
+                let selectors = out.site.entry(host).or_default();
+                if selectors.len() < 512 && !selectors.iter().any(|s| s == selector) {
+                    selectors.push(selector.to_string());
+                    out.site_rules += 1;
                 }
-                *count += 1;
-                out.site.push((host, selector.to_string()));
-                out.site_rules += 1;
             }
             continue;
         }
@@ -322,7 +327,7 @@ fn main() {
                     break;
                 }
                 disp += 1;
-                if disp > u16::MAX as u32 {
+                if disp > MAX_DISP {
                     failed = true;
                     break 'bucket;
                 }
@@ -334,7 +339,7 @@ fn main() {
         }
     }
     let (slots, disps, slot_seed) = placed_layout
-        .expect("no collision-free layout with 16-bit displacements found in 256 seeds");
+        .expect("no collision-free layout with 12-bit displacements found in 256 seeds");
 
     // Verify every rule resolves before writing the database.
     for (host, h, cat) in &rules {
@@ -345,7 +350,7 @@ fn main() {
         assert_eq!(entry & 3, *cat as u32, "category {host}");
     }
 
-    let mut blob: Vec<u8> = Vec::with_capacity(64 * 1024 + slots.len() * 4);
+    let mut blob: Vec<u8> = Vec::with_capacity(64 * 1024 + slots.len() * 3);
     blob.extend_from_slice(MAGIC);
     for value in [
         VERSION,
@@ -362,11 +367,18 @@ fn main() {
     }
     assert_eq!(blob.len(), 44);
     for entry in &slots {
-        blob.extend_from_slice(&entry.to_le_bytes());
+        blob.extend_from_slice(&entry.to_le_bytes()[..3]);
     }
-    for disp in &disps {
-        blob.extend_from_slice(&disp.to_le_bytes());
+    // 12-bit displacements: odd buckets start four bits into a byte, so each
+    // entry touches exactly two bytes.
+    let mut packed_disps = vec![0u8; bucket_count * 12 / 8];
+    for (index, &disp) in disps.iter().enumerate() {
+        let bit = index * 12;
+        let value = (disp as u16) << (bit % 8);
+        packed_disps[bit / 8] |= value as u8;
+        packed_disps[bit / 8 + 1] |= (value >> 8) as u8;
     }
+    blob.extend_from_slice(&packed_disps);
     for hash in &exceptions {
         blob.extend_from_slice(&hash.to_le_bytes());
     }
@@ -374,11 +386,12 @@ fn main() {
         blob.extend_from_slice(selector.as_bytes());
         blob.push(b'\n');
     }
-    blob.extend_from_slice(b"!site\n");
-    for (host, selector) in &parsed.site {
+    for (host, selectors) in &parsed.site {
         blob.extend_from_slice(host.as_bytes());
-        blob.push(b'\t');
-        blob.extend_from_slice(selector.as_bytes());
+        for selector in selectors {
+            blob.push(b'\t');
+            blob.extend_from_slice(selector.as_bytes());
+        }
         blob.push(b'\n');
     }
     fs::write(out_dir.join("blocklist.bin"), &blob).expect("write blocklist.bin");

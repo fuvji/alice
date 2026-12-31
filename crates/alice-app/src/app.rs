@@ -211,6 +211,9 @@ const WM_APP_ORPHAN_DONE: u32 = 0x8015;
 const WM_APP_DOWNLOAD_TICK: u32 = 0x8016;
 /// A download finished and asked to open itself (Open when done / saved type).
 const WM_APP_DOWNLOAD_OPEN: u32 = 0x8017;
+/// A transfer started: open or refresh the downloads panel on the window
+/// queue, outside the engine's DownloadStarting callback.
+const WM_APP_DOWNLOAD_PANEL_OPEN: u32 = 0x8018;
 /// Posted to an owned popup window to close it after the activation that
 /// dismissed it finished, so the click that dismissed it reaches the page.
 const WM_APP_POPUP_DISMISS: u32 = 0x80F0;
@@ -5182,6 +5185,12 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, w: WPARAM, l: LPARAM) ->
                 }
                 0
             }
+            WM_APP_DOWNLOAD_PANEL_OPEN => {
+                if !APP.is_null() {
+                    downloads_panel::open_for_download(app());
+                }
+                0
+            }
             WM_APP_DOWNLOADS_PANEL => {
                 if !APP.is_null() {
                     handle_downloads_panel_command(app(), w, l as usize);
@@ -9141,10 +9150,14 @@ unsafe fn on_download_starting(app: &mut App, tag: usize, args: *mut c_void) {
         // cannot stay in the accent color forever.
         on_download_state(app, id, tracked, state);
     }
-    // Show the downloads bubble as soon as a transfer starts. It replaces the
-    // old bottom toast: the new row carries live progress, speed, ETA and its
-    // Pause and Cancel buttons, and the bubble stays open when the file ends.
-    downloads_panel::open_for_download(app);
+    // Open the downloads bubble on the next window message instead of inside
+    // this engine callback: creating the panel takes about 3 ms, and the
+    // engine waits for this handler before the transfer starts. The bubble
+    // carries live progress, speed, ETA and its Pause and Cancel buttons, and
+    // stays open when the file ends.
+    if PostMessageW(app.hwnd, WM_APP_DOWNLOAD_PANEL_OPEN, 0, 0) == 0 {
+        downloads_panel::open_for_download(app);
+    }
     refresh_download_ui(app);
 }
 

@@ -331,17 +331,15 @@ impl FilterData {
                 data.cosmetic.push(selector.into());
             }
         }
-        // The generator writes an `!site` marker between the generic list and
-        // the host-scoped entries.
-        let _ = lines.next();
+        // Site-scoped rules follow: one line per host, `host<TAB>selector...`.
         for line in lines {
-            let Some((host, selector)) = line.split_once('\t') else {
+            let Some((host, selectors)) = line.split_once('\t') else {
                 continue;
             };
-            data.site_cosmetic
-                .entry(host.to_string())
-                .or_default()
-                .push(selector.into());
+            let entry = data.site_cosmetic.entry(host.to_string()).or_default();
+            for selector in selectors.split('\t') {
+                entry.push(selector.into());
+            }
         }
         data.site_rules = compact.site_rules;
         data
@@ -471,7 +469,7 @@ impl FilterData {
                 return;
             }
             let entry = self.site_cosmetic.entry((*host).to_string()).or_default();
-            if entry.len() < 512 {
+            if entry.len() < 512 && !entry.iter().any(|existing| &**existing == selector) {
                 entry.push(selector.into());
                 self.site_rules += 1;
             }
@@ -580,7 +578,7 @@ fn is_plain_css(selector: &str) -> bool {
     }
     if selector
         .bytes()
-        .any(|b| b == b'{' || b == b'}' || b == b'\n' || b == b'\r' || b == 0)
+        .any(|b| b == b'{' || b == b'}' || b == b'\n' || b == b'\r' || b == b'\t' || b == 0)
     {
         return false;
     }
@@ -868,10 +866,11 @@ mod tests {
     #[test]
     fn site_cosmetic_rules_match_the_domain_and_its_subdomains() {
         let e = FilterEngine::from_text(
-            "example.com##.cookie-banner\nexample.com,news.test##.paywall\n##.ad-slot\n",
+            "example.com##.cookie-banner\nexample.com,news.test##.paywall\n##.ad-slot\nexample.com##.cookie-banner\n",
         );
         let s = e.stats();
         assert_eq!(s.cosmetic, 1);
+        // The repeated selector for example.com is one rule, not two.
         assert_eq!(s.site_cosmetic, 3);
 
         let example = e.cosmetic_css_for("www.example.com");
@@ -892,7 +891,7 @@ mod tests {
     #[test]
     fn procedural_and_unsafe_cosmetic_rules_are_skipped() {
         let e = FilterEngine::from_text(
-            "example.com##.banner:has-text(Subscribe)\nexample.com##+js(nowebrtc)\nexample.com##.x:style(color:red)\nexample.com##.ok\nexample.com##}body{display:none\nexample.com##.ok2\n",
+            "example.com##.banner:has-text(Subscribe)\nexample.com##+js(nowebrtc)\nexample.com##.x:style(color:red)\nexample.com##.ok\nexample.com##}body{display:none\nexample.com##.ok2\nexample.com##.tab\there\n",
         );
         let css = e.cosmetic_css_for("example.com");
         assert!(css.contains(".ok{display:none!important}"));
@@ -900,7 +899,7 @@ mod tests {
         // `.ok2` sorts into the site map too; unsafe rules are counted and dropped.
         assert!(css.contains(".ok2"));
         assert_eq!(s.site_cosmetic, 2);
-        assert_eq!(s.unsupported, 4);
+        assert_eq!(s.unsupported, 5);
     }
 
     #[test]
