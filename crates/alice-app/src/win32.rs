@@ -767,6 +767,12 @@ pub unsafe fn trim_process_tree(root_pid: u32) -> usize {
     trimmed
 }
 
+/// Trim only this process. Pages move out of physical RAM while their
+/// committed data stays valid; used after a hidden tab's view is released.
+pub unsafe fn trim_own_working_set() -> bool {
+    unsafe { SetProcessWorkingSetSize(GetCurrentProcess(), usize::MAX, usize::MAX) != 0 }
+}
+
 /// NUL-terminated UTF-16, owned by the caller.
 pub fn wide(text: &str) -> Vec<u16> {
     text.encode_utf16().chain(std::iter::once(0)).collect()

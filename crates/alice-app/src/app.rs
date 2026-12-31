@@ -3075,7 +3075,7 @@ fn book_hits(app: &App, width: i32) -> Vec<BookHit> {
     let bottom = top + scaled(app, BOOKS - 4);
     let mut hits = Vec::with_capacity(app.bookmarks.len());
     let mut x = pad;
-    for (index, bookmark) in app.bookmarks.iter().take(24).enumerate() {
+    for (index, bookmark) in app.bookmarks.iter().take(bookmark_ui::SHOWN_BOOKMARKS).enumerate() {
         let label = bookmark.title.trim();
         let text_width = unsafe { bookmark_text_width(app, label) };
         let host = bookmark_ui::url_host(&bookmark.url);
@@ -6137,6 +6137,7 @@ unsafe fn close_tab(app: &mut App, id: usize) {
         // background.
         layout(app);
     }
+    bookmark_ui::prune_favicons(app);
 }
 
 /// Close kept views of closed tabs that have no active download left.
@@ -7016,6 +7017,7 @@ unsafe fn idle_tick(app: &mut App) {
 
     idle_update(app, now);
     let resting = app.resting;
+    let mut released_view = false;
     for index in 0..app.tabs.len() {
         let core = app.tabs[index].core;
         if core.is_null() || app.tabs[index].controller.is_null() {
@@ -7057,8 +7059,14 @@ unsafe fn idle_tick(app: &mut App) {
                 }
             } else if !is_active && quiet && should_release(now, tab.sleep_since) {
                 release_tab_view(tab);
+                released_view = true;
             }
         }
+    }
+    if released_view {
+        // The released view's heap pages are cold; trim them out of physical
+        // RAM right away instead of waiting for rest.
+        unsafe { trim_own_working_set() };
     }
     if resting && !app.rest_trimmed {
         let mut has_controller = false;
@@ -9339,6 +9347,12 @@ unsafe extern "system" fn on_event(
                         webview2::core_execute_script(core, &cosmetic_script(&css));
                     }
                     check::inject(app, core);
+                }
+                if is_active {
+                    // A finished navigation leaves freed WebView2 working
+                    // memory in the app process; move it out of RAM while
+                    // the page settles instead of holding it for the session.
+                    trim_own_working_set();
                 }
             }
             webview2::EVENT_SOURCE_CHANGED => {

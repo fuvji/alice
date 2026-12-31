@@ -548,11 +548,42 @@ fn save_icon_from_urls(
             }
         });
         if usable && fs::rename(&tmp, favicon_cache_path(host)).is_ok() {
+            prune_favicon_files(dir);
             return Some(quality);
         }
         let _ = fs::remove_file(&tmp);
     }
     None
+}
+
+/// Icon files kept in the on-disk cache; a long browsing session cannot grow
+/// the folder past this bound.
+const MAX_FAVICON_FILES: usize = 128;
+/// Files kept after a prune, so the folder is not rescanned for every write.
+const FAVICON_FILES_KEPT: usize = 112;
+/// Hosts whose failed icon fetch is remembered per session.
+const MAX_FAILED_ICONS: usize = 512;
+
+/// Keep only the newest icon files in the cache folder; older ones go first.
+fn prune_favicon_files(dir: &std::path::Path) {
+    let Ok(entries) = fs::read_dir(dir) else {
+        return;
+    };
+    let mut icons: Vec<(std::time::SystemTime, std::path::PathBuf)> = entries
+        .flatten()
+        .filter(|entry| entry.path().extension().is_some_and(|ext| ext == "ico"))
+        .filter_map(|entry| {
+            let modified = entry.metadata().ok()?.modified().ok()?;
+            Some((modified, entry.path()))
+        })
+        .collect();
+    if icons.len() <= MAX_FAVICON_FILES {
+        return;
+    }
+    icons.sort_by_key(|(modified, _)| *modified);
+    for (_, path) in icons.iter().take(icons.len() - FAVICON_FILES_KEPT) {
+        let _ = fs::remove_file(path);
+    }
 }
 
 /// Hosts whose cache file was written since the window thread last looked.
@@ -691,7 +722,11 @@ fn fetch_favicon_now(hwnd: HWND, host: &str) {
         }
     } else if let Ok(mut failed) = failed_icons().lock() {
         // A host with no usable icon is asked for once per session,
-        // not again after every navigation or URL change.
+        // not again after every navigation or URL change. The set is capped
+        // so a host per site cannot grow it without a limit.
+        if failed.len() >= MAX_FAILED_ICONS {
+            failed.clear();
+        }
         failed.insert(host.to_string());
     }
 }
@@ -748,6 +783,43 @@ fn ensure_favicon(app: &mut App, host: &str, size: i32, missing: &mut Vec<String
     false
 }
 
+/// How many bookmarks the bar paints, caches icons for and keeps them for.
+pub(super) const SHOWN_BOOKMARKS: usize = 24;
+
+/// Destroy cached icons no open tab or shown bookmark uses, so the HICON map
+/// and its GDI handles stay bounded while the user browses many sites.
+pub(super) fn prune_favicons(app: &mut App) {
+    // A pending reload only matters for a host whose older icon is still in
+    // the map; other finished fetches would load from the cache file anyway.
+    if let Ok(mut updated) = updated_icons().lock() {
+        updated.retain(|host| app.favicons.contains_key(host));
+    }
+    if app.favicons.is_empty() {
+        return;
+    }
+    let bookmark_hosts: Vec<String> = app
+        .bookmarks
+        .iter()
+        .take(SHOWN_BOOKMARKS)
+        .map(|bookmark| url_host(&bookmark.url))
+        .collect();
+    let mut stale: Vec<String> = Vec::new();
+    for host in app.favicons.keys() {
+        let used = app.tabs.iter().any(|tab| tab.host == *host)
+            || bookmark_hosts.iter().any(|bookmark| bookmark == host);
+        if !used {
+            stale.push(host.clone());
+        }
+    }
+    for host in stale {
+        if let Some(icon) = app.favicons.remove(&host) {
+            if !icon.is_null() {
+                unsafe { DestroyIcon(icon) };
+            }
+        }
+    }
+}
+
 /// Load cached favicons for the bookmarks bar and the open tabs, and fetch
 /// any missing hosts. Called at startup, after a bookmark changes and when a
 /// fetch finishes.
@@ -758,13 +830,14 @@ pub(super) fn refresh_favicons(app: &mut App) {
     let bookmark_hosts: Vec<String> = app
         .bookmarks
         .iter()
-        .take(24)
+        .take(SHOWN_BOOKMARKS)
         .map(|bookmark| url_host(&bookmark.url))
         .collect();
     let tab_hosts: Vec<String> = app.tabs.iter().map(|tab| tab.host.clone()).collect();
     for host in bookmark_hosts.iter().chain(tab_hosts.iter()) {
         ensure_favicon(app, host, size, &mut missing);
     }
+    prune_favicons(app);
     for host in missing {
         fetch_favicon_async(app.hwnd, host);
     }
@@ -783,6 +856,7 @@ pub(super) fn refresh_tab_icons(app: &mut App) {
     for host in &hosts {
         changed |= ensure_favicon(app, host, size, &mut missing);
     }
+    prune_favicons(app);
     for host in missing {
         fetch_favicon_async(app.hwnd, host);
     }

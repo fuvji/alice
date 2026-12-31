@@ -2,15 +2,18 @@
 //!
 //! `assets/blocklist.txt` stays the editable source of truth. At build time it
 //! is parsed with the same rules as `FilterData::extend`, then host rules are
-//! stored as a static hash-and-displace table with 22-bit fingerprints instead
+//! stored as a static hash-and-displace table with 24-bit fingerprints instead
 //! of a 2.4 MB list of host strings. The release binary carries only the
 //! compact table and the cosmetic selectors, so the exe is much smaller and
 //! startup allocates no host map.
 //!
-//! Each slot is 24 bits: a 22-bit fingerprint and a 2-bit category, so the
-//! 2^17-slot table is 384 KiB instead of 512 KiB. Displacements are 12-bit
-//! (two per three bytes): the layout search caps a bucket's displacement at
-//! 4,095 slots and retries another seed if a layout needs more. Site-scoped
+//! Each slot takes 26 bits: a 24-bit fingerprint (three bytes, zero means an
+//! empty slot) and a 2-bit category packed four per byte, so the 2^17-slot
+//! table is 416 KiB. Displacements are 12-bit (two per three bytes): the
+//! layout search caps a bucket's displacement at 4,095 slots and retries
+//! another seed if a layout needs more. One seeded 64-bit hash per host gives
+//! the bucket (bits 0..13), base slot (bits 14..30) and fingerprint (bits
+//! 31..54), so a lookup hashes once and then does two table reads. Site-scoped
 //! cosmetic rules are written once per host (`host<TAB>selector<TAB>...`), so
 //! a selector shared by several sites is stored once per site instead of once
 //! per rule line.
@@ -20,8 +23,8 @@ use std::env;
 use std::fs;
 use std::path::PathBuf;
 
-const MAGIC: &[u8; 8] = b"ALICEBF3";
-const VERSION: u32 = 3;
+const MAGIC: &[u8; 8] = b"ALICEBF4";
+const VERSION: u32 = 4;
 const TABLE_BITS: u32 = 17;
 const BUCKET_BITS: u32 = 14;
 const MAX_DISP: u32 = 0x0FFF;
@@ -29,7 +32,12 @@ const MAX_GENERIC_COSMETIC: usize = 4096;
 const MAX_SITE_COSMETIC: usize = 24_000;
 const MAX_SELECTOR_LEN: usize = 240;
 
-const H2_SEED: u64 = 0x9e37_79b9_7f4a_7c15;
+const SEED_MUL: u64 = 0x9e37_79b9_7f4a_7c15;
+const P1: u64 = 0xa076_1d64_78bd_642f;
+const P2: u64 = 0xe703_7ed1_a0b4_28db;
+const P3: u64 = 0x8ebc_6af0_9c88_c6e3;
+const P4: u64 = 0x5899_65cc_7537_4cc3;
+const P5: u64 = 0x1d8e_4e27_c47d_124f;
 
 const PROCEDURAL: &[&str] = &[
     ":has-text(",
@@ -55,35 +63,40 @@ const PROCEDURAL: &[&str] = &[
     ":shadow(",
 ];
 
-fn mix64(mut z: u64) -> u64 {
-    z ^= z >> 33;
-    z = z.wrapping_mul(0xff51_afd7_ed55_8ccd);
-    z ^= z >> 33;
-    z = z.wrapping_mul(0xc4ce_b9fe_1a85_ec53);
-    z ^ (z >> 33)
+/// Fold the high and low halves of a 128-bit product into one word: one `mul`
+/// on x86-64.
+fn wymix(a: u64, b: u64) -> u64 {
+    let product = (a as u128).wrapping_mul(b as u128);
+    (product as u64) ^ ((product >> 64) as u64)
 }
 
-fn hash_host(text: &str) -> u64 {
-    let mut h: u64 = 0xcbf2_9ce4_8422_2325;
-    for &byte in text.as_bytes() {
-        h ^= byte as u64;
-        h = h.wrapping_mul(0x0000_0100_0000_01b3);
+/// 64-bit host hash with a layout seed: the seed and length in the first
+/// fold, eight bytes per multiply fold, the tail word, then a final fold. One
+/// hash per label gives the bucket, base slot and fingerprint, so a lookup
+/// never hashes twice.
+fn hash_host(text: &str, seed: u32) -> u64 {
+    let bytes = text.as_bytes();
+    let mut h = wymix(
+        (seed as u64).wrapping_mul(SEED_MUL) ^ P4,
+        (bytes.len() as u64) ^ P5,
+    );
+    let mut chunks = bytes.chunks_exact(8);
+    for chunk in &mut chunks {
+        let word = u64::from_le_bytes(chunk.try_into().unwrap());
+        h = wymix(h ^ word, P1);
     }
-    mix64(h)
+    let tail = chunks.remainder();
+    if !tail.is_empty() {
+        let mut buf = [0u8; 8];
+        buf[..tail.len()].copy_from_slice(tail);
+        h = wymix(h ^ u64::from_le_bytes(buf), P2);
+    }
+    wymix(h, P3)
 }
 
-fn h2(h: u64, seed: u32) -> u64 {
-    mix64(h ^ H2_SEED ^ (seed as u64).wrapping_mul(0x9e37_79b9_7f4a_7c15))
-}
-
-/// 22-bit fingerprint stored in bits 2..23 of a 24-bit slot entry.
+/// 24-bit fingerprint from bits 31..54 of the host hash (zero never occurs).
 fn fingerprint(h: u64) -> u32 {
-    let fp = (h >> 42) as u32;
-    if fp == 0 {
-        1
-    } else {
-        fp
-    }
+    (((h >> 31) as u32) & 0x00FF_FFFF).max(1)
 }
 
 fn plain_host(raw: &str) -> Option<&str> {
@@ -259,44 +272,45 @@ fn main() {
     let text = fs::read_to_string(root.join("assets/blocklist.txt")).expect("read blocklist.txt");
     let parsed = parse(&text);
 
-    let mut rules: Vec<(String, u64, u8)> = parsed
+    // Deterministic rule order regardless of HashMap iteration.
+    let mut rules: Vec<(&str, u8)> = parsed
         .rules
         .iter()
-        .map(|(host, &cat)| (host.clone(), hash_host(host), cat))
+        .map(|(host, &cat)| (host.as_str(), cat))
         .collect();
-    // Deterministic ordering regardless of HashMap iteration.
-    rules.sort_by(|a, b| a.0.cmp(&b.0));
-
-    let mut exceptions: Vec<u64> = parsed.exceptions.iter().map(|host| hash_host(host)).collect();
-    exceptions.sort_unstable();
+    rules.sort_by(|a, b| a.0.cmp(b.0));
 
     let table_size = 1usize << TABLE_BITS;
     let table_mask = table_size - 1;
     let bucket_count = 1usize << BUCKET_BITS;
     let bucket_mask = bucket_count - 1;
-    let mut buckets: Vec<Vec<usize>> = vec![Vec::new(); bucket_count];
-    for (index, &(_, h, _)) in rules.iter().enumerate() {
-        buckets[(h as usize) & bucket_mask].push(index);
-    }
-    // Hardest buckets first, as in hash-and-displace construction.
-    let mut order: Vec<usize> = (0..bucket_count)
-        .filter(|&b| !buckets[b].is_empty())
-        .collect();
-    order.sort_by_key(|&b| std::cmp::Reverse(buckets[b].len()));
 
-    // Two keys in one bucket that share a slot hash modulo the table size can
-    // never be separated by a displacement, so try fresh slot seeds until a
-    // collision-free layout is found. This is deterministic and fast.
-    let mut placed_layout: Option<(Vec<u32>, Vec<u16>, u32)> = None;
+    // The layout seed is part of the hash: bits 0..13 pick the bucket, bits
+    // 14..30 the base slot and bits 31..54 the fingerprint. Two keys in one
+    // bucket that share a base can never be separated by a displacement, and
+    // a crowded table can run out of room, so try fresh seeds until every
+    // bucket fits within the 12-bit displacement cap. Deterministic.
+    let mut placed_layout: Option<(Vec<u32>, Vec<u8>, Vec<u16>, u32, Vec<u64>)> = None;
     for seed in 0..=255u32 {
-        let mut slots = vec![0u32; table_size];
+        let hashes: Vec<u64> = rules.iter().map(|(host, _)| hash_host(host, seed)).collect();
+        let mut buckets: Vec<Vec<usize>> = vec![Vec::new(); bucket_count];
+        for (index, &h) in hashes.iter().enumerate() {
+            buckets[(h as usize) & bucket_mask].push(index);
+        }
+        // Hardest buckets first, as in hash-and-displace construction.
+        let mut order: Vec<usize> = (0..bucket_count)
+            .filter(|&b| !buckets[b].is_empty())
+            .collect();
+        order.sort_by_key(|&b| std::cmp::Reverse(buckets[b].len()));
+        let mut fps = vec![0u32; table_size];
+        let mut cats = vec![0u8; table_size];
         let mut disps = vec![0u16; bucket_count];
         let mut failed = false;
         'bucket: for &b in &order {
             let group = &buckets[b];
-            let offsets: Vec<u64> = group
+            let offsets: Vec<usize> = group
                 .iter()
-                .map(|&ri| h2(rules[ri].1, seed) & table_mask as u64)
+                .map(|&ri| ((hashes[ri] >> 14) as usize) & table_mask)
                 .collect();
             for i in 0..offsets.len() {
                 for j in (i + 1)..offsets.len() {
@@ -311,8 +325,8 @@ fn main() {
                 let mut ok = true;
                 let mut placed: Vec<usize> = Vec::with_capacity(group.len());
                 for &base in &offsets {
-                    let slot = (base.wrapping_add(disp as u64) as usize) & table_mask;
-                    if slots[slot] != 0 || placed.contains(&slot) {
+                    let slot = (base + disp as usize) & table_mask;
+                    if fps[slot] != 0 || placed.contains(&slot) {
                         ok = false;
                         break;
                     }
@@ -320,8 +334,9 @@ fn main() {
                 }
                 if ok {
                     for (position, &ri) in group.iter().enumerate() {
-                        let (_, h, cat) = rules[ri];
-                        slots[placed[position]] = (fingerprint(h) << 2) | cat as u32;
+                        let slot = placed[position];
+                        fps[slot] = fingerprint(hashes[ri]);
+                        cats[slot] = rules[ri].1;
                     }
                     disps[b] = disp as u16;
                     break;
@@ -334,23 +349,30 @@ fn main() {
             }
         }
         if !failed {
-            placed_layout = Some((slots, disps, seed));
+            placed_layout = Some((fps, cats, disps, seed, hashes));
             break;
         }
     }
-    let (slots, disps, slot_seed) = placed_layout
+    let (fps, cats, disps, slot_seed, hashes) = placed_layout
         .expect("no collision-free layout with 12-bit displacements found in 256 seeds");
 
     // Verify every rule resolves before writing the database.
-    for (host, h, cat) in &rules {
-        let bucket = (h & bucket_mask as u64) as usize;
-        let slot = (h2(*h, slot_seed).wrapping_add(disps[bucket] as u64) as usize) & table_mask;
-        let entry = slots[slot];
-        assert_eq!(entry >> 2, fingerprint(*h), "fingerprint {host}");
-        assert_eq!(entry & 3, *cat as u32, "category {host}");
+    for (index, (host, cat)) in rules.iter().enumerate() {
+        let h = hashes[index];
+        let bucket = (h as usize) & bucket_mask;
+        let slot = ((((h >> 14) as usize) & table_mask) + disps[bucket] as usize) & table_mask;
+        assert_eq!(fps[slot], fingerprint(h), "fingerprint {host}");
+        assert_eq!(cats[slot], *cat, "category {host}");
     }
 
-    let mut blob: Vec<u8> = Vec::with_capacity(64 * 1024 + slots.len() * 3);
+    let mut exceptions: Vec<u64> = parsed
+        .exceptions
+        .iter()
+        .map(|host| hash_host(host, slot_seed))
+        .collect();
+    exceptions.sort_unstable();
+
+    let mut blob: Vec<u8> = Vec::with_capacity(64 * 1024 + table_size * 4);
     blob.extend_from_slice(MAGIC);
     for value in [
         VERSION,
@@ -366,9 +388,15 @@ fn main() {
         blob.extend_from_slice(&value.to_le_bytes());
     }
     assert_eq!(blob.len(), 44);
-    for entry in &slots {
-        blob.extend_from_slice(&entry.to_le_bytes()[..3]);
+    for &fp in &fps {
+        blob.extend_from_slice(&fp.to_le_bytes()[..3]);
     }
+    // 2-bit categories, four slots per byte.
+    let mut packed_cats = vec![0u8; table_size / 4];
+    for (slot, &cat) in cats.iter().enumerate() {
+        packed_cats[slot >> 2] |= cat << ((slot & 3) * 2);
+    }
+    blob.extend_from_slice(&packed_cats);
     // 12-bit displacements: odd buckets start four bits into a byte, so each
     // entry touches exactly two bytes.
     let mut packed_disps = vec![0u8; bucket_count * 12 / 8];
