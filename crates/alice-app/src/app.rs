@@ -42,7 +42,10 @@ use pages::{
 };
 
 const GW_OWNER: u32 = 4;
-const LOADER: &[u8] = include_bytes!("../../../runtime/WebView2Loader.dll");
+/// LZ4 block of `runtime/WebView2Loader.dll`, packed by the build script.
+const LOADER_PACKED: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/loader.lz4"));
+/// Unpacked size of the loader DLL; the round-trip test checks it.
+const LOADER_LEN: usize = 194_912;
 const RT_ICON: u32 = 3;
 const RT_GROUP_ICON: u32 = 14;
 const APP_ICON_ID: usize = 1;
@@ -8885,12 +8888,63 @@ unsafe fn rebuild_for_dpi(app: &mut App, dpi: u32) {
     bookmark_ui::refresh_favicons(app);
 }
 
+/// Unpack an LZ4 block (raw block, no frame). The build script packs the
+/// loader and verifies the round trip, so a size mismatch here means a broken
+/// embedded file; the caller refuses to write it.
+fn unpack_loader(packed: &[u8], raw_len: usize) -> Vec<u8> {
+    let mut out = Vec::with_capacity(raw_len);
+    let mut i = 0usize;
+    while i < packed.len() {
+        let token = packed[i];
+        i += 1;
+        let mut literals = (token >> 4) as usize;
+        if literals == 15 {
+            loop {
+                let extra = packed[i] as usize;
+                i += 1;
+                literals += extra;
+                if extra != 255 {
+                    break;
+                }
+            }
+        }
+        out.extend_from_slice(&packed[i..i + literals]);
+        i += literals;
+        if i >= packed.len() {
+            break;
+        }
+        let distance = u16::from_le_bytes([packed[i], packed[i + 1]]) as usize;
+        i += 2;
+        let mut length = (token & 15) as usize + 4;
+        if (token & 15) == 15 {
+            loop {
+                let extra = packed[i] as usize;
+                i += 1;
+                length += extra;
+                if extra != 255 {
+                    break;
+                }
+            }
+        }
+        let start = out.len() - distance;
+        for step in 0..length {
+            let byte = out[start + step];
+            out.push(byte);
+        }
+    }
+    out
+}
+
 fn ensure_loader() -> Option<PathBuf> {
     let dir = app_dir();
     fs::create_dir_all(&dir).ok()?;
     let path = dir.join("WebView2Loader-1.0.4314.35.dll");
-    if !path.exists() || fs::metadata(&path).map(|m| m.len()).ok() != Some(LOADER.len() as u64) {
-        fs::write(&path, LOADER).ok()?;
+    if !path.exists() || fs::metadata(&path).map(|m| m.len()).ok() != Some(LOADER_LEN as u64) {
+        let loader = unpack_loader(LOADER_PACKED, LOADER_LEN);
+        if loader.len() != LOADER_LEN {
+            return None;
+        }
+        fs::write(&path, &loader).ok()?;
     }
     Some(path)
 }
@@ -10220,6 +10274,15 @@ mod tests {
         assert!(tab_holds_media(&muted, true, now + 1_000));
         assert!(!tab_holds_media(&muted, true, now + MEDIA_END_GRACE_MS));
         assert!(MEDIA_END_GRACE_MS >= 5_000 && MEDIA_END_GRACE_MS <= 15_000);
+    }
+
+    #[test]
+    fn embedded_loader_unpacks_to_the_shipped_dll() {
+        let raw = unpack_loader(LOADER_PACKED, LOADER_LEN);
+        let shipped: &[u8] = include_bytes!("../../../runtime/WebView2Loader.dll");
+        assert_eq!(shipped.len(), LOADER_LEN);
+        assert_eq!(raw.len(), LOADER_LEN);
+        assert!(raw == shipped, "embedded loader differs from the shipped DLL");
     }
 
     #[test]
