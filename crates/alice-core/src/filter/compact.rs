@@ -1,8 +1,10 @@
 //! Read-only compact filter database generated at build time.
 //!
 //! Host rules live in a static hash-and-displace table with 30-bit
-//! fingerprints and categories in the low two bits. A lookup is two table
-//! reads and no allocation: the whole database is one `include_bytes!` slice.
+//! fingerprints and categories in the low two bits. Bucket displacements are
+//! 16-bit, so the displacement array stays small in cache. A lookup is two
+//! table reads and no allocation: the whole database is one `include_bytes!`
+//! slice.
 
 use super::Category;
 
@@ -53,6 +55,12 @@ fn word(data: &[u8], offset: usize) -> u32 {
 }
 
 #[inline]
+fn half(data: &[u8], offset: usize) -> u16 {
+    // SAFETY: same invariant as `word`.
+    unsafe { u16::from_le((data.as_ptr().add(offset) as *const u16).read_unaligned()) }
+}
+
+#[inline]
 fn dword(data: &[u8], offset: usize) -> u64 {
     // SAFETY: same invariant as `word`.
     unsafe { u64::from_le((data.as_ptr().add(offset) as *const u64).read_unaligned()) }
@@ -78,8 +86,8 @@ pub(super) struct Compact {
 impl Compact {
     pub(super) fn parse(data: &'static [u8]) -> Self {
         assert!(data.len() >= HEADER_LEN, "filter blob too short");
-        assert!(&data[..8] == b"ALICEBF1", "bad filter blob magic");
-        assert_eq!(word(data, 8), 1, "unsupported filter blob version");
+        assert!(&data[..8] == b"ALICEBF2", "bad filter blob magic");
+        assert_eq!(word(data, 8), 2, "unsupported filter blob version");
         let rules = word(data, 12) as usize;
         let exceptions = word(data, 16) as usize;
         let generic = word(data, 20) as usize;
@@ -96,7 +104,7 @@ impl Compact {
         let bucket_count = 1usize << bucket_bits;
         let slots_offset = HEADER_LEN;
         let disps_offset = slots_offset + table_size * 4;
-        let exception_offset = disps_offset + bucket_count * 4;
+        let exception_offset = disps_offset + bucket_count * 2;
         let text_offset = exception_offset + exceptions * 8;
         assert!(text_offset <= data.len(), "filter blob truncated");
         Compact {
@@ -153,7 +161,7 @@ impl Compact {
     #[inline]
     fn slot_category(&self, h: u64) -> Option<Category> {
         let bucket = (h as usize) & self.bucket_mask;
-        let disp = word(self.data, self.disps_offset + bucket * 4) as u64;
+        let disp = half(self.data, self.disps_offset + bucket * 2) as u64;
         let slot = (h2(h, self.slot_seed).wrapping_add(disp) as usize) & self.table_mask;
         let entry = word(self.data, self.slots_offset + slot * 4);
         if entry == 0 || entry >> 2 != fingerprint(h) {

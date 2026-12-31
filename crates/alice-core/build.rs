@@ -6,16 +6,21 @@
 //! of a 2.4 MB list of host strings. The release binary carries only the
 //! compact table and the cosmetic selectors, so the exe is much smaller and
 //! startup allocates no host map.
+//!
+//! Displacements are 16-bit: the layout search caps a bucket's displacement at
+//! 65,535 slots and retries another seed if a layout needs more. Fewer bucket
+//! entries than the original 15-bit table keeps the displacement array small,
+//! so it stays hot in cache while the 512 KiB slot table takes the lookups.
 
 use std::collections::{HashMap, HashSet};
 use std::env;
 use std::fs;
 use std::path::PathBuf;
 
-const MAGIC: &[u8; 8] = b"ALICEBF1";
-const VERSION: u32 = 1;
+const MAGIC: &[u8; 8] = b"ALICEBF2";
+const VERSION: u32 = 2;
 const TABLE_BITS: u32 = 17;
-const BUCKET_BITS: u32 = 15;
+const BUCKET_BITS: u32 = 14;
 const MAX_GENERIC_COSMETIC: usize = 4096;
 const MAX_SITE_COSMETIC: usize = 24_000;
 const MAX_SELECTOR_LEN: usize = 240;
@@ -277,10 +282,10 @@ fn main() {
     // Two keys in one bucket that share a slot hash modulo the table size can
     // never be separated by a displacement, so try fresh slot seeds until a
     // collision-free layout is found. This is deterministic and fast.
-    let mut placed_layout: Option<(Vec<u32>, Vec<u32>, u32)> = None;
+    let mut placed_layout: Option<(Vec<u32>, Vec<u16>, u32)> = None;
     for seed in 0..=255u32 {
         let mut slots = vec![0u32; table_size];
-        let mut disps = vec![0u32; bucket_count];
+        let mut disps = vec![0u16; bucket_count];
         let mut failed = false;
         'bucket: for &b in &order {
             let group = &buckets[b];
@@ -313,11 +318,11 @@ fn main() {
                         let (_, h, cat) = rules[ri];
                         slots[placed[position]] = (fingerprint(h) << 2) | cat as u32;
                     }
-                    disps[b] = disp;
+                    disps[b] = disp as u16;
                     break;
                 }
                 disp += 1;
-                if disp >= 1 << 17 {
+                if disp > u16::MAX as u32 {
                     failed = true;
                     break 'bucket;
                 }
@@ -328,8 +333,8 @@ fn main() {
             break;
         }
     }
-    let (slots, disps, slot_seed) =
-        placed_layout.expect("no collision-free filter layout found in 256 seeds");
+    let (slots, disps, slot_seed) = placed_layout
+        .expect("no collision-free layout with 16-bit displacements found in 256 seeds");
 
     // Verify every rule resolves before writing the database.
     for (host, h, cat) in &rules {
