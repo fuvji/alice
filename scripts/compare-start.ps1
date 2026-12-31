@@ -23,8 +23,8 @@ $Exe = (Resolve-Path $Exe).Path
 
 $Stages = @(
     "run_start", "prefs", "init", "window_created", "session_ready",
-    "app_ready", "chrome_ready", "window_shown", "env_requested",
-    "env_call_returned", "env_ready", "tab_opened", "controller_requested",
+    "app_ready", "chrome_ready", "env_requested", "env_ready", "tab_opened",
+    "controller_requested", "env_call_returned", "window_shown",
     "controller_ready_callback", "controller_handlers", "navigated"
 )
 

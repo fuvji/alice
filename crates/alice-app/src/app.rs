@@ -850,10 +850,11 @@ pub fn run() {
             0
         });
     }
-    // The bundled list takes about 0.1 s to parse. Build it on a worker while
-    // the window and WebView2 start; the session below waits only if a request
-    // needs the rules before this worker has finished. If the thread cannot
-    // start, the lazy session parses the list on its first request instead.
+    // Parse the bundled list on a worker while the window and WebView2 start
+    // (about 1 ms today; the worker keeps that cost off the window path). The
+    // session below waits only if a request needs the rules before this worker
+    // has finished. If the thread cannot start, the lazy session parses the
+    // list on its first request instead.
     let _ = std::thread::Builder::new()
         .name("alice-filter-prefetch".to_string())
         .spawn(FilterEngine::bundled);
@@ -1074,17 +1075,26 @@ pub fn run() {
         }
 
         boot_mark("chrome_ready");
-        // Alice opens filling the screen (maximized), never minimized.
-        ShowWindow(hwnd, SW_SHOWMAXIMIZED);
-        UpdateWindow(hwnd);
-        boot_mark("window_shown");
         if app.settings.ephemeral && check == Check::None {
             // The previous launch's cookies, cache and storage are erased before
             // a new engine starts, so the next session begins from zero. Check
             // runs never erase a profile, even without ALICE_DATA_DIR.
             purge_profile();
         }
+        // Ask for the WebView2 environment and the first controller before the
+        // window is shown. The environment callback can run inside this call
+        // and requests the controller; the controller, script and navigation
+        // callbacks arrive through the message loop below, after ShowWindow.
+        // The activate_tab calls made on the hidden window are harmless and
+        // focus_address runs again once the window is visible. The engine
+        // boots its browser process while the first paint runs, so the window
+        // show overlaps the asynchronous controller creation instead of
+        // delaying it.
         start_engine(&mut app);
+        // Alice opens filling the screen (maximized), never minimized.
+        ShowWindow(hwnd, SW_SHOWMAXIMIZED);
+        UpdateWindow(hwnd);
+        boot_mark("window_shown");
         init_energy(&mut app);
         app.auto_update = check == Check::None
             && std::env::var_os("ALICE_DATA_DIR").is_none()

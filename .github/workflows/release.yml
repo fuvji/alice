@@ -19,7 +19,7 @@ jobs:
     name: Windows x64 setup and portable
     runs-on: windows-latest
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
       - uses: dtolnay/rust-toolchain@stable
       - uses: Swatinem/rust-cache@v2
 
@@ -93,7 +93,7 @@ jobs:
           Remove-Item (Join-Path ([Environment]::GetFolderPath("Desktop")) "Alice Browser.lnk") -Force -ErrorAction SilentlyContinue
 
       - name: Upload Windows downloads
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@v7
         with:
           name: dist-windows
           if-no-files-found: error
@@ -108,7 +108,7 @@ jobs:
     name: Linux x64 app
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
       - uses: dtolnay/rust-toolchain@stable
       - uses: Swatinem/rust-cache@v2
 
@@ -135,7 +135,7 @@ jobs:
           fi
 
       - name: Upload Linux download
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@v7
         with:
           name: dist-linux
           if-no-files-found: error
@@ -149,7 +149,7 @@ jobs:
     runs-on: macos-15-intel
     timeout-minutes: 30
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
       - uses: dtolnay/rust-toolchain@stable
         with:
           targets: aarch64-apple-darwin, x86_64-apple-darwin
@@ -177,7 +177,7 @@ jobs:
           done
 
       - name: Upload macOS downloads
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@v7
         with:
           name: dist-macos
           if-no-files-found: error
@@ -191,8 +191,8 @@ jobs:
     if: startsWith(github.ref, 'refs/tags/')
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
-      - uses: actions/download-artifact@v4
+      - uses: actions/checkout@v7
+      - uses: actions/download-artifact@v8
         with:
           pattern: dist-*
           path: dist
@@ -211,7 +211,7 @@ jobs:
           done
 
       - name: Upload combined downloads
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@v7
         with:
           name: alice-release-all
           if-no-files-found: error
