@@ -19,6 +19,8 @@
 //! workspace check passes everywhere.
 
 #![cfg_attr(not(windows), allow(dead_code))]
+// No console window flashes when the shortcut, Explorer or Settings starts it.
+#![cfg_attr(windows, windows_subsystem = "windows")]
 
 #[cfg(windows)]
 mod windows_cleanup;

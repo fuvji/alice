@@ -90,7 +90,6 @@ jobs:
           # Uninstall Alice.exe copies itself to %TEMP%, stops Alice, runs
           # unins000.exe silently and deletes folders, shortcuts and keys.
           Start-Process -FilePath (Join-Path $dir "Uninstall Alice.exe")
-          $shortcutDir = Split-Path -Parent $uninstallShortcut
           for ($i = 0; $i -lt 90 -and ((Test-Path $dir) -or (Test-Path $uninstallShortcut)); $i++) { Start-Sleep -Milliseconds 500 }
           if (Test-Path $dir) { throw "install folder still present after Uninstall Alice.exe" }
           if (Test-Path $uninstallShortcut) { throw "Start Menu uninstall shortcut still present after Uninstall Alice.exe" }

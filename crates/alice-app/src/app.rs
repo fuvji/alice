@@ -4970,16 +4970,21 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, w: WPARAM, l: LPARAM) ->
                         if !floating && (app.edit_focused || GetFocus() == app.edit) {
                             app.edit_was_focused = true;
                         }
-                    } else if !floating {
-                        if app.edit_was_focused && !app.edit.is_null() && GetFocus() != app.edit {
-                            app.edit_was_focused = false;
-                            SetFocus(app.edit);
-                        } else if GetFocus() != app.edit
-                            && active_index(app)
-                                .is_some_and(|index| !app.tabs[index].url.is_empty())
-                        {
-                            app.edit_was_focused = false;
-                            focus_page(app);
+                    } else {
+                        // Consume the remembered state on every activation so a
+                        // stale flag can never steal focus later.
+                        let restore_edit = app.edit_was_focused && !app.edit.is_null();
+                        app.edit_was_focused = false;
+                        if !floating {
+                            if restore_edit {
+                                if GetFocus() != app.edit {
+                                    SetFocus(app.edit);
+                                }
+                            } else if GetFocus() != app.edit {
+                                // Every tab, New Tab included, hands the
+                                // keyboard to its page.
+                                focus_page(app);
+                            }
                         }
                     }
                 }
@@ -8551,7 +8556,14 @@ unsafe extern "system" fn edit_proc(hwnd: HWND, msg: u32, w: WPARAM, l: LPARAM) 
             // Deactivating the whole window (Alt-Tab, taskbar, another app)
             // is not an abandoned edit: keep the typed address and the fact
             // that the bar was in use, so activation puts focus back in it.
-            if GetForegroundWindow() != app.hwnd {
+            // Focus moving to Alice's own popup or page (same process) is a
+            // normal blur and abandons the edit as before.
+            let foreground = GetForegroundWindow();
+            let mut foreground_pid = 0u32;
+            if !foreground.is_null() {
+                GetWindowThreadProcessId(foreground, &mut foreground_pid);
+            }
+            if foreground_pid != std::process::id() {
                 app.edit_was_focused = true;
                 InvalidateRect(app.hwnd, ptr::null(), 0);
                 return result;
