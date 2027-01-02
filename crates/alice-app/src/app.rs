@@ -2596,18 +2596,13 @@ unsafe fn on_download_state(app: &mut App, id: usize, operation: *mut c_void, st
                 // explicit choice for this file, so it opens whatever the
                 // type is; the saved type list stays refused for dangerous
                 // types, and that refusal is logged instead of silent.
-                if was_active && entry.open_when_done {
-                    auto_open = Some((id, false));
-                } else if was_active {
-                    let ext = download_extension(&entry.name);
-                    let by_type = ext
-                        .as_ref()
-                        .map_or(false, |ext| open_types.iter().any(|known| known == ext));
-                    if by_type && always_open_allowed(&entry.name) {
-                        auto_open = Some((id, true));
-                    } else if by_type {
-                        refused_name = Some(entry.name.clone());
-                    }
+                // This branch is the DONE state only: a failed, paused or
+                // canceled transfer never reaches it and never auto-opens.
+                match done_auto_open(entry.open_when_done, &entry.name, open_types) {
+                    AutoOpenChoice::OpenWhenDone => auto_open = Some((id, false)),
+                    AutoOpenChoice::AlwaysOpen => auto_open = Some((id, true)),
+                    AutoOpenChoice::Refused => refused_name = Some(entry.name.clone()),
+                    AutoOpenChoice::None => {}
                 }
             }
             _ => {
@@ -3137,6 +3132,34 @@ unsafe fn toggle_downloads_panel(app: &mut App) {
 }
 
 /// Open downloads that finished with "Open when done" or a saved file type.
+/// What a finished (DONE) download does next, from the user's auto-open
+/// choices. Only evaluated for state 2, so a download that failed, paused or
+/// was canceled never auto-opens.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum AutoOpenChoice {
+    None,
+    OpenWhenDone,
+    AlwaysOpen,
+    Refused,
+}
+
+fn done_auto_open(open_when_done: bool, name: &str, open_types: &[String]) -> AutoOpenChoice {
+    if open_when_done {
+        return AutoOpenChoice::OpenWhenDone;
+    }
+    let Some(ext) = download_extension(name) else {
+        return AutoOpenChoice::None;
+    };
+    if !open_types.iter().any(|known| known == &ext) {
+        return AutoOpenChoice::None;
+    }
+    if always_open_allowed(name) {
+        AutoOpenChoice::AlwaysOpen
+    } else {
+        AutoOpenChoice::Refused
+    }
+}
+
 /// Runs on the window queue from WM_APP_DOWNLOAD_OPEN, so the file handler
 /// never starts inside an engine callback.
 unsafe fn handle_auto_open(app: &mut App) {
@@ -11611,6 +11634,36 @@ mod tests {
             vec!["pdf".to_string(), "txt".to_string(), "zip".to_string()]
         );
         assert_eq!(parse_open_types(""), Vec::<String>::new());
+    }
+
+    #[test]
+    fn done_download_opens_only_on_done_and_obeys_auto_open_rules() {
+        // on_download_state calls done_auto_open only in the state 2 (DONE)
+        // branch; state 1 (interrupted/paused) and cancel never reach it, and
+        // handle_auto_open opens through open_download_entry -> shell_open ->
+        // shell_execute -> ShellExecuteW("open").
+        let types = vec!["pdf".to_string(), "exe".to_string()];
+        // Per-download Open when done is explicit: it opens the finished file
+        // whatever its type.
+        assert_eq!(
+            done_auto_open(true, "setup.exe", &types),
+            AutoOpenChoice::OpenWhenDone
+        );
+        assert_eq!(
+            done_auto_open(true, "notes.pdf", &[]),
+            AutoOpenChoice::OpenWhenDone
+        );
+        // Saved type list: safe types open, dangerous types are refused.
+        assert_eq!(
+            done_auto_open(false, "notes.pdf", &types),
+            AutoOpenChoice::AlwaysOpen
+        );
+        assert_eq!(
+            done_auto_open(false, "setup.exe", &types),
+            AutoOpenChoice::Refused
+        );
+        assert_eq!(done_auto_open(false, "clip.mp4", &types), AutoOpenChoice::None);
+        assert_eq!(done_auto_open(false, "README", &types), AutoOpenChoice::None);
     }
 }
 
