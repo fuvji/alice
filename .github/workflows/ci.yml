@@ -27,9 +27,19 @@ jobs:
         run: |
           $dir = Join-Path $env:TEMP ("alice-wv2-check-" + [guid]::NewGuid().ToString("N"))
           $env:ALICE_DATA_DIR = $dir
-          & .\target\release\alice-app.exe --webview2-check
-          if ($LASTEXITCODE -ne 0) { throw "webview2 check failed" }
-          Get-Content (Join-Path $dir "webview2-check.txt")
+          $p = Start-Process -FilePath ".\target\release\alice-app.exe" -ArgumentList "--webview2-check" -Wait -PassThru
+          Write-Output ("webview2 check exit code: " + $p.ExitCode)
+          $report = Join-Path $dir "webview2-check.txt"
+          if (Test-Path $report) { Get-Content $report } else { Write-Output "webview2-check.txt missing" }
+          if ($p.ExitCode -ne 0) {
+            foreach ($root in @((Join-Path ${env:ProgramFiles(x86)} "Microsoft\EdgeWebView\Application"), (Join-Path $env:ProgramFiles "Microsoft\EdgeWebView\Application"), (Join-Path $env:LOCALAPPDATA "Microsoft\EdgeWebView\Application"))) {
+              Write-Output ("root " + $root)
+              Get-ChildItem $root -ErrorAction SilentlyContinue | ForEach-Object { Write-Output ("  " + $_.Name) }
+            }
+            Get-ItemProperty "HKLM:\SOFTWARE\WOW6432Node\Microsoft\EdgeUpdate\Clients\{F3017226-FE2A-4295-8BDF-00C3A9A7E4C5}" -ErrorAction SilentlyContinue | Format-List | Out-String | Write-Output
+            Get-ItemProperty "HKCU:\Software\Microsoft\EdgeUpdate\Clients\{F3017226-FE2A-4295-8BDF-00C3A9A7E4C5}" -ErrorAction SilentlyContinue | Format-List | Out-String | Write-Output
+            throw "webview2 check failed"
+          }
           Remove-Item $dir -Recurse -Force -ErrorAction SilentlyContinue
       - name: Bench (informational)
         if: runner.os == 'Linux'
