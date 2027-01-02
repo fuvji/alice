@@ -5,7 +5,7 @@
 
 #define MyAppName "Alice"
 #ifndef MyAppVersion
-#define MyAppVersion "1.7.7"
+#define MyAppVersion "1.7.8"
 #endif
 #define MyAppPublisher "fuvji"
 #define MyAppExeName "Alice.exe"
@@ -129,6 +129,136 @@ Type: files; Name: "{userdesktop}\Alice.lnk"
 Type: files; Name: "{userdesktop}\Alice Browser.lnk"
 
 [Code]
+// Before the first run, make sure the WebView2 Runtime is present. Alice
+// installs per-user (PrivilegesRequired=lowest), so the official Evergreen
+// bootstrapper also installs per-user with no administrator rights. Nothing is
+// bundled in the setup; the bootstrapper is downloaded only when missing and
+// deleted right after it runs.
+const
+  WebView2BootstrapperUrl = 'https://go.microsoft.com/fwlink/p/?LinkId=2124703';
+
+function WebView2VersionPresent(const Version: String): Boolean;
+var
+  Value: String;
+  I, Parts, PartLen: Integer;
+  NonZero: Boolean;
+begin
+  Value := Trim(Version);
+  Result := False;
+  if Value = '' then Exit;
+  Parts := 1;
+  PartLen := 0;
+  NonZero := False;
+  for I := 1 to Length(Value) do
+  begin
+    if Value[I] = '.' then
+    begin
+      if PartLen = 0 then Exit;
+      Inc(Parts);
+      PartLen := 0;
+      if Parts > 4 then Exit;
+    end
+    else if (Value[I] >= '0') and (Value[I] <= '9') then
+    begin
+      Inc(PartLen);
+      if PartLen > 6 then Exit;
+      if Value[I] <> '0' then NonZero := True;
+    end
+    else
+      Exit;
+  end;
+  Result := (PartLen > 0) and NonZero;
+end;
+
+function WebView2Installed: Boolean;
+var
+  Key: String;
+  Pv: String;
+begin
+  Key := 'Software\Microsoft\EdgeUpdate\Clients\{F3017226-FE2A-4295-8BDF-00C3A9A7E4C5}';
+  Result := False;
+  if RegQueryStringValue(HKCU, Key, 'pv', Pv) then
+    if WebView2VersionPresent(Pv) then
+    begin
+      Result := True;
+      Exit;
+    end;
+  if RegQueryStringValue(HKLM32, Key, 'pv', Pv) then
+    if WebView2VersionPresent(Pv) then
+    begin
+      Result := True;
+      Exit;
+    end;
+  if RegQueryStringValue(HKLM64, Key, 'pv', Pv) then
+    if WebView2VersionPresent(Pv) then
+      Result := True;
+end;
+
+function EnsureWebView2: String;
+var
+  Bootstrapper: String;
+  Downloaded: Boolean;
+  ResultCode: Integer;
+  Attempts: Integer;
+begin
+  Result := '';
+  Attempts := 0;
+  while not WebView2Installed do
+  begin
+    Inc(Attempts);
+    Bootstrapper := ExpandConstant('{tmp}\MicrosoftEdgeWebview2Setup.exe');
+    DeleteFile(Bootstrapper);
+    Downloaded := False;
+    try
+      DownloadTemporaryFile(WebView2BootstrapperUrl, 'MicrosoftEdgeWebview2Setup.exe', '', nil);
+      Downloaded := True;
+    except
+      Downloaded := False;
+    end;
+    if not Downloaded then
+    begin
+      if WizardSilent then
+      begin
+        if Attempts >= 2 then
+        begin
+          Result := 'Alice needs WebView2, which could not be downloaded. Connect to the internet and run the installer again.';
+          Exit;
+        end;
+      end
+      else if MsgBox('Could not download WebView2. Check the internet connection.', mbError, MB_RETRYCANCEL) <> IDRETRY then
+      begin
+        Result := 'Alice needs WebView2, which could not be downloaded. Connect to the internet and run the installer again.';
+        Exit;
+      end;
+      Continue;
+    end;
+    ResultCode := -1;
+    if not Exec(Bootstrapper, '/silent /install', '', SW_HIDE, ewWaitUntilTerminated, ResultCode) then
+      ResultCode := -1;
+    DeleteFile(Bootstrapper);
+    if WebView2Installed then
+      Exit;
+    if WizardSilent then
+    begin
+      if Attempts >= 2 then
+      begin
+        Result := Format('Alice could not install WebView2 (code %d). Connect to the internet and run the installer again.', [ResultCode]);
+        Exit;
+      end;
+    end
+    else if MsgBox(Format('WebView2 setup failed (code %d).', [ResultCode]), mbError, MB_RETRYCANCEL) <> IDRETRY then
+    begin
+      Result := Format('Alice could not install WebView2 (code %d). Connect to the internet and run the installer again.', [ResultCode]);
+      Exit;
+    end;
+  end;
+end;
+
+function PrepareToInstall(var NeedsRestart: Boolean): String;
+begin
+  Result := EnsureWebView2;
+end;
+
 // Uninstall leaves nothing: remove the whole per-user Alice data folder
 // (profile, favicon cache, update files, settings, bookmarks, logs and any
 // other file Alice wrote) and every per-user registry entry Alice can create.

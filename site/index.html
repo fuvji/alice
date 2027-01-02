@@ -320,9 +320,9 @@
 <article class="dl-card">
 <header>
 <span class="os"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M4 5.6 11 4.5v7H4zM12.5 4.3 20 3.2v8.3h-7.5zM4 12.5h7v7L4 18.4zM12.5 12.5H20V21l-7.5-1.1z" fill="currentColor" stroke="none"/></svg></span>
-<div><h3>Windows 10 / 11</h3><p>x64 · WebView2 Runtime</p></div>
+<div><h3>Windows 10 / 11</h3><p>x64 · WebView2 installed for you</p></div>
 </header>
-<p class="dl-copy">Per-user setup with shortcuts and an uninstaller, or one portable exe. Opens maximized. Updates itself silently on launch.</p>
+<p class="dl-copy">Per-user setup with shortcuts and an uninstaller, or one portable exe. Opens maximized. Installs WebView2 by itself if it is missing. Updates itself silently on launch.</p>
 <a class="btn btn-primary btn-block" href="https://github.com/fuvji/alice/releases/latest/download/Alice-Setup.exe" rel="noopener"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M12 3.5v11M7.2 10.2 12 15l4.8-4.8M4.5 19.5h15"/></svg>Alice-Setup.exe</a>
 <div class="dl-links">
 <a href="https://github.com/fuvji/alice/releases/latest/download/Alice-Portable.exe" rel="noopener">Portable exe</a>
@@ -390,7 +390,7 @@
 </details>
 <details>
 <summary>Which systems does Alice run on?</summary>
-<p>Windows 10/11 x64 with WebView2, macOS 11+ on Apple Silicon and Intel, Linux x86_64 (GTK 3, WebKitGTK 4.1, SteamOS Desktop Mode). All block the same 104,955 hosts.</p>
+<p>Windows 10/11 x64, macOS 11+ on Apple Silicon and Intel, Linux x86_64 (GTK 3, WebKitGTK 4.1, SteamOS Desktop Mode). On Windows, Alice and its setup check for WebView2 and install it silently from Microsoft when it is missing, with no admin rights and no restart. All block the same 104,955 hosts.</p>
 </details>
 <details>
 <summary>How do I remove Alice completely?</summary>
@@ -418,7 +418,7 @@
 <span>Alice</span>
 </a>
 <p>A fast, quiet, private browser built on a zero-dependency Rust engine.</p>
-<p class="meta">alice-core 1.7.7 · Aurora · Windows · macOS · Linux</p>
+<p class="meta">alice-core 1.7.8 · Aurora · Windows · macOS · Linux</p>
 </div>
 <nav aria-label="Browser">
 <h4>Browser</h4>

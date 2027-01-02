@@ -19,6 +19,10 @@ pub(super) enum Check {
     /// Real window with the single-instance guard skipped, for proof scripts
     /// that drive the page right-click menu (image save) and the captures.
     Menu,
+    /// Real startup that simulates a first run with no WebView2, so the
+    /// download, silent install, status card and normal launch are proven
+    /// without removing the runtime other apps use.
+    Setup,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -122,6 +126,7 @@ pub(super) fn parse_flags(args: &[String]) -> (Check, Vec<String>) {
             "--cosmetic-check" => check = Check::Cosmetic,
             "--idle-check" => check = Check::Idle,
             "--menu-check" => check = Check::Menu,
+            "--webview2-setup-check" => check = Check::Setup,
             _ if arg.starts_with('-') => {}
             _ => targets.push(arg.clone()),
         }

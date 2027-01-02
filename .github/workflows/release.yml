@@ -38,6 +38,16 @@ jobs:
       - name: Engine self-check
         run: .\target\release\alice.exe --self-check
 
+      - name: WebView2 check
+        shell: pwsh
+        run: |
+          $dir = Join-Path $env:TEMP ("alice-wv2-check-" + [guid]::NewGuid().ToString("N"))
+          $env:ALICE_DATA_DIR = $dir
+          & .\target\release\alice-app.exe --webview2-check
+          if ($LASTEXITCODE -ne 0) { throw "webview2 check failed" }
+          Get-Content (Join-Path $dir "webview2-check.txt")
+          Remove-Item $dir -Recurse -Force -ErrorAction SilentlyContinue
+
       - name: Install Inno Setup
         run: choco install innosetup --no-progress -y
 

@@ -83,6 +83,36 @@ pub struct PROCESSENTRY32W {
 }
 
 #[repr(C)]
+pub struct STARTUPINFOW {
+    pub cb: u32,
+    pub lpReserved: *mut u16,
+    pub lpDesktop: *mut u16,
+    pub lpTitle: *mut u16,
+    pub dwX: u32,
+    pub dwY: u32,
+    pub dwXSize: u32,
+    pub dwYSize: u32,
+    pub dwXCountChars: u32,
+    pub dwYCountChars: u32,
+    pub dwFillAttribute: u32,
+    pub dwFlags: u32,
+    pub wShowWindow: u16,
+    pub cbReserved2: u16,
+    pub lpReserved2: *mut u8,
+    pub hStdInput: HANDLE,
+    pub hStdOutput: HANDLE,
+    pub hStdError: HANDLE,
+}
+
+#[repr(C)]
+pub struct PROCESS_INFORMATION {
+    pub hProcess: HANDLE,
+    pub hThread: HANDLE,
+    pub dwProcessId: u32,
+    pub dwThreadId: u32,
+}
+
+#[repr(C)]
 pub struct COPYDATASTRUCT {
     pub dw_data: usize,
     pub cb_data: u32,
@@ -349,6 +379,7 @@ unsafe extern "system" {
         flags: u32,
     ) -> HICON;
     pub fn GetSystemMetrics(index: i32) -> i32;
+    pub fn GetDpiForSystem() -> u32;
     pub fn SystemParametersInfoW(
         action: u32,
         param: u32,
@@ -577,6 +608,21 @@ unsafe extern "system" {
     pub fn LoadResource(module: HINSTANCE, resource: *mut c_void) -> *mut c_void;
     pub fn LockResource(resource: *mut c_void) -> *mut c_void;
     pub fn SizeofResource(module: HINSTANCE, resource: *mut c_void) -> u32;
+    pub fn CreateProcessW(
+        application_name: *const u16,
+        command_line: *mut u16,
+        process_attributes: *mut c_void,
+        thread_attributes: *mut c_void,
+        inherit_handles: i32,
+        creation_flags: u32,
+        environment: *mut c_void,
+        current_directory: *const u16,
+        startup_info: *mut STARTUPINFOW,
+        process_information: *mut PROCESS_INFORMATION,
+    ) -> i32;
+    pub fn WaitForSingleObject(handle: HANDLE, milliseconds: u32) -> u32;
+    pub fn GetExitCodeProcess(process: HANDLE, exit_code: *mut u32) -> i32;
+    pub fn TerminateProcess(process: HANDLE, exit_code: u32) -> i32;
 }
 
 #[link(name = "shell32")]
@@ -621,12 +667,24 @@ unsafe extern "system" {
         data: *mut u8,
         bytes: *mut u32,
     ) -> i32;
+    pub fn RegOpenKeyExW(
+        key: HKEY,
+        subkey: *const u16,
+        options: u32,
+        sam: u32,
+        result: *mut HKEY,
+    ) -> i32;
     pub fn RegCloseKey(key: HKEY) -> i32;
 }
 
 /// Predefined `HKEY_CURRENT_USER` (a sign-extended pseudo handle).
 pub fn hkey_current_user() -> HKEY {
     (-0x7fff_ffffisize) as HKEY
+}
+
+/// Predefined `HKEY_LOCAL_MACHINE` (a sign-extended pseudo handle).
+pub fn hkey_local_machine() -> HKEY {
+    (-0x7fff_fffeisize) as HKEY
 }
 
 #[link(name = "ole32")]

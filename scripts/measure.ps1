@@ -11,6 +11,7 @@ param(
     [int]$SampleSeconds = 15,
     [int]$RestSeconds = 12,
     [int]$WarmupSeconds = 4,
+    [string[]]$AppArgs = @(),
     [switch]$Json
 )
 
@@ -137,7 +138,7 @@ function Start-MeasuredApp([string]$ExePath, [string]$DataDir, [string]$LogPath)
     $env:ALICE_TRACE = "1"
     $env:ALICE_NO_UPDATE = "1"
     $sw = [System.Diagnostics.Stopwatch]::StartNew()
-    $app = Start-Process -FilePath $ExePath -PassThru
+    $app = if ($AppArgs.Count -gt 0) { Start-Process -FilePath $ExePath -ArgumentList $AppArgs -PassThru } else { Start-Process -FilePath $ExePath -PassThru }
     $windowMs = $null
     $readyMs = $null
     try {

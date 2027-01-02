@@ -3,7 +3,7 @@ resolver = "2"
 members = ["crates/alice-core", "crates/alice-shell", "crates/alice-app", "crates/alice-icon-resource", "crates/alice-uninstall"]
 
 [workspace.package]
-version = "1.7.7"
+version = "1.7.8"
 edition = "2021"
 license = "LicenseRef-Proprietary"
 authors = ["alice contributors"]

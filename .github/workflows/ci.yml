@@ -21,6 +21,16 @@ jobs:
         run: cargo test --workspace
       - name: Build release
         run: cargo build --release --workspace
+      - name: WebView2 check
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          $dir = Join-Path $env:TEMP ("alice-wv2-check-" + [guid]::NewGuid().ToString("N"))
+          $env:ALICE_DATA_DIR = $dir
+          & .\target\release\alice-app.exe --webview2-check
+          if ($LASTEXITCODE -ne 0) { throw "webview2 check failed" }
+          Get-Content (Join-Path $dir "webview2-check.txt")
+          Remove-Item $dir -Recurse -Force -ErrorAction SilentlyContinue
       - name: Bench (informational)
         if: runner.os == 'Linux'
         run: cargo run --release -p alice-core --bin alice-bench

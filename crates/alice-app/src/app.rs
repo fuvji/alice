@@ -36,6 +36,7 @@ mod media_fix;
 mod menu;
 mod pages;
 mod wallpaper;
+mod webview2_setup;
 use pages::{
     blocked_html, cosmetic_script, internal_page_html, new_tab_html, page_guard_script, FIND_SCRIPT,
     YOUTUBE_AD_SCRIPT,
@@ -220,6 +221,8 @@ const WM_APP_DOWNLOAD_OPEN: u32 = 0x8017;
 /// A transfer started: open or refresh the downloads panel on the window
 /// queue, outside the engine's DownloadStarting callback.
 const WM_APP_DOWNLOAD_PANEL_OPEN: u32 = 0x8018;
+/// Engine creation failed: repair WebView2 once on the window thread and retry.
+const WM_APP_WEBVIEW_REPAIR: u32 = 0x8019;
 /// Posted to an owned popup window to close it after the activation that
 /// dismissed it finished, so the click that dismissed it reaches the page.
 const WM_APP_POPUP_DISMISS: u32 = 0x80F0;
@@ -629,6 +632,10 @@ struct App {
     /// Ticks spent looking for a just-opened DevTools window.
     devtools_tries: u32,
     check: check::Runtime,
+    /// Engine creation failed and a repair retry is queued on the window.
+    webview_repair_pending: bool,
+    /// The one repair after an engine failure already ran in this launch.
+    webview_repair: bool,
 }
 
 struct UpdateMessage {
@@ -866,6 +873,10 @@ pub fn run() {
             0
         });
     }
+    if args.iter().any(|arg| arg == "--webview2-check") {
+        let ready = webview2_setup::check_report();
+        std::process::exit(if ready { 0 } else { 1 });
+    }
     // Parse the bundled list on a worker while the window and WebView2 start
     // (about 1 ms today; the worker keeps that cost off the window path). The
     // session below waits only if a request needs the rules before this worker
@@ -926,6 +937,17 @@ pub fn run() {
             // applies from the next launch.
             disable_fullscreen_optimizations();
         }
+
+        if check == Check::Setup {
+            webview2_setup::force_missing_for_check();
+        }
+        // Check WebView2 before the window that hosts it exists. Missing or
+        // broken runtimes are installed silently (per-user when not elevated)
+        // and the normal startup below continues with no restart.
+        let Some(runtime_dir) = webview2_setup::ensure_runtime() else {
+            CoUninitialize();
+            return;
+        };
 
         boot_mark("init");
         let instance = GetModuleHandleW(ptr::null());
@@ -1079,6 +1101,8 @@ pub fn run() {
             devtools_styled: Vec::new(),
             devtools_tries: 0,
             check: runtime,
+            webview_repair_pending: false,
+            webview_repair: false,
         });
 
         APP = &mut *app;
@@ -1115,7 +1139,7 @@ pub fn run() {
         // boots its browser process while the first paint runs, so the window
         // show overlaps the asynchronous controller creation instead of
         // delaying it.
-        start_engine(&mut app);
+        start_engine(&mut app, Some(runtime_dir));
         // Alice opens filling the screen (maximized), never minimized.
         ShowWindow(hwnd, SW_SHOWMAXIMIZED);
         UpdateWindow(hwnd);
@@ -5321,6 +5345,22 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, w: WPARAM, l: LPARAM) ->
                 }
                 0
             }
+            WM_APP_WEBVIEW_REPAIR => {
+                if !APP.is_null() {
+                    let app = app();
+                    app.webview_repair_pending = false;
+                    if !app.webview_repair && app.env.is_null() && app.tabs.is_empty() {
+                        app.webview_repair = true;
+                        match webview2_setup::repair_after_failure() {
+                            Some(path) => start_engine(app, Some(path)),
+                            None => fatal(
+                                "Alice could not repair WebView2.\n\nInstall it from https://developer.microsoft.com/microsoft-edge/webview2/ and start Alice again.",
+                            ),
+                        }
+                    }
+                }
+                0
+            }
             WM_APP_MENU => {
                 if !APP.is_null() && w != 0 {
                     handle_menu_command(app(), w);
@@ -9063,7 +9103,7 @@ fn ensure_loader() -> Option<PathBuf> {
     Some(path)
 }
 
-unsafe fn start_engine(app: &mut App) {
+unsafe fn start_engine(app: &mut App, runtime_dir: Option<PathBuf>) {
     let Some(loader_path) = ensure_loader() else {
         fatal("Alice could not prepare its WebView2 loader.");
         return;
@@ -9090,10 +9130,10 @@ unsafe fn start_engine(app: &mut App) {
         return;
     }
     let data = wide(&data.to_string_lossy());
-    let runtime = find_runtime();
+    let runtime = runtime_dir.or_else(find_runtime);
     if runtime.is_none() {
         fatal(
-            "Alice needs the Microsoft Edge WebView2 Runtime.\n\nInstall it from https://developer.microsoft.com/microsoft-edge/webview2/ and start Alice again.",
+            "Alice could not find the Microsoft Edge WebView2 Runtime.\n\nConnect to the internet and start Alice again.",
         );
         return;
     }
@@ -9127,19 +9167,40 @@ unsafe fn start_engine(app: &mut App) {
     boot_mark("env_call_returned");
     webview2::com_release(options as *mut c_void);
     if hr < 0 {
+        engine_start_failed(app, hr);
+    }
+}
+
+/// A runtime that looked ready but failed when the engine started is repaired
+/// once; the window thread retries the engine after the repair. A second
+/// failure is final and shows a clear message instead of looping.
+fn engine_start_failed(app: &mut App, hr: i32) {
+    log(&format!("engine start failed (0x{:08X})", hr as u32));
+    if app.webview_repair {
         fatal(&format!(
-            "Alice could not start its engine (WebView2 0x{:08X}).",
+            "Alice could not start WebView2 (0x{:08X}).\n\nInstall WebView2 from https://developer.microsoft.com/microsoft-edge/webview2/ and start Alice again.",
             hr as u32
         ));
+        return;
     }
+    if app.webview_repair_pending {
+        return;
+    }
+    app.webview_repair_pending = true;
+    unsafe { PostMessageW(app.hwnd, WM_APP_WEBVIEW_REPAIR, 0, 0) };
 }
 
 unsafe extern "system" fn env_created(app_ptr: *mut c_void, hr: i32, env: *mut c_void) {
     if hr < 0 || env.is_null() {
-        fatal(&format!(
-            "Alice could not create its browser environment (0x{:08X}).",
-            hr as u32
-        ));
+        if app_ptr.is_null() {
+            fatal(&format!(
+                "Alice could not create its browser environment (0x{:08X}).",
+                hr as u32
+            ));
+        } else {
+            let app = unsafe { &mut *(app_ptr as *mut App) };
+            engine_start_failed(app, hr);
+        }
         return;
     }
     unsafe {
