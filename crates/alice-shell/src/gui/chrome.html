@@ -43,16 +43,9 @@
   .ic[disabled] { opacity: .32; pointer-events: none; }
   .ic svg { width: 15px; height: 15px; display: block; }
   #dlBtn[hidden] { display: none; }
-  #dlBtn.active {
-    color: #aab4ff; background: rgba(124, 140, 255, .16);
-    box-shadow: 0 0 0 1px rgba(124, 140, 255, .22);
-    animation: dlpulse 1.6s ease-in-out infinite;
-  }
+  /* No fill behind the glyph while active: the accent color is the signal. */
+  #dlBtn.active { color: #aab4ff; }
   #dlBtn.active:hover { background: rgba(124, 140, 255, .25); color: #dfe3ff; }
-  @keyframes dlpulse {
-    0%, 100% { box-shadow: 0 0 0 1px rgba(124, 140, 255, .22), 0 0 0 0 rgba(124, 140, 255, .28); }
-    50% { box-shadow: 0 0 0 1px rgba(124, 140, 255, .3), 0 0 0 4px rgba(124, 140, 255, 0); }
-  }
 
   #field {
     flex: 0 1 286px; min-width: 96px; display: flex; align-items: center; height: 30px; margin: 0 3px 0 1px;
@@ -108,17 +101,17 @@
 
   #books {
     display: none; align-items: center; gap: 3px; height: 38px; padding: 0 8px; overflow: hidden; white-space: nowrap;
-    background: #131419; border-bottom: var(--hr) solid var(--bar-line); position: relative; z-index: 3;
+    background: transparent; position: relative; z-index: 3;
   }
   #books.show { display: flex; }
   .chip {
     flex: 0 0 auto; display: flex; align-items: center; gap: 6px; height: 27px; max-width: 190px; padding: 0 12px 0 5px;
-    border-radius: 999px; background: rgba(255, 255, 255, .028); border: 1px solid rgba(255, 255, 255, .055);
+    border-radius: 999px; background: transparent; border: 1px solid transparent;
     color: #d3d6e0; font-size: 12px; transition: background .16s ease, border-color .16s ease, color .16s ease, transform .12s ease;
     touch-action: none; user-select: none; -webkit-user-select: none;
   }
   .chip:hover { background: rgba(255, 255, 255, .075); border-color: rgba(255, 255, 255, .1); color: #fff; }
-  .chip .fav { flex: none; width: 17px; height: 17px; border-radius: 50%; overflow: hidden; display: grid; place-items: center; background: #262936; color: #b9c0ff; font-size: 9.5px; }
+  .chip .fav { flex: none; width: 17px; height: 17px; border-radius: 50%; overflow: hidden; display: grid; place-items: center; background: transparent; color: #b9c0ff; font-size: 9.5px; }
   .chip .fav img { width: 17px; height: 17px; object-fit: cover; display: block; }
   .chip .t { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
   .chip.drag-source { opacity: .35; }
@@ -169,9 +162,9 @@
   .dlrow:hover { background: rgba(255, 255, 255, .06); }
   .dlrow.static { cursor: default; }
   .dlrow.static:hover { background: transparent; }
-  .dlicon { flex: none; width: 28px; height: 28px; border-radius: 8px; display: grid; place-items: center; background: rgba(255, 255, 255, .055); color: #c8cdda; }
+  .dlicon { flex: none; width: 28px; height: 28px; display: grid; place-items: center; background: transparent; color: #c8cdda; }
   .dlicon svg { width: 15px; height: 15px; }
-  .dlrow.active .dlicon { background: rgba(124, 140, 255, .2); color: #aab4ff; }
+  .dlrow.active .dlicon { color: #aab4ff; }
   .dlmeta { flex: 1; min-width: 0; display: flex; flex-direction: column; gap: 2px; }
   .dlname { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; color: #dfe2ea; font-size: 12.5px; }
   .dlstatus { color: #8e93a3; font-size: 11px; }

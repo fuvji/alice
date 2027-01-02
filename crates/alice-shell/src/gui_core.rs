@@ -87,7 +87,18 @@ pub enum NavPolicy {
 }
 
 pub fn is_internal(target: &str) -> bool {
-    matches!(target, "alice:bookmarks" | "alice:downloads" | "alice:settings")
+    matches!(target, "alice:bookmarks" | "alice:settings")
+}
+
+/// True for a typed `alice:downloads` (or an old `alice:downloads?...`
+/// link): the downloads panel is the only downloads UI, so these open the
+/// panel instead of a page. Byte-wise, so multibyte text cannot panic.
+pub fn is_downloads_target(target: &str) -> bool {
+    const PREFIX: &[u8] = b"alice:downloads";
+    let bytes = target.trim().as_bytes();
+    bytes.len() >= PREFIX.len()
+        && bytes[..PREFIX.len()].eq_ignore_ascii_case(PREFIX)
+        && matches!(bytes.get(PREFIX.len()), None | Some(b'?'))
 }
 
 /// Data folder shared with the Windows app formats: settings.conf and
@@ -374,7 +385,6 @@ impl Core {
             self.downloads.remove(0);
         }
         let mut fx = Vec::new();
-        self.refresh_internal("alice:downloads", &mut fx);
         fx.push(Effect::SyncChrome);
         fx
     }
@@ -393,7 +403,6 @@ impl Core {
         }
         let mut fx = Vec::new();
         if changed {
-            self.refresh_internal("alice:downloads", &mut fx);
             fx.push(Effect::SyncChrome);
         }
         fx
@@ -412,7 +421,6 @@ impl Core {
         }
         let mut fx = Vec::new();
         if changed {
-            self.refresh_internal("alice:downloads", &mut fx);
             fx.push(Effect::SyncChrome);
         }
         fx
@@ -486,6 +494,13 @@ impl Core {
     /// Open a fresh tab and load `target` (empty for New Tab, `alice:...` for
     /// an internal page, or an address/search).
     pub fn open_tab(&mut self, target: &str, activate: bool) -> Vec<Effect> {
+        // A typed or bookmarked alice:downloads opens the one downloads
+        // panel; it never becomes a tab (the old downloads page is gone).
+        if is_downloads_target(target) {
+            self.menu_open = false;
+            self.downloads_open = true;
+            return vec![Effect::SyncChrome];
+        }
         let mut fx = Vec::new();
         self.menu_open = false;
         self.downloads_open = false;
@@ -532,6 +547,12 @@ impl Core {
             return;
         };
         let mut target = target.trim();
+        if is_downloads_target(target) {
+            self.menu_open = false;
+            self.downloads_open = true;
+            fx.push(Effect::SyncChrome);
+            return;
+        }
         // Unknown alice: pages (for example the removed alice:history) have
         // no page body; fall back to New Tab instead of an unknown scheme.
         if !is_internal(target)
@@ -914,7 +935,10 @@ impl Core {
             }
             "bookmark" => self.toggle_bookmark(fx),
             "bookmarks" => self.open_internal("alice:bookmarks", fx),
-            "downloads" => self.open_internal("alice:downloads", fx),
+            "downloads" => {
+                self.downloads_open = true;
+                fx.push(Effect::SyncChrome);
+            }
             "settings" => self.open_internal("alice:settings", fx),
             "zoom-" => self.zoom_control(-1, fx),
             "zoom0" => self.zoom_control(0, fx),
@@ -949,7 +973,11 @@ impl Core {
                     fx.push(Effect::Find(tab.id));
                 }
             }
-            "downloads" => self.open_internal("alice:downloads", fx),
+            "downloads" => {
+                self.menu_open = false;
+                self.downloads_open = true;
+                fx.push(Effect::SyncChrome);
+            }
             "bookmarks" => self.open_internal("alice:bookmarks", fx),
             "bar" => self.toggle_setting("bookmarks_bar", fx),
             "zoomin" => self.zoom_active(1, fx),
@@ -1037,12 +1065,11 @@ impl Core {
                 fx.push(Effect::SyncChrome);
             }
             ("downloads", "action", "refresh") | ("downloads", "refresh", _) => {
-                self.refresh_internal("alice:downloads", fx);
+                fx.push(Effect::SyncChrome);
             }
             ("downloads", "action", "clear") | ("downloads", "clear", _) => {
                 self.downloads.clear();
                 self.downloads_open = false;
-                self.refresh_internal("alice:downloads", fx);
                 fx.push(Effect::SyncChrome);
             }
             ("bookmarks", "delete", position) => {
@@ -1129,11 +1156,10 @@ impl Core {
                 fx.push(Effect::OpenExternal(dir.to_string_lossy().to_string()));
                 fx.push(Effect::SyncChrome);
             }
-            "refresh" => self.refresh_internal("alice:downloads", fx),
+            "refresh" => fx.push(Effect::SyncChrome),
             "clear" => {
                 self.downloads.clear();
                 self.downloads_open = false;
-                self.refresh_internal("alice:downloads", fx);
                 fx.push(Effect::SyncChrome);
             }
             _ => {
@@ -1158,7 +1184,6 @@ impl Core {
                         if self.downloads.get(index).is_some_and(|item| !item.active) {
                             self.downloads.remove(index);
                             self.downloads_open = false;
-                            self.refresh_internal("alice:downloads", fx);
                             fx.push(Effect::SyncChrome);
                         }
                     }
@@ -1180,7 +1205,6 @@ impl Core {
                         if let Some(path) = path {
                             self.downloads_open = false;
                             fx.push(Effect::OpenExternal(path));
-                            self.refresh_internal("alice:downloads", fx);
                             fx.push(Effect::SyncChrome);
                         }
                     }
@@ -1375,7 +1399,6 @@ impl Core {
     fn internal_page(&mut self, page: &str) -> String {
         match page {
             "alice:bookmarks" => self.bookmarks_page(),
-            "alice:downloads" => self.downloads_page(),
             "alice:settings" => self.settings_page(),
             _ => page_shell("Alice", "<p class=\"empty\">Unknown page.</p>"),
         }
@@ -1415,92 +1438,6 @@ impl Core {
         )
     }
 
-    fn downloads_page(&self) -> String {
-        let folder = "<button class=\"mini\" data-cmd=\"dl:folder\">Open Downloads folder</button>";
-        if !self.downloads.is_empty() {
-            let mut list = String::new();
-            for (index, item) in self.downloads.iter().enumerate().rev() {
-                let badge = if item.active {
-                    "<span class=\"dl-state active\">Downloading</span>"
-                } else if item.interrupted {
-                    "<span class=\"dl-state interrupted\">Interrupted</span>"
-                } else if !item.checked {
-                    "<span class=\"dl-state\">New</span>"
-                } else {
-                    ""
-                };
-                // A running transfer is not clickable yet, so it cannot be
-                // opened or checked before the file is complete.
-                let name = if item.active || item.interrupted {
-                    format!("<span class=\"link\">{}</span>", escape_html(&item.name))
-                } else {
-                    format!(
-                        "<button class=\"link\" data-cmd=\"dl:open:{index}\">{}</button>",
-                        escape_html(&item.name)
-                    )
-                };
-                let size = fs::metadata(&item.path).ok().map(|meta| meta.len()).unwrap_or(0);
-                let meta = if item.active {
-                    "<span class=\"dl-sub\">In progress</span>".to_string()
-                } else if item.interrupted {
-                    if size > 0 {
-                        format!("<span class=\"dl-sub\">{}</span>", human_size(size))
-                    } else {
-                        String::new()
-                    }
-                } else {
-                    format!("<span class=\"dl-sub\">Done \u{b7} {}</span>", human_size(size))
-                };
-                let bar = if item.active {
-                    "<div class=\"dlbar\"><i></i></div>"
-                } else {
-                    ""
-                };
-                let mut actions = String::new();
-                if !item.active {
-                    if item.interrupted && size == 0 {
-                        // No partial file to show.
-                    } else if std::path::Path::new(&item.path).is_file() {
-                        actions.push_str(&format!(
-                            "<button class=\"mini\" data-cmd=\"dl:reveal:{index}\">Show in folder</button>"
-                        ));
-                    }
-                    actions.push_str(&format!(
-                        "<button class=\"mini\" data-cmd=\"dl:dismiss:{index}\">Dismiss</button>"
-                    ));
-                }
-                list.push_str(&format!(
-                    "<div class=\"item dl-item\"><div class=\"dlmain\">{name}{badge}{meta}<span class=\"u\">{}</span>{bar}</div><div class=\"dlacts\">{actions}</div></div>",
-                    escape_html(&item.path),
-                ));
-            }
-            let clear = "<button class=\"mini\" data-cmd=\"dl:clear\">Clear list</button>";
-            return page_shell(
-                "Downloads",
-                &format!("<div class=\"list\">{list}</div><div class=\"actions\">{folder}{clear}</div>"),
-            );
-        }
-        let files = recent_downloads(&download_dir());
-        if files.is_empty() {
-            return page_shell(
-                "Downloads",
-                &format!("<div class=\"empty\">No downloads yet.</div><div class=\"actions\">{folder}</div>"),
-            );
-        }
-        let mut list = String::new();
-        for file in &files {
-            list.push_str(&format!(
-                "<div class=\"item\"><span class=\"link\">{}</span><span class=\"u\">{}</span></div>",
-                escape_html(&file.name),
-                escape_html(&file.path),
-            ));
-        }
-        page_shell(
-            "Downloads",
-            &format!("<div class=\"list\">{list}</div><div class=\"actions\">{folder}</div>"),
-        )
-    }
-
     fn settings_page(&self) -> String {
         let stats = self.session.filter_stats();
         let counters = self.session.stats();
@@ -1532,66 +1469,6 @@ impl Core {
     }
 }
 
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub struct RecentFile {
-    pub name: String,
-    pub path: String,
-}
-
-/// Short human-readable file size (B, KB, MB, GB, TB).
-pub fn human_size(bytes: u64) -> String {
-    const UNITS: [&str; 5] = ["B", "KB", "MB", "GB", "TB"];
-    if bytes < 1024 {
-        return format!("{bytes} B");
-    }
-    let mut value = bytes as f64;
-    let mut unit = 0usize;
-    while value >= 1024.0 && unit + 1 < UNITS.len() {
-        value /= 1024.0;
-        unit += 1;
-    }
-    if value >= 100.0 {
-        format!("{value:.0} {}", UNITS[unit])
-    } else {
-        format!("{value:.1} {}", UNITS[unit])
-    }
-}
-
-/// Newest files in the downloads folder, capped at 30.
-pub fn recent_downloads(dir: &Path) -> Vec<RecentFile> {
-    let Ok(entries) = fs::read_dir(dir) else {
-        return Vec::new();
-    };
-    let mut files: Vec<(u64, RecentFile)> = Vec::new();
-    for entry in entries.flatten() {
-        let path = entry.path();
-        if !path.is_file() {
-            continue;
-        }
-        let name = entry.file_name().to_string_lossy().to_string();
-        if name.starts_with('.') {
-            continue;
-        }
-        let modified = entry
-            .metadata()
-            .and_then(|meta| meta.modified())
-            .ok()
-            .and_then(|time| time.duration_since(std::time::UNIX_EPOCH).ok())
-            .map(|duration| duration.as_secs())
-            .unwrap_or(0);
-        files.push((
-            modified,
-            RecentFile {
-                name,
-                path: path.to_string_lossy().to_string(),
-            },
-        ));
-    }
-    files.sort_by(|a, b| b.0.cmp(&a.0).then_with(|| a.1.name.cmp(&b.1.name)));
-    files.truncate(30);
-    files.into_iter().map(|(_, file)| file).collect()
-}
-
 fn load_state(dir: &Path) -> (Settings, bool, f64, Vec<Bookmark>) {
     let settings_text = fs::read_to_string(dir.join("settings.conf")).unwrap_or_default();
     let (settings, bookmarks_bar) = parse_settings(&settings_text);
@@ -1609,7 +1486,6 @@ pub fn is_web(url: &str) -> bool {
 fn internal_title(page: &str) -> &'static str {
     match page {
         "alice:bookmarks" => "Bookmarks",
-        "alice:downloads" => "Downloads",
         "alice:settings" => "Settings",
         _ => "Alice",
     }
@@ -2005,15 +1881,12 @@ button{{font:inherit;color:inherit;background:none;border:0;text-align:left;curs
 .item .link:hover{{color:#fff;text-decoration:underline;text-underline-offset:3px}}
 .item .u{{display:block;color:#9aa0b0;font-size:12px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;max-width:55%}}
 .item .mini{{flex:none;padding:6px 14px}}
-.dl-state{{flex:none;font-size:11px;letter-spacing:.04em;border-radius:999px;padding:3px 10px;border:1px solid rgba(154,164,255,.28);color:#c7cdff;background:rgba(124,140,255,.12)}}
-.dl-state.active{{color:#fff;background:rgba(124,140,255,.85);border-color:rgba(124,140,255,.95)}}.dl-state.interrupted{{color:#ffd0c4;border-color:rgba(255,154,128,.32);background:rgba(255,120,96,.12)}}
-.dl-item{{align-items:flex-start;gap:12px}}.dlmain{{flex:1;min-width:0;display:flex;flex-direction:column;gap:4px}}.dlacts{{display:flex;gap:6px;flex:none;flex-wrap:wrap;justify-content:flex-end}}.dlmain .link{{flex:none;width:auto;max-width:100%}}.dlmain .u{{max-width:100%}}.dl-sub{{color:#b8bcc9;font-size:12px;font-variant-numeric:tabular-nums}}.dlbar{{position:relative;height:4px;border-radius:999px;background:rgba(255,255,255,.08);overflow:hidden;margin-top:4px}}.dlbar i{{position:absolute;left:0;top:0;bottom:0;width:32%;border-radius:999px;background:#7c8cff;animation:dlslide 1.3s ease-in-out infinite alternate}}@keyframes dlslide{{from{{left:0}}to{{left:68%}}}}
 .editform{{display:flex;flex-wrap:wrap;gap:8px;align-items:center;padding:12px 16px;border-bottom:1px solid rgba(255,255,255,.055);background:rgba(255,255,255,.02)}}
 .editform[hidden]{{display:none}}
 .editform input{{font:inherit;font-size:13px;color:#f4f5f8;background:rgba(255,255,255,.05);border:1px solid rgba(255,255,255,.12);border-radius:999px;padding:7px 12px;min-width:0;flex:1 1 160px}}
 .editform input:focus{{outline:2px solid #9aa4ff;outline-offset:1px}}
 @media (max-width:560px){{.stats{{grid-template-columns:1fr 1fr}}}}
-@media (prefers-reduced-motion:reduce){{*{{transition:none!important;animation:none!important}}.dlbar i{{animation:none!important;left:0!important;width:100%!important;opacity:.4}}}}
+@media (prefers-reduced-motion:reduce){{*{{transition:none!important;animation:none!important}}}}
 </style></head><body><main><div class="brand"><span>{mark}</span><span class="name">Alice</span></div><h1>{title}</h1>{body}</main>
 <script>
 document.addEventListener('click',function(e){{
@@ -2181,16 +2054,18 @@ mod tests {
     fn download_and_settings_commands_return_expected_effects() {
         let (mut core, dir) = temp_core("commands");
         core.new_window_page();
+        // The menu Downloads row opens the one panel, never a page or tab.
+        let tabs_before = core.tabs.len();
         let fx = core.handle("item:downloads");
-        let html = fx
-            .iter()
-            .find_map(|effect| match effect {
-                Effect::LoadHtml(_, html) => Some(html.clone()),
-                _ => None,
-            })
-            .expect("downloads page");
-        assert!(html.contains("Open Downloads folder"));
-        assert!(html.contains("Downloads"));
+        assert!(core.downloads_open);
+        assert_eq!(core.tabs.len(), tabs_before);
+        assert!(!fx.iter().any(|effect| matches!(effect, Effect::LoadHtml(_, _))));
+        assert!(fx.contains(&Effect::SyncChrome));
+        // A typed alice:downloads does the same and leaves the tab alone.
+        let fx = core.handle("address:alice:downloads");
+        assert!(core.downloads_open);
+        assert_eq!(core.tabs.len(), tabs_before);
+        assert!(!fx.iter().any(|effect| matches!(effect, Effect::LoadHtml(_, _))));
         let fx = core.handle("dl:folder");
         assert!(matches!(fx.first(), Some(Effect::OpenExternal(_))));
         let fx = core.handle("item:settings");
@@ -2495,10 +2370,12 @@ mod tests {
         let _ = core.handle("item:downloads");
         let file = dir.join("report.pdf");
         let fx = core.record_download(&file);
-        assert!(fx.iter().any(|effect| matches!(effect, Effect::LoadHtml(_, html) if html.contains("report.pdf") && html.contains("Clear list"))));
+        assert!(fx.contains(&Effect::SyncChrome));
+        assert!(core.chrome_json().contains("\"name\":\"report.pdf\""));
+        assert!(!fx.iter().any(|effect| matches!(effect, Effect::LoadHtml(_, _))));
         let fx = core.handle("dl:clear");
         assert!(core.downloads.is_empty());
-        assert!(fx.iter().any(|effect| matches!(effect, Effect::LoadHtml(_, html) if !html.contains("Clear list"))));
+        assert!(fx.contains(&Effect::SyncChrome));
         let _ = fs::remove_dir_all(&dir);
     }
 
@@ -2566,7 +2443,7 @@ mod tests {
         assert!(fx.contains(&Effect::SyncChrome));
         assert!(core.downloads[0].interrupted && !core.downloads[0].active);
         assert!(core.chrome_json().contains("\"status\":\"interrupted\""));
-        assert!(core.downloads_page().contains("dl-state interrupted"));
+        assert!(!is_internal("alice:downloads") && is_downloads_target("alice:downloads?open=1"));
         let fx = core.handle("dl:clear");
         assert!(!core.downloads_open);
         assert!(fx.contains(&Effect::SyncChrome));

@@ -118,6 +118,9 @@ const DOWNLOAD_STALL_MS: u64 = 4_000;
 /// Fallback completion delay after all expected bytes arrived while WebView2
 /// still reports IN_PROGRESS without a StateChanged event.
 const DOWNLOAD_COMPLETE_FALLBACK_MS: u64 = 600;
+/// Session download list cap: oldest finished entries leave first, so the
+/// per-paint and per-tick scans stay bounded however long the session runs.
+const MAX_DOWNLOADS: usize = 64;
 const LOAD_TICK_MS: u32 = 16;
 const LOAD_FADE_MS: u64 = 220;
 const FAST_TICK_MS: u32 = 250;
@@ -608,6 +611,13 @@ struct App {
     /// Address bar press that may become a drag selection: start x, start y
     /// and the anchor character index under the press.
     edit_press: Option<(i32, i32, i32)>,
+    /// The address bar had focus when the window was deactivated (Alt-Tab,
+    /// taskbar, another app). Activation returns focus to it instead of the
+    /// page, so an address that was being typed is still there to edit.
+    edit_was_focused: bool,
+    /// `WM_MOUSELEAVE` tracking is armed; re-arming it on every mouse move
+    /// is a wasted call while the pointer stays inside.
+    mouse_tracked: bool,
     /// Loaded site icons (bookmark bar and tabs) keyed by host.
     favicons: HashMap<String, HICON>,
     /// Popup that just closed itself because another window was activated:
@@ -1054,6 +1064,8 @@ pub fn run() {
             update_status: String::new(),
             loader: Loader::default(),
             edit_press: None,
+            edit_was_focused: false,
+            mouse_tracked: false,
             menu: None,
             downloads_panel: None,
             hid_chooser: None,
@@ -1469,14 +1481,27 @@ fn purge_caches_until_released(max_ms: u64) -> usize {
 }
 
 
+/// `ALICE_TRACE` is read once per process: `log()` runs on engine callbacks
+/// and env lookups allocate, so the flag is cached after the first read.
+fn trace_env() -> bool {
+    static TRACE: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *TRACE.get_or_init(|| std::env::var_os("ALICE_TRACE").is_some())
+}
+
+/// `ALICE_NO_REST` likewise, read by the idle governor every tick.
+fn no_rest_env() -> bool {
+    static NO_REST: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *NO_REST.get_or_init(|| std::env::var_os("ALICE_NO_REST").is_some())
+}
+
 fn reset_log() {
-    if std::env::var_os("ALICE_TRACE").is_none() {
-        let _ = fs::remove_file(app_dir().join("app.log"));
-    }
+    // A traced run starts from an empty log, so app.log stays bounded to
+    // one session instead of growing across launches forever.
+    let _ = fs::remove_file(app_dir().join("app.log"));
 }
 
 fn log(line: &str) {
-    if std::env::var_os("ALICE_TRACE").is_none() {
+    if !trace_env() {
         return;
     }
     let dir = app_dir();
@@ -1494,7 +1519,7 @@ fn log(line: &str) {
 /// window and first tab start, then writes them to app.log before the first
 /// "tab 1 ready" line so measurements can see the time spent in each stage.
 fn boot_mark(label: &'static str) {
-    if BOOT_FLUSHED.load(Ordering::Relaxed) || std::env::var_os("ALICE_TRACE").is_none() {
+    if BOOT_FLUSHED.load(Ordering::Relaxed) || !trace_env() {
         return;
     }
     let start = BOOT_START.get_or_init(Instant::now);
@@ -1504,7 +1529,7 @@ fn boot_mark(label: &'static str) {
 }
 
 fn boot_flush() {
-    if std::env::var_os("ALICE_TRACE").is_none() {
+    if !trace_env() {
         return;
     }
     let Some(marks) = BOOT_MARKS.get() else {
@@ -1816,10 +1841,16 @@ fn active_page(app: &App) -> Option<(String, String)> {
 }
 
 fn page_is_bookmarked(app: &App) -> bool {
-    let Some((url, _)) = active_page(app) else {
+    // Paint-rate check: compare the stored URL directly instead of parsing
+    // it and cloning the page (and title) on every repaint.
+    let Some(index) = active_index(app) else {
         return false;
     };
-    app.bookmarks.iter().any(|bookmark| bookmark.url == url)
+    let url = &app.tabs[index].url;
+    if !url.starts_with("http://") && !url.starts_with("https://") {
+        return false;
+    }
+    app.bookmarks.iter().any(|bookmark| bookmark.url == *url)
 }
 
 unsafe fn update_star(app: &App) {
@@ -2357,6 +2388,7 @@ fn download_status_short(entry: &DownloadEntry, now: u64) -> String {
 
 /// Combined progress of active downloads for the toolbar button. `None`
 /// means at least one transfer has no known total (indeterminate bar).
+#[cfg(test)]
 fn download_overall_progress(downloads: &[DownloadEntry]) -> (Option<f32>, bool) {
     let active: Vec<&DownloadEntry> = downloads.iter().filter(|entry| entry.active).collect();
     if active.is_empty() {
@@ -2447,9 +2479,11 @@ fn log_download_milestone(entry: &mut DownloadEntry, now: u64) {
 
 fn downloads_need_live_tick(app: &App) -> bool {
     // The toolbar button shows a live progress strip whenever a transfer is
-    // running, so the 10 Hz ticker runs only while at least one is active. It
-    // stops as soon as the last transfer ends.
-    downloads_active(app)
+    // running, so the 10 Hz ticker runs only while at least one transfer is
+    // actively moving bytes. A paused transfer reports no progress, so it
+    // does not hold the ticker (or its full repaints) alive forever; resume
+    // and engine progress events re-enter through the usual paths.
+    app.downloads.iter().any(|entry| entry.active && !entry.paused)
 }
 
 /// Run the 10 Hz downloads ticker only while a transfer is active. No
@@ -2494,6 +2528,7 @@ unsafe fn on_download_state(app: &mut App, id: usize, operation: *mut c_void, st
     let mut interrupt_label = "Interrupted";
     let open_types = &app.open_types;
     let mut auto_open: Option<(usize, bool)> = None;
+    let mut refused_name: Option<String> = None;
     if let Some(entry) = app.downloads.iter_mut().find(|entry| entry.id == id) {
         let was_active = entry.active;
         let was_interrupted = entry.interrupted;
@@ -2557,15 +2592,21 @@ unsafe fn on_download_state(app: &mut App, id: usize, operation: *mut c_void, st
                     entry.received = entry.total;
                 }
                 // Open when done (per download) or Always open files of this
-                // type (saved list); dangerous types never auto-open.
-                if was_active {
+                // type (saved list). The per-download toggle is the user's
+                // explicit choice for this file, so it opens whatever the
+                // type is; the saved type list stays refused for dangerous
+                // types, and that refusal is logged instead of silent.
+                if was_active && entry.open_when_done {
+                    auto_open = Some((id, false));
+                } else if was_active {
                     let ext = download_extension(&entry.name);
                     let by_type = ext
                         .as_ref()
                         .map_or(false, |ext| open_types.iter().any(|known| known == ext));
-                    let allowed = always_open_allowed(&entry.name);
-                    if allowed && (entry.open_when_done || by_type) {
-                        auto_open = Some((id, by_type && !entry.open_when_done));
+                    if by_type && always_open_allowed(&entry.name) {
+                        auto_open = Some((id, true));
+                    } else if by_type {
+                        refused_name = Some(entry.name.clone());
                     }
                 }
             }
@@ -2599,6 +2640,9 @@ unsafe fn on_download_state(app: &mut App, id: usize, operation: *mut c_void, st
             }
         }
     }
+    if let Some(name) = &refused_name {
+        log(&format!("download auto-open refused · {name} · dangerous type"));
+    }
     if retire != 0 {
         app.retired_ops.push(retire);
     }
@@ -2606,6 +2650,7 @@ unsafe fn on_download_state(app: &mut App, id: usize, operation: *mut c_void, st
         app.auto_open.push((id, by_type));
         PostMessageW(app.hwnd, WM_APP_DOWNLOAD_OPEN, 0, 0);
     }
+    prune_old_downloads(app);
     if !app.retired_ops.is_empty() && !app.download_tick_posted {
         // Release retired operations just outside the engine callback.
         app.download_tick_posted = true;
@@ -2658,7 +2703,9 @@ unsafe fn on_download_progress(app: &mut App, id: usize, operation: *mut c_void)
         download_apply_bytes(entry, bytes, total, now);
         log_download_milestone(entry, now);
     }
-    if !app.download_tick_posted {
+    // While the 10 Hz timer runs it repaints on its own; a progress event
+    // between ticks would only duplicate that repaint.
+    if !app.download_tick_posted && !app.download_timer_on {
         app.download_tick_posted = true;
         PostMessageW(app.hwnd, WM_APP_DOWNLOAD_TICK, 0, 0);
     }
@@ -2771,9 +2818,10 @@ fn shell_execute_params(verb: &str, target: &str, params: &str) -> bool {
     result as isize > 32
 }
 
-/// Open a folder or file with the system handler.
-fn shell_open(path: &str) {
-    let _ = shell_execute("open", path);
+/// Open a folder or file with the system handler. True when the handler
+/// actually started, so callers never mark a file opened when nothing ran.
+fn shell_open(path: &str) -> bool {
+    shell_execute("open", path)
 }
 
 /// Start the app registered for an external URI scheme (the Roblox launcher
@@ -2852,6 +2900,27 @@ unsafe fn clear_downloads(app: &mut App) {
     refresh_download_ui(app);
 }
 
+/// Drop the oldest finished entries past `MAX_DOWNLOADS`. Their COM
+/// operations join `retired_ops` (drained outside engine callbacks);
+/// active transfers are never pruned.
+fn prune_old_downloads(app: &mut App) {
+    while app.downloads.len() > MAX_DOWNLOADS {
+        // Queued auto-opens keep their entry until the file has opened.
+        let queued: Vec<usize> = app.auto_open.iter().map(|(id, _)| *id).collect();
+        let Some(index) = app
+            .downloads
+            .iter()
+            .position(|entry| !entry.active && !queued.contains(&entry.id))
+        else {
+            break;
+        };
+        let entry = app.downloads.remove(index);
+        if entry.operation != 0 {
+            app.retired_ops.push(entry.operation);
+        }
+    }
+}
+
 /// Remove one finished, interrupted or canceled entry from the list.
 unsafe fn dismiss_download(app: &mut App, id: usize) {
     let removed = app
@@ -2888,10 +2957,16 @@ unsafe fn open_download_entry(app: &mut App, id: usize) -> bool {
         open_download_folder();
         return false;
     }
+    if !shell_open(&path) {
+        // No handler started: stay unchecked so the toolbar button keeps
+        // the finished download visible instead of hiding a file that
+        // never opened.
+        log(&format!("download open failed · {name} · {path}"));
+        return false;
+    }
     if let Some(entry) = app.downloads.iter_mut().find(|entry| entry.id == id) {
         entry.checked = true;
     }
-    shell_open(&path);
     log(&format!("download checked · {name} · {path}"));
     if !checked {
         log_download_icon(app, "checked");
@@ -3070,7 +3145,9 @@ unsafe fn handle_auto_open(app: &mut App) {
         let Some((name, ext)) = app
             .downloads
             .iter()
-            .find(|entry| entry.id == id && !entry.active && !entry.interrupted)
+            .find(|entry| {
+                entry.id == id && !entry.active && !entry.interrupted && !entry.checked
+            })
             .map(|entry| (entry.name.clone(), download_extension(&entry.name)))
         else {
             continue;
@@ -3183,25 +3260,20 @@ fn bookmark_chip_width_for(label_width: i32, has_icon: bool, dpi: u32) -> i32 {
     (metrics.text_left + label_width + metrics.text_right + sc(dpi, 1)).min(sc(dpi, 208))
 }
 
-/// Measured pixel width of a bookmark label with the chrome font.
-unsafe fn bookmark_text_width(app: &App, label: &str) -> i32 {
+/// Measured pixel width of a bookmark label with the chrome font, on an
+/// already-selected DC shared by the whole `book_hits` pass.
+unsafe fn bookmark_text_width(app: &App, dc: HDC, label: &str) -> i32 {
     if label.is_empty() {
         return 0;
     }
     unsafe {
-        let dc = GetDC(app.hwnd);
         if dc.is_null() {
             return label.chars().count() as i32 * scaled(app, 7);
         }
-        let old = SelectObject(dc, app.font_ui as *mut c_void);
         let text = wide(label);
         let mut size = SIZE { cx: 0, cy: 0 };
         let length = label.encode_utf16().count() as i32;
         let measured = GetTextExtentPoint32W(dc, text.as_ptr(), length, &mut size);
-        if !old.is_null() {
-            SelectObject(dc, old);
-        }
-        ReleaseDC(app.hwnd, dc);
         if measured != 0 {
             size.cx.max(1)
         } else {
@@ -3217,9 +3289,16 @@ fn book_hits(app: &App, width: i32) -> Vec<BookHit> {
     let bottom = top + scaled(app, BOOKS - 4);
     let mut hits = Vec::with_capacity(app.bookmarks.len());
     let mut x = pad;
+    // One DC for the whole row instead of a GetDC/ReleaseDC per bookmark.
+    let dc = unsafe { GetDC(app.hwnd) };
+    let old_font = if dc.is_null() {
+        ptr::null_mut()
+    } else {
+        unsafe { SelectObject(dc, app.font_ui as *mut c_void) }
+    };
     for (index, bookmark) in app.bookmarks.iter().take(bookmark_ui::SHOWN_BOOKMARKS).enumerate() {
         let label = bookmark.title.trim();
-        let text_width = unsafe { bookmark_text_width(app, label) };
+        let text_width = unsafe { bookmark_text_width(app, dc, label) };
         let host = bookmark_ui::url_host(&bookmark.url);
         let has_icon = app
             .favicons
@@ -3239,6 +3318,14 @@ fn book_hits(app: &App, width: i32) -> Vec<BookHit> {
             },
         });
         x += item_width + gap;
+    }
+    if !dc.is_null() {
+        unsafe {
+            if !old_font.is_null() {
+                SelectObject(dc, old_font);
+            }
+            ReleaseDC(app.hwnd, dc);
+        }
     }
     hits
 }
@@ -4298,74 +4385,6 @@ unsafe fn paint(hwnd: HWND) {
     EndPaint(hwnd, &paint);
 }
 
-/// Draw a thin rounded progress track with real progress. An active transfer
-/// with no total gets a moving segment (never a frozen fixed fill); paused
-/// fills turn neutral and failed fills turn warm.
-unsafe fn paint_download_bar(
-    dc: HDC,
-    track: &RECT,
-    percent: Option<f32>,
-    active: bool,
-    paused: bool,
-    failed: bool,
-    now: u64,
-    track_brush: HBRUSH,
-) {
-    let height = (track.bottom - track.top).max(2);
-    let radius = (height / 2).max(1);
-    if !icons::fill_round_aa(dc, track, BUTTON_BG, radius as f32) {
-        fill_round(dc, track, track_brush, radius);
-    }
-    let span = track.right - track.left;
-    if span <= 2 {
-        return;
-    }
-    let color = if failed {
-        WARN
-    } else if paused {
-        TEXT_DIM
-    } else {
-        ACCENT
-    };
-    let fill_rect = if let Some(progress) = percent {
-        let frac = progress.clamp(0.0, 1.0);
-        let width = if failed { (span as f32 * frac) as i32 } else { (span as f32 * frac).max(if frac > 0.0 { 1.0 } else { 0.0 }) as i32 };
-        if width <= 0 {
-            None
-        } else {
-            Some(RECT {
-                left: track.left,
-                top: track.top,
-                right: track.left + width.min(span),
-                bottom: track.bottom,
-            })
-        }
-    } else if active && !paused {
-        let phase = (now % 1400) as f32 / 1400.0;
-        let bounce = 1.0 - (2.0 * phase - 1.0).abs();
-        let segment = ((span as f32) * 0.32).max(4.0).min(span as f32);
-        let travel = (span as f32 - segment).max(0.0);
-        let left = track.left + (travel * bounce) as i32;
-        Some(RECT {
-            left,
-            top: track.top,
-            right: left + segment as i32,
-            bottom: track.bottom,
-        })
-    } else {
-        None
-    };
-    if let Some(rect) = fill_rect {
-        let brush = unsafe { CreateSolidBrush(color) };
-        if !icons::fill_round_aa(dc, &rect, color, radius as f32) {
-            fill_round(dc, &rect, brush, radius);
-        }
-        unsafe {
-            DeleteObject(brush as *mut c_void);
-        }
-    }
-}
-
 unsafe fn paint_chrome(app: &mut App, dc: HDC) {
     let mut client: RECT = std::mem::zeroed();
     GetClientRect(app.hwnd, &mut client);
@@ -4451,12 +4470,10 @@ unsafe fn paint_chrome(app: &mut App, dc: HDC) {
         let pressed = app.pressed == Some(tool);
         let hot = enabled && (app.hover == Some(tool) || pressed);
         let accent = tool == Tool::Download && download_active;
+        // No fill behind the glyph at rest, active download included: the
+        // accent glyph carries the state. Progress lives only in the panel.
         let fill = if hot {
             Some(if pressed { BUTTON_PRESS } else { BUTTON_HOT })
-        } else if accent {
-            // Active downloads get a soft accent wash plus the accent glyph, so
-            // the button reads as "working" without hiding when the pointer leaves.
-            Some(ACCENT_SOFT)
         } else {
             None
         };
@@ -4477,26 +4494,6 @@ unsafe fn paint_chrome(app: &mut App, dc: HDC) {
             ICON_TEXT
         };
         icons::draw(dc, icon, &centered_rect(&rect, icon_size), color);
-        if tool == Tool::Download && download_active {
-            let (percent, all_paused) = download_overall_progress(&app.downloads);
-            let now = GetTickCount64();
-            let track = RECT {
-                left: rect.left + scaled(app, 5),
-                top: rect.bottom - scaled(app, 4),
-                right: rect.right - scaled(app, 5),
-                bottom: rect.bottom - scaled(app, 2),
-            };
-            paint_download_bar(
-                dc,
-                &track,
-                percent,
-                true,
-                all_paused,
-                false,
-                now,
-                app.brush_button,
-            );
-        }
     }
 
     let active = active_id(app);
@@ -4928,16 +4925,31 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, w: WPARAM, l: LPARAM) ->
                     // changes cannot bounce Alice in and out of rest.
                     let app = app();
                     let activated = (w & 0xffff) != 0;
-                    let was_resting = app.resting;
                     idle_tick(app);
-                    // Coming back from rest: put focus into the resumed page,
-                    // unless the user was typing in the address bar.
-                    if activated
-                        && was_resting
-                        && GetFocus() != app.edit
-                        && active_index(app).is_some_and(|index| !app.tabs[index].url.is_empty())
-                    {
-                        focus_page(app);
+                    // Every return to the window (Alt-Tab, taskbar, another
+                    // app closing) puts the keyboard straight into the active
+                    // page, so typing and scrolling work at once with no
+                    // priming click. The address bar keeps focus when it was
+                    // in use, and an open popup keeps its own.
+                    let floating = app.menu.is_some()
+                        || app.downloads_panel.is_some()
+                        || app.context_menu.is_some()
+                        || app.hid_chooser.is_some();
+                    if !activated {
+                        if !floating && (app.edit_focused || GetFocus() == app.edit) {
+                            app.edit_was_focused = true;
+                        }
+                    } else if !floating {
+                        if app.edit_was_focused && !app.edit.is_null() && GetFocus() != app.edit {
+                            app.edit_was_focused = false;
+                            SetFocus(app.edit);
+                        } else if GetFocus() != app.edit
+                            && active_index(app)
+                                .is_some_and(|index| !app.tabs[index].url.is_empty())
+                        {
+                            app.edit_was_focused = false;
+                            focus_page(app);
+                        }
                     }
                 }
                 result
@@ -5153,19 +5165,23 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, w: WPARAM, l: LPARAM) ->
                         app.hover_bookmark = hover_bookmark;
                         InvalidateRect(app.hwnd, ptr::null(), 0);
                     }
-                    let mut track = TRACKMOUSEEVENT {
-                        cb_size: std::mem::size_of::<TRACKMOUSEEVENT>() as u32,
-                        flags: TME_LEAVE,
-                        hwnd: hwnd,
-                        hover_time: 0,
-                    };
-                    TrackMouseEvent(&mut track);
+                    if !app.mouse_tracked {
+                        app.mouse_tracked = true;
+                        let mut track = TRACKMOUSEEVENT {
+                            cb_size: std::mem::size_of::<TRACKMOUSEEVENT>() as u32,
+                            flags: TME_LEAVE,
+                            hwnd: hwnd,
+                            hover_time: 0,
+                        };
+                        TrackMouseEvent(&mut track);
+                    }
                 }
                 0
             }
             WM_MOUSELEAVE => {
                 if !APP.is_null() {
                     let app = app();
+                    app.mouse_tracked = false;
                     if app.hover.is_some()
                         || app.hover_zoom.is_some()
                         || app.hover_tab.is_some()
@@ -5953,13 +5969,23 @@ unsafe extern "system" fn on_media_result(
 /// exposed by the WebView2 Frame API and are not probed. Tabs without a
 /// document, internal pages and suspended views are skipped.
 unsafe fn probe_all_tabs(app: &mut App, now: u64) {
+    for index in 0..app.tabs.len() {
+        probe_one_tab(app, index, now);
+    }
+}
+
+/// Probe one tab: its top page and every tracked iframe.
+unsafe fn probe_one_tab(app: &mut App, index: usize, now: u64) {
+    if index >= app.tabs.len() {
+        return;
+    }
     app.media_probe_last = now;
     let app_ptr = app as *mut App as *mut c_void;
-    for index in 0..app.tabs.len() {
+    {
         let (tag, generation, frame2s, top_hr) = {
             let tab = &mut app.tabs[index];
             if !tab_is_probeable(tab) {
-                continue;
+                return;
             }
             tab.media_probe_gen = tab.media_probe_gen.wrapping_add(1);
             let generation = tab.media_probe_gen;
@@ -6080,8 +6106,11 @@ unsafe fn activate_tab(app: &mut App, id: usize) {
         }
     }
     // A newly hidden tab may already hold a call; refresh camera/microphone
-    // state now so it is protected before its grace period ends.
-    probe_all_tabs(app, now);
+    // state for that tab now so it is protected before its grace period
+    // ends. Other hidden tabs were probed when they hid.
+    if previous != index {
+        probe_one_tab(app, previous, now);
+    }
     InvalidateRect(app.hwnd, ptr::null(), 1);
 }
 
@@ -7048,12 +7077,6 @@ unsafe fn webview_window_belongs(fg: HWND) -> bool {
 ///   resumes the active tab in place as soon as input or activation returns.
 unsafe fn idle_tick(app: &mut App) {
     let now = GetTickCount64();
-    // A WebHID chooser is a native dialog owned by Alice. Take it over with
-    // the Alice-styled overlay as soon as it appears; the short retry timer
-    // covers a dialog whose window exists before its title is set.
-    if app.hid_chooser.is_none() && hid_chooser::poll(app) {
-        SetTimer(app.hwnd, hid_chooser::TIMER_HID, hid_chooser::TITLE_WAIT_MS, ptr::null_mut());
-    }
     let minimized = IsIconic(app.hwnd) != 0;
     // The main menu popup and WebView2 dialogs are part of Alice. WebView2's
     // WebHID, WebUSB and WebSerial device choosers are separate windows owned
@@ -7072,11 +7095,21 @@ unsafe fn idle_tick(app: &mut App) {
         || app.menu.is_some()
         || app.downloads_panel.is_some()
         || app.hid_chooser.is_some();
+    // A WebHID chooser is a native dialog owned by Alice. Take it over with
+    // the Alice-styled overlay as soon as it appears; the short retry timer
+    // covers a dialog whose window exists before its title is set. Polling
+    // enumerates every top-level window, so only look while Alice (or a
+    // dialog of hers) is in front instead of on every tick forever.
+    if app.hid_chooser.is_none()
+        && (fg == app.hwnd || owned_dialog)
+        && hid_chooser::poll(app)
+    {
+        SetTimer(app.hwnd, hid_chooser::TIMER_HID, hid_chooser::TITLE_WAIT_MS, ptr::null_mut());
+    }
     // Isolated check runs and unattended proof scripts hold a foreground-like
     // state so an unfocused test window does not enter full rest before the
     // check can observe its fixtures.
-    let hold_awake = app.check.is_idle()
-        || std::env::var_os("ALICE_NO_REST").is_some();
+    let hold_awake = app.check.is_idle() || no_rest_env();
     let background = !hold_awake && is_background(minimized, foreground);
     let threshold = if hold_awake {
         SLEEP_FOREGROUND_MS
@@ -8254,9 +8287,18 @@ unsafe fn handle_image_saved(app: &mut App, raw: usize) {
     entry.ended_at = now;
     entry.uri = source_url;
     app.downloads.push(entry);
+    prune_old_downloads(app);
+    drain_retired_download_ops(app);
     if ok {
         log(&format!("download · {name} · {path}"));
         log_download_icon(app, "complete");
+        // A saved type opens image saves too, on the same safe-type rule.
+        let by_type = download_extension(&name)
+            .map_or(false, |ext| app.open_types.iter().any(|known| *known == ext));
+        if by_type && always_open_allowed(&name) {
+            app.auto_open.push((id, true));
+            PostMessageW(app.hwnd, WM_APP_DOWNLOAD_OPEN, 0, 0);
+        }
     } else {
         log(&format!("download interrupted · {name}"));
         log_download_icon(app, "interrupted");
@@ -8368,23 +8410,27 @@ unsafe extern "system" fn edit_proc(hwnd: HWND, msg: u32, w: WPARAM, l: LPARAM) 
         {
             wake_rest(app());
         }
-        // A single click in the address bar selects the whole address at
-        // once. Holding the button and dragging then trims the selection
-        // from the clicked character, as in every other browser.
+        // A click that brings focus to the address bar selects the whole
+        // address at once (as Ctrl+L does); dragging then trims the
+        // selection from the clicked character. A click while the bar is
+        // already focused places the caret at the clicked character instead,
+        // so a specific line can be edited; dragging selects from there.
         if msg == WM_LBUTTONDOWN && !APP.is_null() {
             let x = (l as u32 & 0xffff) as i16 as i32;
             let y = ((l as u32 >> 16) & 0xffff) as i16 as i32;
-            if GetFocus() != hwnd {
-                SetFocus(hwnd);
-            }
-            SendMessageW(hwnd, EM_SETSEL, 0, -1);
-            let len = get_text(hwnd).encode_utf16().count() as i32;
+            let len = GetWindowTextLengthW(hwnd);
             let hit = SendMessageW(hwnd, EM_CHARFROMPOS, 0, l) as i32;
             let anchor = if hit < 0 {
                 0
             } else {
                 (hit & 0xffff).clamp(0, len)
             };
+            if GetFocus() != hwnd {
+                SetFocus(hwnd);
+                SendMessageW(hwnd, EM_SETSEL, 0, -1);
+            } else {
+                SendMessageW(hwnd, EM_SETSEL, anchor as usize, anchor as isize);
+            }
             app().edit_press = Some((x, y, anchor));
             SetCapture(hwnd);
             return 0;
@@ -8395,7 +8441,7 @@ unsafe extern "system" fn edit_proc(hwnd: HWND, msg: u32, w: WPARAM, l: LPARAM) 
                     let x = (l as u32 & 0xffff) as i16 as i32;
                     let y = ((l as u32 >> 16) & 0xffff) as i16 as i32;
                     if (x - start_x).abs() >= 3 || (y - start_y).abs() >= 3 {
-                        let len = get_text(hwnd).encode_utf16().count() as i32;
+                        let len = GetWindowTextLengthW(hwnd);
                         let hit = SendMessageW(hwnd, EM_CHARFROMPOS, 0, l) as i32;
                         if hit >= 0 {
                             let current = (hit & 0xffff).clamp(0, len);
@@ -8467,10 +8513,26 @@ unsafe extern "system" fn edit_proc(hwnd: HWND, msg: u32, w: WPARAM, l: LPARAM) 
         if msg == WM_KILLFOCUS && !APP.is_null() {
             let app = app();
             app.edit_focused = false;
-            if get_text(hwnd).is_empty()
-                && active_index(app).map_or(true, |index| app.tabs[index].url.is_empty())
-            {
-                set_text(hwnd, ADDRESS_HINT);
+            // Deactivating the whole window (Alt-Tab, taskbar, another app)
+            // is not an abandoned edit: keep the typed address and the fact
+            // that the bar was in use, so activation puts focus back in it.
+            if GetForegroundWindow() != app.hwnd {
+                app.edit_was_focused = true;
+                InvalidateRect(app.hwnd, ptr::null(), 0);
+                return result;
+            }
+            // Abandoned edits never linger: blur shows the tab's own address
+            // (or the hint on a New Tab), exactly like Escape does.
+            match active_index(app) {
+                Some(index) => {
+                    let url = app.tabs[index].url.clone();
+                    show_address(app, &url);
+                }
+                None => {
+                    if get_text(hwnd).is_empty() {
+                        set_text(hwnd, ADDRESS_HINT);
+                    }
+                }
             }
             InvalidateRect(app.hwnd, ptr::null(), 0);
         }
@@ -8507,8 +8569,13 @@ unsafe fn navigate_from_edit(app: &mut App) {
         show_downloads_panel(app);
         return;
     }
-    if matches!(typed, "alice:bookmarks" | "alice:settings") {
-        open_internal(app, typed);
+    if typed.eq_ignore_ascii_case("alice:bookmarks") {
+        open_internal(app, "alice:bookmarks");
+        focus_page(app);
+        return;
+    }
+    if typed.eq_ignore_ascii_case("alice:settings") {
+        open_internal(app, "alice:settings");
         focus_page(app);
         return;
     }
@@ -9831,11 +9898,11 @@ enum SubresourcePolicy {
 fn subresource_policy(session: &mut Session, url: &Url, top_level: &str) -> SubresourcePolicy {
     // The session already tracks the top-level site from navigation; the
     // initiator argument carries the same value for referral and partition
-    // decisions without copying it on every subresource request.
-    let decision = session.intercept(url, ResourceType::Other, Some(top_level));
-    match decision.verdict {
-        Verdict::Block(reason) => SubresourcePolicy::Block(reason),
-        Verdict::Allow => SubresourcePolicy::Allow(decision.headers),
+    // decisions without copying it on every subresource request. `decide`
+    // skips the URL rewrites this caller cannot apply anyway.
+    match session.decide(url, ResourceType::Other, Some(top_level)) {
+        (Verdict::Block(reason), _) => SubresourcePolicy::Block(reason),
+        (Verdict::Allow, headers) => SubresourcePolicy::Allow(headers),
     }
 }
 

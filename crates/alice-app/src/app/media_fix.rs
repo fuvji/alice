@@ -42,11 +42,10 @@ pub fn is_discord_top(host: &str) -> bool {
 pub fn medal_social_url(proxy: &str) -> Option<String> {
     let rest = proxy.strip_prefix("https://")?;
     let (host, path) = rest.split_once('/')?;
-    let host = host.to_ascii_lowercase();
-    if !PROXY_HOSTS.contains(&host.as_str()) {
+    if !PROXY_HOSTS.iter().any(|known| known.eq_ignore_ascii_case(host)) {
         return None;
     }
-    let tail = format!("/{path}").strip_prefix("/external/")?.to_string();
+    let tail = path.strip_prefix("external/")?;
     let (_hash, tail) = tail.split_once('/')?;
     let (query, wrapped) = if tail.starts_with("https/") {
         ("", tail)

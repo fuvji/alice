@@ -43,6 +43,79 @@ const SHOW_H: i32 = 22;
 const LINK_ALL: &str = "Show all";
 const LINK_LESS: &str = "Show less";
 
+/// Draw a thin rounded progress track with real progress for one downloads
+/// row. An active transfer with no total gets a moving segment (never a frozen
+/// fixed fill); paused fills turn neutral and failed fills turn warm. This is
+/// the only downloads progress drawing left: the toolbar has no strip.
+unsafe fn paint_row_progress(
+    dc: HDC,
+    track: &RECT,
+    percent: Option<f32>,
+    active: bool,
+    paused: bool,
+    failed: bool,
+    now: u64,
+    track_brush: HBRUSH,
+) {
+    let height = (track.bottom - track.top).max(2);
+    let radius = (height / 2).max(1);
+    if !icons::fill_round_aa(dc, track, BUTTON_BG, radius as f32) {
+        fill_round(dc, track, track_brush, radius);
+    }
+    let span = track.right - track.left;
+    if span <= 2 {
+        return;
+    }
+    let color = if failed {
+        WARN
+    } else if paused {
+        TEXT_DIM
+    } else {
+        ACCENT
+    };
+    let fill_rect = if let Some(progress) = percent {
+        let frac = progress.clamp(0.0, 1.0);
+        let width = if failed {
+            (span as f32 * frac) as i32
+        } else {
+            (span as f32 * frac).max(if frac > 0.0 { 1.0 } else { 0.0 }) as i32
+        };
+        if width <= 0 {
+            None
+        } else {
+            Some(RECT {
+                left: track.left,
+                top: track.top,
+                right: track.left + width.min(span),
+                bottom: track.bottom,
+            })
+        }
+    } else if active && !paused {
+        let phase = (now % 1400) as f32 / 1400.0;
+        let bounce = 1.0 - (2.0 * phase - 1.0).abs();
+        let segment = ((span as f32) * 0.32).max(4.0).min(span as f32);
+        let travel = (span as f32 - segment).max(0.0);
+        let left = track.left + (travel * bounce) as i32;
+        Some(RECT {
+            left,
+            top: track.top,
+            right: left + segment as i32,
+            bottom: track.bottom,
+        })
+    } else {
+        None
+    };
+    if let Some(rect) = fill_rect {
+        if !icons::fill_round_aa(dc, &rect, color, radius as f32) {
+            let brush = unsafe { CreateSolidBrush(color) };
+            fill_round(dc, &rect, brush, radius);
+            unsafe {
+                DeleteObject(brush as *mut c_void);
+            }
+        }
+    }
+}
+
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub(super) enum Action {
     Open(usize),
@@ -97,7 +170,9 @@ struct RowButton {
 pub(super) struct PanelRow {
     info: RowInfo,
     rect: RECT,
-    buttons: Vec<(Action, RECT)>,
+    // (action, glyph, primary, rect), frozen at layout so paint never
+    // re-derives buttons (or stats the file) per frame.
+    buttons: Vec<(Action, Icon, bool, RECT)>,
 }
 
 /// One popup layout at a given width and DPI. Pure data, so unit tests can
@@ -187,7 +262,7 @@ fn primary_action(entry: &DownloadEntry) -> Option<Action> {
     if entry.active {
         None
     } else if entry.interrupted {
-        if entry.can_resume {
+        if entry.can_resume && entry.operation != 0 {
             Some(Action::Resume(entry.id))
         } else {
             None
@@ -231,7 +306,7 @@ fn row_buttons(entry: &DownloadEntry) -> Vec<RowButton> {
         ]
     } else if entry.interrupted {
         let mut buttons = Vec::new();
-        if entry.can_resume {
+        if entry.can_resume && entry.operation != 0 {
             buttons.push(RowButton {
                 action: Action::Resume(id),
                 icon: Icon::Play,
@@ -372,7 +447,7 @@ fn layout(
                 right: x,
                 bottom: button_top + btn_w,
             };
-            button_rects.push((button.action, button_rect));
+            button_rects.push((button.action, button.icon, button.primary, button_rect));
             content.hits.push((button.action, button_rect));
             x -= btn_w + btn_gap;
         }
@@ -1233,17 +1308,7 @@ unsafe fn paint_panel_dc(app: &App, panel: &DownloadsPanel, dc: HDC) {
                 right: icon_left + icon_box,
                 bottom: icon_top + icon_box,
             };
-            fill_rounded_or(
-                dc,
-                &icon_rect,
-                if entry.active { ACCENT_SOFT } else { BUTTON_BG },
-                if entry.active {
-                    app.brush_tab
-                } else {
-                    app.brush_button
-                },
-                icon_box / 2,
-            );
+            // No tile behind the row glyph: the icon sits bare on the panel.
             let glyph = sc(panel.dpi, 15);
             let glyph_rect = RECT {
                 left: icon_rect.left + (icon_box - glyph) / 2,
@@ -1276,7 +1341,7 @@ unsafe fn paint_panel_dc(app: &App, panel: &DownloadsPanel, dc: HDC) {
             let name_right = row
                 .buttons
                 .first()
-                .map(|(_, rect)| rect.left - sc(panel.dpi, 8))
+                .map(|(_, _, _, rect)| rect.left - sc(panel.dpi, 8))
                 .unwrap_or(text_right)
                 .max(text_left + sc(panel.dpi, 40));
             let mut name_rect = RECT {
@@ -1321,26 +1386,26 @@ unsafe fn paint_panel_dc(app: &App, panel: &DownloadsPanel, dc: HDC) {
             );
             SelectObject(dc, app.font_ui as *mut c_void);
 
-            // Round icon buttons: primary actions carry the accent wash, the
-            // rest stay quiet until hovered.
-            for ((action, button_rect), button) in row.buttons.iter().zip(row_buttons(entry).iter()) {
+            // Round icon buttons: no fill at rest (the glyph sits bare, the
+            // primary in accent); hover and pressed get the only fills.
+            for (action, icon, primary, button_rect) in &row.buttons {
                 let button_hot = panel.hover == Some(*action);
                 let fill = if panel.pressed == Some(*action) {
-                    BUTTON_PRESS
+                    Some(BUTTON_PRESS)
                 } else if button_hot {
-                    BUTTON_HOT
-                } else if button.primary {
-                    ACCENT_SOFT
+                    Some(BUTTON_HOT)
                 } else {
-                    BUTTON_BG
+                    None
                 };
-                fill_rounded_or(
-                    dc,
-                    button_rect,
-                    fill,
-                    app.brush_button,
-                    (button_rect.bottom - button_rect.top) / 2,
-                );
+                if let Some(fill) = fill {
+                    fill_rounded_or(
+                        dc,
+                        button_rect,
+                        fill,
+                        app.brush_button,
+                        (button_rect.bottom - button_rect.top) / 2,
+                    );
+                }
                 let button_w = button_rect.right - button_rect.left;
                 let glyph_rect = RECT {
                     left: button_rect.left + (button_w - btn_glyph) / 2,
@@ -1350,11 +1415,11 @@ unsafe fn paint_panel_dc(app: &App, panel: &DownloadsPanel, dc: HDC) {
                 };
                 icons::draw(
                     dc,
-                    button.icon,
+                    *icon,
                     &glyph_rect,
                     if button_hot {
                         TEXT
-                    } else if button.primary {
+                    } else if *primary {
                         ACCENT
                     } else {
                         ICON_TEXT
@@ -1373,7 +1438,7 @@ unsafe fn paint_panel_dc(app: &App, panel: &DownloadsPanel, dc: HDC) {
                     bottom: row.rect.top + sc(panel.dpi, 50) + bar_h,
                 };
                 let percent = entry.percent().map(|pct| pct as f32 / 100.0);
-                paint_download_bar(
+                paint_row_progress(
                     dc,
                     &track,
                     percent,
@@ -1757,8 +1822,8 @@ mod tests {
             );
         }
         for row in &content.rows {
-            for (index, (_, a)) in row.buttons.iter().enumerate() {
-                for (_, b) in row.buttons.iter().skip(index + 1) {
+            for (index, (_, _, _, a)) in row.buttons.iter().enumerate() {
+                for (_, _, _, b) in row.buttons.iter().skip(index + 1) {
                     assert!(a.right <= b.left || a.top >= b.bottom || a.bottom <= b.top);
                 }
             }
@@ -1848,10 +1913,20 @@ mod tests {
 
         let mut resumable = row(3, false, false, true, true, false);
         resumable.entry.can_resume = true;
+        resumable.entry.operation = 1;
         assert_eq!(primary_action(&resumable.entry), Some(Action::Resume(3)));
         assert_eq!(
             row_buttons(&resumable.entry).iter().map(|b| b.action).collect::<Vec<_>>(),
             vec![Action::Resume(3), Action::More(3)]
+        );
+        // Without the retained operation Resume would be a dead button, so
+        // neither the row action nor the buttons offer it.
+        let mut stranded = row(3, false, false, true, true, false).entry;
+        stranded.can_resume = true;
+        assert_eq!(primary_action(&stranded), None);
+        assert_eq!(
+            row_buttons(&stranded).iter().map(|b| b.action).collect::<Vec<_>>(),
+            vec![Action::More(3)]
         );
         let canceled = row(4, false, false, true, false, false).entry;
         assert_eq!(primary_action(&canceled), None);

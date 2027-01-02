@@ -1442,14 +1442,14 @@ unsafe fn paint_overlay_dc(app: &App, panel: &HidChooser, dc: HDC) {
         let visible = panel.visible();
         let l = layout(dpi, width, height, visible, len, panel.scroll);
 
-        // Header: accent device tile, title, origin line and close button.
+        // Header: bare accent device glyph (no tile behind it), title,
+        // origin line and close button.
         let hero = RECT {
             left: pad,
             top: pad + (header_h - hero_box) / 2,
             right: pad + hero_box,
             bottom: pad + (header_h - hero_box) / 2 + hero_box,
         };
-        fill_rounded_or(dc, &hero, ACCENT_SOFT, app.brush_button, hero_box / 2);
         let hero_glyph = sc(dpi, 19);
         let hero_rect = RECT {
             left: hero.left + (hero_box - hero_glyph) / 2,

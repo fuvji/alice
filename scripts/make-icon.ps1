@@ -1,8 +1,8 @@
 # Generate runtime/alice.ico from the arc-and-dot mark used across Alice.
 #
-# The mark has no plate, disc or background: every pixel outside the stroke is
-# transparent. A soft dark under-stroke keeps it legible on light taskbars, and
-# the mark itself runs from white to iris so it reads on dark ones too.
+# The mark has no plate, disc, background or halo: every pixel outside the
+# stroke is transparent. The mark itself runs from white to iris so it reads
+# on dark taskbars too.
 $ErrorActionPreference = "Stop"
 Add-Type -AssemblyName System.Drawing
 
@@ -46,11 +46,6 @@ foreach ($size in $sizes) {
     )
 
     $stroke = [Math]::Max(1.35, 1.95 * $scale)
-    $halo = New-Object System.Drawing.Pen([System.Drawing.Color]::FromArgb(90, 8, 10, 18), ($stroke + [Math]::Max(1.0, 0.9 * $scale)))
-    $halo.StartCap = [System.Drawing.Drawing2D.LineCap]::Round
-    $halo.EndCap = [System.Drawing.Drawing2D.LineCap]::Round
-    $halo.LineJoin = [System.Drawing.Drawing2D.LineJoin]::Round
-    $g.DrawPath($halo, $mark)
 
     $bounds = New-Object System.Drawing.Rectangle(0, 0, $size, $size)
     $gradient = New-Object System.Drawing.Drawing2D.LinearGradientBrush(
@@ -88,7 +83,6 @@ foreach ($size in $sizes) {
         $entries += ,@($size, $png.ToArray())
         $png.Dispose()
         $bmp.Dispose()
-        $halo.Dispose()
         $mark.Dispose()
         $gradient.Dispose()
         $pen.Dispose()
@@ -124,7 +118,6 @@ foreach ($size in $sizes) {
     $bw.Dispose()
     $ms.Dispose()
     $bmp.Dispose()
-    $halo.Dispose()
     $mark.Dispose()
     $gradient.Dispose()
     $pen.Dispose()

@@ -261,6 +261,43 @@ impl Session {
         self.run(Cow::Borrowed(url), resource, initiator)
     }
 
+    /// Verdict and header plan only, for callers that cannot rewrite the
+    /// request URL (a subresource the engine already sent): the HTTPS
+    /// upgrade and tracker stripping in `intercept` would allocate a copy
+    /// whose rewritten form is thrown away, and neither changes the host
+    /// verdict or the referrer plan. The request/blocked counters still
+    /// move, exactly as in `run`.
+    pub fn decide(
+        &mut self,
+        url: &Url,
+        resource: ResourceType,
+        initiator: Option<&str>,
+    ) -> (Verdict, HeaderPlan) {
+        self.stats.requests += 1;
+        let verdict = if self.settings.block_ads {
+            if is_youtube_ad_request(url, resource) {
+                Verdict::Block(BlockReason::Ad)
+            } else {
+                self.filter().decide(&url.host, resource)
+            }
+        } else {
+            Verdict::Allow
+        };
+        let cross_site = initiator
+            .map(|from| privacy::is_third_party(&url.host, from))
+            .unwrap_or(false);
+        let headers = privacy::header_plan(cross_site && self.settings.strict_referrer);
+        if let Verdict::Block(reason) = verdict {
+            self.stats.blocked += 1;
+            match reason {
+                BlockReason::Ad => self.stats.blocked_ads += 1,
+                BlockReason::Tracker => self.stats.blocked_trackers += 1,
+                BlockReason::Telemetry => self.stats.blocked_telemetry += 1,
+            }
+        }
+        (verdict, headers)
+    }
+
     /// Header plan for a top-level document request on `host` served under
     /// `top`. Shares the referrer switch with the subresource path so both
     /// agree on what a cross-site request may carry.
@@ -525,6 +562,31 @@ mod tests {
         assert_eq!(strict.blocked_host("cdn.example.com"), None);
         let off = Session::with_filter(Settings::off(), FilterEngine::bundled());
         assert_eq!(off.blocked_host("securepubads.g.doubleclick.net"), None);
+    }
+
+    #[test]
+    fn decide_agrees_with_intercept_without_rewriting() {
+        // The decide-only path must return the same verdict and header plan
+        // as intercept for blocked, clean, cross-site, YouTube-ad and
+        // tracker-laden requests.
+        let cases = [
+            "https://securepubads.g.doubleclick.net/x.js",
+            "https://www.google-analytics.com/g.js",
+            "https://cdn.example.com/app.js",
+            "http://cdn.example.com/app.js?utm_source=x",
+            "https://www.youtube.com/api/stats/ads",
+        ];
+        for case in cases {
+            let url = Url::parse(case).unwrap();
+            let mut a = strict();
+            let via_intercept = a.intercept(&url, ResourceType::Other, Some("example.com"));
+            let mut b = strict();
+            let (verdict, headers) = b.decide(&url, ResourceType::Other, Some("example.com"));
+            assert_eq!(verdict, via_intercept.verdict, "{case}");
+            assert_eq!(headers, via_intercept.headers, "{case}");
+            assert_eq!(b.stats().requests, a.stats().requests, "{case}");
+            assert_eq!(b.stats().blocked, a.stats().blocked, "{case}");
+        }
     }
 
     #[test]
