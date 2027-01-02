@@ -8413,9 +8413,11 @@ unsafe extern "system" fn edit_proc(hwnd: HWND, msg: u32, w: WPARAM, l: LPARAM) 
         // A click that brings focus to the address bar selects the whole
         // address at once (as Ctrl+L does); dragging then trims the
         // selection from the clicked character. A click while the bar is
-        // already focused places the caret at the clicked character instead,
-        // so a specific line can be edited; dragging selects from there.
-        if msg == WM_LBUTTONDOWN && !APP.is_null() {
+        // already focused goes to the native EDIT, which places the caret at
+        // the clicked character and owns drag, double-click and hover, so one
+        // spot in the address can be edited and a partial selection stays
+        // partial. Nothing selects on hover.
+        if msg == WM_LBUTTONDOWN && !APP.is_null() && GetFocus() != hwnd {
             let x = (l as u32 & 0xffff) as i16 as i32;
             let y = ((l as u32 >> 16) & 0xffff) as i16 as i32;
             let len = GetWindowTextLengthW(hwnd);
@@ -8425,19 +8427,21 @@ unsafe extern "system" fn edit_proc(hwnd: HWND, msg: u32, w: WPARAM, l: LPARAM) 
             } else {
                 (hit & 0xffff).clamp(0, len)
             };
-            if GetFocus() != hwnd {
-                SetFocus(hwnd);
-                SendMessageW(hwnd, EM_SETSEL, 0, -1);
-            } else {
-                SendMessageW(hwnd, EM_SETSEL, anchor as usize, anchor as isize);
-            }
             app().edit_press = Some((x, y, anchor));
+            SetFocus(hwnd);
+            SendMessageW(hwnd, EM_SETSEL, 0, -1);
             SetCapture(hwnd);
             return 0;
         }
         if msg == WM_MOUSEMOVE && !APP.is_null() {
             if let Some((start_x, start_y, anchor)) = app().edit_press {
-                if w as u32 & MK_LBUTTON != 0 {
+                if w as u32 & MK_LBUTTON == 0 {
+                    // The release was missed: no press is in progress, so the
+                    // move is plain hover and goes to the native EDIT, which
+                    // never selects on hover.
+                    app().edit_press = None;
+                    ReleaseCapture();
+                } else {
                     let x = (l as u32 & 0xffff) as i16 as i32;
                     let y = ((l as u32 >> 16) & 0xffff) as i16 as i32;
                     if (x - start_x).abs() >= 3 || (y - start_y).abs() >= 3 {
@@ -8453,8 +8457,8 @@ unsafe extern "system" fn edit_proc(hwnd: HWND, msg: u32, w: WPARAM, l: LPARAM) 
                             );
                         }
                     }
+                    return 0;
                 }
-                return 0;
             }
         }
         if msg == WM_LBUTTONUP && !APP.is_null() && app().edit_press.take().is_some() {
