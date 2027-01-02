@@ -25,3 +25,7 @@ version = "1.7.7"
 [[package]]
 name = "alice-icon-resource"
 version = "1.7.7"
+
+[[package]]
+name = "alice-uninstall"
+version = "1.7.7"

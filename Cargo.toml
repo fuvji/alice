@@ -1,6 +1,6 @@
 [workspace]
 resolver = "2"
-members = ["crates/alice-core", "crates/alice-shell", "crates/alice-app", "crates/alice-icon-resource"]
+members = ["crates/alice-core", "crates/alice-shell", "crates/alice-app", "crates/alice-icon-resource", "crates/alice-uninstall"]
 
 [workspace.package]
 version = "1.7.7"

@@ -81,14 +81,24 @@ jobs:
           $dir = Join-Path $env:TEMP ("alice-setup-" + [guid]::NewGuid().ToString("N"))
           $setup = Start-Process -FilePath "dist/Alice-Setup.exe" -ArgumentList @("/VERYSILENT", "/SUPPRESSMSGBOXES", "/NORESTART", "/DIR=$dir", "/TASKS=desktopicon") -Wait -PassThru
           if ($setup.ExitCode -ne 0) { throw "installer exit code $($setup.ExitCode)" }
-          foreach ($name in @("Alice.exe", "alice-cli.exe", "alice.ico", "unins000.exe")) {
+          foreach ($name in @("Alice.exe", "alice-cli.exe", "alice.ico", "unins000.exe", "Uninstall Alice.exe")) {
             if (-not (Test-Path (Join-Path $dir $name))) { throw "installed file missing: $name" }
           }
           & (Join-Path $dir "alice-cli.exe") --version
           $uninstallShortcut = Join-Path $env:APPDATA "Microsoft\Windows\Start Menu\Programs\Alice\Uninstall Alice.lnk"
           if (-not (Test-Path $uninstallShortcut)) { throw "Start Menu uninstall shortcut missing" }
-          $uninstall = Start-Process -FilePath (Join-Path $dir "unins000.exe") -ArgumentList @("/VERYSILENT", "/SUPPRESSMSGBOXES", "/NORESTART") -Wait -PassThru
-          if ($uninstall.ExitCode -ne 0) { throw "uninstaller exit code $($uninstall.ExitCode)" }
+          # Uninstall Alice.exe copies itself to %TEMP%, stops Alice, runs
+          # unins000.exe silently and deletes folders, shortcuts and keys.
+          Start-Process -FilePath (Join-Path $dir "Uninstall Alice.exe")
+          $shortcutDir = Split-Path -Parent $uninstallShortcut
+          for ($i = 0; $i -lt 90 -and ((Test-Path $dir) -or (Test-Path $uninstallShortcut)); $i++) { Start-Sleep -Milliseconds 500 }
+          if (Test-Path $dir) { throw "install folder still present after Uninstall Alice.exe" }
+          if (Test-Path $uninstallShortcut) { throw "Start Menu uninstall shortcut still present after Uninstall Alice.exe" }
+          if (Test-Path "HKCU:\Software\Clients\StartMenuInternet\Alice") { throw "browser registration key still present" }
+          if (Test-Path "HKCU:\Software\Classes\AliceHTML") { throw "AliceHTML key still present" }
+          if (Test-Path "HKCU:\Software\Microsoft\Windows\CurrentVersion\App Paths\Alice.exe") { throw "App Paths key still present" }
+          $registered = Get-ItemProperty -Path "HKCU:\Software\RegisteredApplications" -Name Alice -ErrorAction SilentlyContinue
+          if ($registered) { throw "RegisteredApplications value still present" }
           Remove-Item (Join-Path ([Environment]::GetFolderPath("Desktop")) "Alice.lnk") -Force -ErrorAction SilentlyContinue
           Remove-Item (Join-Path ([Environment]::GetFolderPath("Desktop")) "Alice Browser.lnk") -Force -ErrorAction SilentlyContinue
 

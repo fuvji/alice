@@ -45,6 +45,19 @@ $shortcut.Description = "Alice - fast, quiet, private"
 $shortcut.IconLocation = $installed + ",0"
 $shortcut.Save()
 
+# Uninstaller: same full cleanup the Inno package installs.
+$uninstaller = Join-Path $root "target\release\alice-uninstall.exe"
+if (Test-Path $uninstaller) {
+    $installedUninstall = Join-Path $appDir "Uninstall Alice.exe"
+    Copy-Item $uninstaller $installedUninstall -Force
+    $uninstallLink = $shell.CreateShortcut((Join-Path $programs "Uninstall Alice.lnk"))
+    $uninstallLink.TargetPath = $installedUninstall
+    $uninstallLink.WorkingDirectory = $appDir
+    $uninstallLink.Description = "Remove Alice and its profile data"
+    $uninstallLink.IconLocation = $installed + ",0"
+    $uninstallLink.Save()
+}
+
 # Desktop shortcut, so Alice starts from the desktop without a terminal.
 $desktopShortcut = $null
 if (-not $NoDesktop) {

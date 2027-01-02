@@ -1346,8 +1346,11 @@ fn register_default_browser() -> bool {
     ok
 }
 
-/// Start the Inno Setup uninstaller next to the installed executable. The
-/// window closes right away so the uninstaller can remove the program files.
+/// Start the uninstaller next to the installed executable: `Uninstall
+/// Alice.exe` when the package installed it (it stops Alice, runs
+/// unins000.exe silently and deletes every folder, shortcut and registry key),
+/// else Inno's own unins000.exe. The window closes right away so the
+/// uninstaller can remove the program files.
 fn uninstall_app() -> bool {
     let Ok(exe) = std::env::current_exe() else {
         return false;
@@ -1355,7 +1358,12 @@ fn uninstall_app() -> bool {
     let Some(dir) = exe.parent() else {
         return false;
     };
-    let uninstaller = dir.join("unins000.exe");
+    let full = dir.join("Uninstall Alice.exe");
+    let uninstaller = if full.is_file() {
+        full
+    } else {
+        dir.join("unins000.exe")
+    };
     if !uninstaller.is_file() {
         return false;
     }

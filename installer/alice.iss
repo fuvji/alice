@@ -63,6 +63,10 @@ Type: files; Name: "{userdesktop}\Alice Browser.lnk"
 
 [Files]
 Source: "..\target\release\alice-app.exe"; DestDir: "{app}"; DestName: "Alice.exe"; Flags: ignoreversion
+; Full uninstaller: stops Alice, runs unins000.exe silently and removes every
+; folder, shortcut and registry key (the in-app uninstall and the Start Menu
+; "Uninstall Alice" shortcut launch it).
+Source: "..\target\release\alice-uninstall.exe"; DestDir: "{app}"; DestName: "Uninstall Alice.exe"; Flags: ignoreversion
 Source: "..\target\release\alice.exe"; DestDir: "{app}"; DestName: "alice-cli.exe"; Flags: ignoreversion
 Source: "..\runtime\alice.ico"; DestDir: "{app}"; Flags: ignoreversion
 Source: "..\LICENSE"; DestDir: "{app}"; Flags: ignoreversion
@@ -73,7 +77,7 @@ Source: "..\README.md"; DestDir: "{app}"; Flags: ignoreversion
 ; and the uninstaller all show the same icon without depending on the loose
 ; alice.ico file (still installed for older builds and manual use).
 Name: "{group}\Alice"; Filename: "{app}\Alice.exe"; IconFilename: "{app}\Alice.exe"; Comment: "Alice - fast, quiet, private"
-Name: "{group}\Uninstall Alice"; Filename: "{uninstallexe}"; IconFilename: "{app}\Alice.exe"; Comment: "Remove Alice and its profile data"
+Name: "{group}\Uninstall Alice"; Filename: "{app}\Uninstall Alice.exe"; IconFilename: "{app}\Alice.exe"; Comment: "Remove Alice and its profile data"
 Name: "{userdesktop}\Alice"; Filename: "{app}\Alice.exe"; IconFilename: "{app}\Alice.exe"; Comment: "Alice - fast, quiet, private"; Tasks: desktopicon
 
 [Registry]

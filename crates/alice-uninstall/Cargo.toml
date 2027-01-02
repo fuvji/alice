@@ -1,0 +1,14 @@
+[package]
+name = "alice-uninstall"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+authors.workspace = true
+repository.workspace = true
+description = "Uninstall Alice: stops Alice and removes every folder, shortcut and registry key it created"
+
+[[bin]]
+name = "alice-uninstall"
+path = "src/main.rs"
+
+[dependencies]
